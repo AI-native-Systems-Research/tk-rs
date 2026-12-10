@@ -30,15 +30,15 @@ test-support = []
 
 [dependencies]
 # The shared pipeline this crate's emitter plugs into (`target::TargetEmitter`).
-scratchy-forward-compiler-macro = { path = "../../../../crates/compiler/macros" }
-scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
+scratchy-forward-compiler-macro = { workspace = true }
+scratchy-subtile = { workspace = true }
 # The model facts (`scratchy_ir::model_facts`): the `Attention` value the attention ops carry.
-scratchy-ir = { path = "../../../../crates/compiler/ir" }
+scratchy-ir = { workspace = true }
 # The rope base (`RopeTheta`) the handoff carries and the rotary table holds.
-scratchy-tensors = { path = "../../../../crates/tensors" }
+scratchy-tensors = { workspace = true }
 scratchy-target-cuda = { path = "../cuda" }
 # The tokens of the `static` tapes `emit` hands back, rendered by the shared serializer under
 # CUDA's module table.
-scratchy-const-tokens = { path = "../../../../crates/compiler/const-tokens" }
+scratchy-const-tokens = { workspace = true }
 proc-macro2 = "1"
 quote = "1"

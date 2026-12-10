@@ -48,7 +48,7 @@ fn input() -> TargetModelInput {
 fn capture() -> TargetModelInput {
     let scope = scratchy_forward_compiler_macro::Scope::from_feature_flags([FEATURE], false, false)
         .with_quants([PRESET]);
-    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../crates/models/arch");
+    let models = PathBuf::from(env!("SCRATCHY_MODELS_ROOT"));
     let dsl = std::fs::read_to_string(models.join(format!("dsl/{ARCH}.py"))).expect("the DSL");
     let carrier = scratchy_forward_compiler_macro::parse_python_file(&dsl).expect("parse the DSL");
     let inputs = scratchy_target_cuda_compiler::target_model_inputs(

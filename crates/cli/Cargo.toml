@@ -41,8 +41,8 @@ scratchy-target-cuda-worker = { workspace = true }
 # scratchy-models' own features, as `scr`'s `model` alias does (the same package, so the same
 # features). `quant` likewise: `--features quant/fp8-dynamic-per-channel`, the one preset CUDA
 # builds.
-model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
-quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }
+model = { workspace = true, default-features = false }
+quant = { workspace = true, default-features = false }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 anyhow = { workspace = true }

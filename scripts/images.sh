@@ -14,7 +14,7 @@ set -euo pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=models.sh
 . "$SD/models.sh"
-[[ ${SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "NOT RUN: SHA must be the full commit"; exit 2; }
+full_sha "${SHA:-}" || { echo "NOT RUN: SHA must be the full commit"; exit 2; }
 [ -n "${SCRATCHY_IMAGE_REPO:-}" ] || { echo "NOT RUN: set SCRATCHY_IMAGE_REPO"; exit 2; }
 WORKDIR=${WORKDIR:-$PWD}
 
@@ -38,7 +38,7 @@ amd64() {
 
 v=$(amd64 "$VLLM_IMAGE"); vref=${v% *}; vbytes=${v##* }
 out=$(jq -n --arg date "$(date -u +%F)" --arg scratchy "$(STEM='<model>' scratchy_image)" --arg vllm "$VLLM_IMAGE" \
-  '{_source: "\($date), by backends/cuda/scripts/images.sh: the linux/amd64 manifest'"'"'s layer sizes summed (docker buildx imagetools inspect --raw), what a node pulls. scratchy: \($scratchy); vLLM: \($vllm). MB = 1,000,000 bytes.", _images: {}}')
+  '{_source: "\($date), by the tk-rs scripts/images.sh: the linux/amd64 manifest'"'"'s layer sizes summed (docker buildx imagetools inspect --raw), what a node pulls. scratchy: \($scratchy); vLLM: \($vllm). MB = 1,000,000 bytes.", _images: {}}')
 for tag in $MODELS; do
   model_pins "$tag"
   s=$(amd64 "$(scratchy_image)"); sref=${s% *}; sbytes=${s##* }

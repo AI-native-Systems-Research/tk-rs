@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One Qwen3.6-35B-A3B MoE block, `y = x + gate_scale(routed(n), shared(n), n · w_g)` with
 //! `n = RmsNorm(x, g)`: the canonical the MoE block tape test lowers (#857), written in the order
-//! `#[forward]` emits the `qwen3-5-moe` DSL's block (`crates/models/arch/dsl/qwen3-5-moe.py`; the
+//! `#[forward]` emits the `qwen3-5-moe` DSL's block (scratchy's `crates/models/arch/dsl/qwen3-5-moe.py`; the
 //! ops and their operands are the ones the 35B canonical hands to CUDA's seam):
 //!
 //! ```text

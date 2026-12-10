@@ -41,9 +41,9 @@ ckpt_setup
 
 # ── build the one SHA
 clone_at "$SHA"
-cd /root/pr/backends/cuda || stop "no backends/cuda at $SHA"
+cd /root/pr || stop "no checkout at $SHA"
 run build cargo build --release --features "$(scratchy_features)" || stop "cuda build"
-BIN=/root/pr/backends/cuda/target/release/cuda
+BIN=/root/pr/target/release/cuda
 
 # ── serve under nsys, warm up, capture one request
 "$NSYS" launch --session-new=scr --trace=$TRACE --cuda-graph-trace=node \

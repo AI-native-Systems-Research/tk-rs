@@ -34,7 +34,7 @@
 //! `tape_hashes` is: on a mismatch it writes `tape_dump_hashes.txt.new` beside it and fails. The
 //! `.new` file holds this build's line for every model in its scope, and the golden's line for
 //! every pinned model outside it. A change that means to move a tape regenerates the golden, so the
-//! moved hashes show in its diff. It needs no toolchain and no GPU. From `backends/cuda`, at every
+//! moved hashes show in its diff. It needs no toolchain and no GPU. From the repository root, at every
 //! FP8 model's scope at once (each model's hash is the same alone and beside the others):
 //!
 //! ```text

@@ -1,4 +1,4 @@
-# `crates/targets/cuda/kernels/thunderkittens/` — ThunderKittens, vendored
+# `kernels/thunderkittens/` — ThunderKittens, vendored
 
 ## What is here
 
@@ -30,9 +30,9 @@ Check it:
 ```bash
 git clone https://github.com/HazyResearch/ThunderKittens /tmp/tk
 git -C /tmp/tk checkout 67845f5fa48d05343dbbc1ba1403f11061f08d2d
-diff -r /tmp/tk/include   crates/targets/cuda/kernels/thunderkittens/include
-diff -r /tmp/tk/prototype crates/targets/cuda/kernels/thunderkittens/prototype
-cmp     /tmp/tk/LICENSE   crates/targets/cuda/kernels/thunderkittens/LICENSE
+diff -r /tmp/tk/include   kernels/thunderkittens/include
+diff -r /tmp/tk/prototype kernels/thunderkittens/prototype
+cmp     /tmp/tk/LICENSE   kernels/thunderkittens/LICENSE
 ```
 
 All three print nothing.
@@ -43,7 +43,7 @@ All three print nothing.
   hermetic and fail offline, and the pin would live in code instead of in reviewed files.
 - Not a git submodule: the repo has none, and one would need extra steps in every checkout,
   worktree, Docker context and GKE pod.
-- Metal does the same with MLX's headers (`backends/metal/crates/metal/shaders/mlx_steel_gemm/` and
+- scratchy's Metal backend does the same with MLX's headers (`backends/metal/crates/metal/shaders/mlx_steel_gemm/` and
   friends).
 
 ## Re-pinning

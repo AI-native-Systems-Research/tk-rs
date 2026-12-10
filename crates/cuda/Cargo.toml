@@ -24,12 +24,12 @@ nvcc = []
 [dependencies]
 # The SHARED front end and passes. CUDA lowers the same `SubtileTape` metal and spyre lower; the
 # tables here are inputs to `tape_colouring`, `tape_folding` and `sample_rows`.
-scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
+scratchy-subtile = { workspace = true }
 # The model facts (`scratchy_ir::model_facts`): the rope pairing the steps name.
-scratchy-ir = { path = "../../../../crates/compiler/ir" }
+scratchy-ir = { workspace = true }
 # The recurrent state's layout the GDN pool is sized from (`layout::GdnStateLayout`). Plain Rust,
 # no backend.
-scratchy-state-decoder-gdn = { path = "../../../../crates/state/decoder/gdn" }
+scratchy-state-decoder-gdn = { workspace = true }
 # bf16 round-to-nearest-even for the rotary table the worker builds on the host (`rotary`), and
 # bf16 <-> f32 for the GPU tests' inputs and outputs.
 half = { workspace = true }
@@ -40,8 +40,8 @@ serde = { workspace = true }
 # safetensors reader, `GpuWeights` (one reader, and the VL name aliases), for its host-side reads
 # only; `scratchy-tensors` holds the `DeviceAllocator` trait its stub allocator implements, and
 # `anyhow` that trait's error type. All three are plain Rust, with no backend code.
-scratchy-layers = { path = "../../../../crates/layers" }
-scratchy-tensors = { path = "../../../../crates/tensors" }
+scratchy-layers = { workspace = true }
+scratchy-tensors = { workspace = true }
 anyhow = { workspace = true }
 # The model registry (`registry`): each model's emitted tapes and weight table, submitted at link
 # time and walked by the serving worker. Plain Rust: no toolchain.
@@ -51,7 +51,7 @@ inventory = { workspace = true }
 # The tape tests build their fixtures with the shared lowering types and lower them with CUDA's
 # compiler, which depends on this crate: a dev-only cycle Cargo allows. The integration tests link
 # one copy of this library, the one the compiler links too.
-scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
+scratchy-subtile = { workspace = true }
 scratchy-target-cuda-compiler = { path = "../compiler" }
 # `weight_table` writes a tiny synthetic checkpoint with `safetensors::serialize`.
 safetensors = { workspace = true }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One Gemma 4 26B-A4B sliding attention layer at its real geometry (#922), as `lower_canonical`
 //! lowers it under the model's two attention classes. The ops, in the order the DSL's sliding
-//! branch emits them (`crates/models/arch/dsl/gemma4-moe.py`):
+//! branch emits them (scratchy's `crates/models/arch/dsl/gemma4-moe.py`):
 //!
 //! ```text
 //!  0 n  = RmsNorm(x, g_in)              6 kh = Reshape(k) [8M, 256]       12 qr = RopeRotate(qf, cos, sin)
@@ -233,7 +233,7 @@ pub fn gemma_attn(m: u32) -> LoweredDecode {
 
 // ── One global attention layer (#923) ──────────────────────────────
 //
-// Gemma 4's global branch (`crates/models/arch/dsl/gemma4-moe.py:22-30`, HF's `attention_k_eq_v`):
+// Gemma 4's global branch (scratchy's `crates/models/arch/dsl/gemma4-moe.py:22-30`, HF's `attention_k_eq_v`):
 // q `[M, 8192]` normed per 512-lane head with its gain; ONE k projection `[M, 1024]` that is both
 // k (normed per head with its gain) and, unit-normed per head, v; both ropes proportional (128 of
 // 512 lanes, lane d < 64 paired with d + 256, theta 1e6, the global table); full causal attention

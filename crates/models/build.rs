@@ -18,6 +18,11 @@ const CUDA_PRESETS: &[&str] = &["fp8-dynamic-per-channel"];
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let metadata = ScopeMetadata::from_dep_env();
+    // The models' root (`dsl/`, `configs/`), wherever cargo put scratchy: the tape tests read it.
+    println!(
+        "cargo::rustc-env=SCRATCHY_MODELS_ROOT={}",
+        metadata.root.display()
+    );
     // Every arch whose `arch-<name>` feature is on.
     let selected = selected_arches(&metadata.root, &metadata.scope());
     // CUDA builds FP8 models only (#978): every selected arch compiles under exactly

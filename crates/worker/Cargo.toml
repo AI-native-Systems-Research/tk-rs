@@ -38,7 +38,7 @@ scratchy-core-common = { workspace = true }
 scratchy-core-model = { workspace = true }
 # The shared GDN slot allocator (`slots`) and the step codes it hands out (`pool`). No backend
 # feature: the allocator is host bookkeeping.
-scratchy-state-decoder-gdn = { path = "../../../../crates/state/decoder/gdn" }
+scratchy-state-decoder-gdn = { workspace = true }
 inventory = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

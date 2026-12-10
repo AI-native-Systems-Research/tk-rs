@@ -97,22 +97,12 @@ ckpt_setup
 # ── 1. build both SHAs, one clone, two worktrees (each its own target dir) ─
 clone_then "git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" "$SHA_A" "$SHA_B"
 [ "$(git -C /root/a rev-parse HEAD)" = $SHA_A ] && [ "$(git -C /root/b rev-parse HEAD)" = $SHA_B ] || stop "worktree SHAs"
-for p in backends/metal/crates/e2e/testdata/prompts.txt crates/targets/metal/e2e/testdata/prompts.txt crates/e2e/testdata/prompts.txt; do
-  [ -f /root/b/$p ] && { cp /root/b/$p /work/prompts.txt; break; }
-done
-[ -s /work/prompts.txt ] || stop "no e2e prompts file at B"
-# Each side's CLI by its layout: `cuda` from backends/cuda, or `scr --device cuda` from the root
-# workspace before backends/cuda existed.
+cp /root/b/scripts/testdata/prompts.txt /work/prompts.txt 2>/dev/null; [ -s /work/prompts.txt ] || stop "no e2e prompts file at B"
+# Each side's `cuda` CLI.
 for side in a b; do
-  if [ -f /root/$side/backends/cuda/Cargo.toml ]; then
-    cd /root/$side/backends/cuda
-    run build-$side cargo build --release --features "$(scratchy_features)" || stop "cuda build ($side)"
-    eval "BIN_$side=/root/$side/backends/cuda/target/release/cuda; DEV_$side="
-  else
-    cd /root/$side
-    run build-$side cargo build --release -p scratchy-cli --features "$(scratchy_features)" || stop "scr build ($side)"
-    eval "BIN_$side=/root/$side/target/release/scr; DEV_$side='--device cuda'"
-  fi
+  cd /root/$side
+  run build-$side cargo build --release --features "$(scratchy_features)" || stop "cuda build ($side)"
+  eval "BIN_$side=/root/$side/target/release/cuda"
   bin=BIN_$side
   ldd ${!bin} > /results/ldd-$side.txt 2>&1
   run ldd-$side sh -c "cat /results/ldd-$side.txt; ! grep -i -E 'cublas|cudnn' /results/ldd-$side.txt" || stop "the $side binary links cuBLAS or cuDNN"
@@ -124,15 +114,15 @@ for side in a b; do
     '{side: $side, commit: $commit, model: $stem, features: $features, sha256: $sha256, size_bytes: $size}' \
     >/results/binary-$side.json
 done
-# What could move bits between A and B: each side's tape dump (backends/cuda/crates/models/tests/
-# tape_dump.rs, no GPU), its TAPE_DUMP_ALL hash and whether A's and B's are equal; and whether
+# What could move bits between A and B: each side's tape dump (crates/models/tests/tape_dump.rs,
+# no GPU), its TAPE_DUMP_ALL hash and whether A's and B's are equal; and whether
 # the CUDA backend's own source (its kernels and runtime, which no tape holds) changed. Equal tapes
 # and the same source launch the same steps, so the token gate in step 4 must PASS; otherwise the
 # change may move bits on purpose, and the gate is a report.
 for side in a b; do
   h=""
-  if [ -f /root/$side/backends/cuda/crates/models/tests/tape_dump.rs ]; then
-    cd /root/$side/backends/cuda
+  if [ -f /root/$side/crates/models/tests/tape_dump.rs ]; then
+    cd /root/$side
     run tape-$side cargo test --release -p scratchy-target-cuda-models --features "$(tape_features)" \
       --test tape_dump -- --include-ignored --nocapture
     # `--include-ignored`: the dump is an `#[ignore]`d tool at an older SHA and a test at a newer
@@ -148,7 +138,9 @@ done
 if [ -z "$TAPE_a" ] || [ -z "$TAPE_b" ]; then echo "TAPES A vs B: not compared"
 elif [ "$TAPE_a" = "$TAPE_b" ]; then echo "TAPES A vs B: equal"
 else echo "TAPES A vs B: differ"; fi | tee -a /logs/exits.txt
-if git -C /root/pr diff --quiet $SHA_A $SHA_B -- backends/cuda ':!backends/cuda/scripts'; then
+# The source is this repository outside scripts/ plus the scratchy rev it pins (Cargo.toml), so a
+# bump of that rev reads as changed.
+if git -C /root/pr diff --quiet $SHA_A $SHA_B -- . ':!scripts'; then
   echo "CUDA SOURCE A vs B: same"
 else echo "CUDA SOURCE A vs B: changed"; fi | tee -a /logs/exits.txt
 cd /work
@@ -156,8 +148,8 @@ cd /work
 # ── 2. the A/B: A1, B1, A2, B2, each a fresh server on this GPU ─────
 CELLS="128:128 2048:128"
 for rs in a:1 b:1 a:2 b:2; do
-  side=${rs%%:*}; rn=${rs##*:}; tag=$side-r$rn; bin=BIN_$side; dev=DEV_$side; SCR=${!bin}
-  server_start "scr-$tag" scratchy "serve $tag" "/logs/serve-$tag.log" 360 "$SCR" serve "$CK" ${!dev} $SFLAGS
+  side=${rs%%:*}; rn=${rs##*:}; tag=$side-r$rn; bin=BIN_$side; SCR=${!bin}
+  server_start "scr-$tag" scratchy "serve $tag" "/logs/serve-$tag.log" 360 "$SCR" serve "$CK" $SFLAGS
   echo "$(date +%T) serve $tag up" | tee -a /logs/exits.txt
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
