@@ -15,8 +15,8 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `NODE_SELECTOR_KEY`, `NODE_SELECTOR_VALUE` | the H100 node pool | `cloud.google.com/gke-accelerator`, `nvidia-h100-80gb` (GKE) |
 | `TOLERATION_KEY`, `TOLERATION_VALUE` | the pool's `NoSchedule` taint | `nvidia.com/gpu`, `present` (GKE) |
 | `HF_SECRET` | a Kubernetes Secret holding a Hugging Face token under the key `token` (optional: the pinned checkpoints are public) | `hf-token` |
-| `REPO_URL` | the git repository the pod clones | required |
-| `SHA` (`kernels.sh`; `start.sh` for every scratchy run; `images.sh`), `SHA_A`, `SHA_B` (`e2e.sh`) | full commit SHAs | required |
+| `REPO_URL` | the git repository the pod clones: tk-rs, `https://github.com/AI-native-Systems-Research/tk-rs` | required |
+| `SHA` (`kernels.sh`; `start.sh` for every scratchy run; `images.sh`), `SHA_A`, `SHA_B` (`e2e.sh`) | full tk-rs commits, 64 hex characters (tk-rs is SHA-256; `models.sh`'s `full_sha`) | required |
 | `BASE` (`kernels.sh`) | a second SHA whose GPU suite is compared with `SHA`'s | none |
 | `FETCH_REFS` | branches to fetch first, when a SHA is not otherwise fetchable | none |
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
@@ -118,9 +118,6 @@ Each is pushed as `$SCRATCHY_IMAGE_REPO:<sha8>-<stem>`, the tag `start.sh` pulls
 `logs/images-<sha8>.json`: the linux/amd64 manifest's layers summed, per model, in the form the site's
 `cuda-import --images` reads, with each image's digest and exact bytes beside it.
 
-Either SHA may predate `backends/cuda`: both scripts build the CUDA crates from the root workspace
-then.
-
 `accuracy_vs_vllm.py` is the accuracy evidence against vLLM over HTTP (an agreement set and a
 teacher-forced score of `testdata/`'s text), run against one server at a time; its docstring has
 the usage.
@@ -136,8 +133,8 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
   for;
 - `TAPE <side> <sha256>|missing` and `TAPES A vs B: equal|differ|not compared` (`e2e.sh`): each
   side's `TAPE_DUMP_ALL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
-  `CUDA SOURCE A vs B: same|changed`: whether `backends/cuda` outside `scripts/` (the kernels and
-  the runtime, which no tape holds) differs between the SHAs;
+  `CUDA SOURCE A vs B: same|changed`: whether the repository outside `scripts/` (the kernels,
+  the runtime, which no tape holds, and the pinned scratchy rev) differs between the SHAs;
 - `TTFT_MS <ms>` and `KERNEL <share>% total_ns=<ns> n=<count> <name>` (`nsys.sh`): the captured request's TTFT under the profiler, and its 15 kernels with the most GPU time;
 - `GATE A vs B tokens identical: <n>/<m> prompts PASS|FAIL` (`e2e.sh`): whether A's and B's
   coherence tokens match, which must PASS when the tapes are equal and the CUDA source the same;

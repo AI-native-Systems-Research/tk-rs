@@ -1,9 +1,15 @@
-# The CUDA backend
+# tk-rs: scratchy's CUDA backend
 
-scratchy on an NVIDIA H100: the `cuda` CLI, the same commands as `scr` and `spyre`, served through
-the CUDA worker. This directory is its own Cargo workspace (its own `Cargo.lock` and `target/`),
-reaching the shared crates by path into the root's `crates/`; nothing in the root workspace depends
-on it.
+[scratchy](https://github.com/AI-native-Systems-Research/scratchy) on an NVIDIA H100: the `cuda`
+CLI, the same commands as `scr` and `spyre`, served through the CUDA worker, with kernels written
+on ThunderKittens. It was scratchy's `backends/cuda` until 2026-12 (`PROVENANCE.md`). It reaches
+scratchy's shared crates (the compiler, the models, the serving engine, the CLI core) as git
+dependencies at one pinned scratchy commit, the `rev` on every scratchy row of `Cargo.toml`;
+scratchy depends on nothing here.
+
+Open CUDA work is tracked in scratchy's issues, under the
+[`target/cuda`](https://github.com/AI-native-Systems-Research/scratchy/issues?q=is%3Aopen+label%3Atarget%2Fcuda)
+label.
 
 ```
 kernels/           every kernel (`*.cu`), the op header (`scratchy_ops.cuh`), and ThunderKittens
@@ -32,7 +38,6 @@ FP8 dynamic per-channel checkpoint. Any other scope panics at build time, naming
 | `model/gemma-4-26b-a4b-it` | `RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic` |
 
 ```bash
-cd backends/cuda
 cargo build --release --features nvcc,serve,model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel
 target/release/cuda serve /path/to/Qwen3.8-27B-FP8-dynamic --kv-cache-dtype fp8
 ```
@@ -45,20 +50,33 @@ submitted.
 
 ## Check
 
-What CI runs (the `fmt` job, and the `linux-cuda` job, which a PR skips only when every file
-it changes is in a crate outside this workspace's graph, `scripts/ci-scope.sh`), with no
-toolchain and no GPU:
+What CI runs (`.github/workflows/ci.yml`), with no toolchain and no GPU:
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets \
-  --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel -- -D warnings
-cargo test -p scratchy-target-cuda -p scratchy-target-cuda-compiler
-cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens
-cargo test -p scratchy-target-cuda-models \
-  --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel \
-  --test cuda_tapes_27b_fp8    # and cuda_tapes_35b_fp8, cuda_tapes_gemma4_fp8 at their models
+scripts/ci.sh    # clippy, the host, worker and CLI tests, and the three FP8 models' tape tests
 ```
 
 The kernels' own tests (`--features nvcc`) need an H100, so CI never builds them: the H100 run
 (`scripts/kernels.sh`, `scripts/chain.sh`) is their only gate.
+
+## Following scratchy
+
+Every scratchy row in `Cargo.toml` names the same `rev`. To move to a newer scratchy, replace that
+commit on every row, run `cargo update -p scratchy-core-common` (one crate updates every crate from
+the same repository), and fix what breaks. The `canary` job (`ci.yml`, daily) runs `scripts/ci.sh`
+against scratchy's `main` and fails when a scratchy commit breaks this repository: that is the
+signal to move.
+
+To build against a local scratchy checkout without editing a file, override the git source with
+path patches: `scripts/scratchy-patch.sh <scratchy checkout>` prints them as a cargo config, and
+`--config` with that file runs any check against it:
+
+```bash
+scripts/scratchy-patch.sh ../scratchy > /tmp/scratchy-patch.toml
+scripts/ci.sh --config /tmp/scratchy-patch.toml    # or any cargo command
+git checkout Cargo.lock                            # a patched run rewrites it to the local paths
+```
+
+Cargo fetches scratchy over `https`. A git config that rewrites `https://github.com/` to SSH breaks
+cargo's built-in git; set `net.git-fetch-with-cli = true` in `~/.cargo/config.toml` then.

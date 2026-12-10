@@ -2229,7 +2229,7 @@ fn rules(found: &[Violation]) -> BTreeSet<&'static str> {
     found.iter().map(|v| v.rule).collect()
 }
 
-/// The CUDA workspace (`backends/cuda`): the kernels beside the crates that launch them.
+/// The CUDA workspace (tk-rs's root): the kernels beside the crates that launch them.
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }

@@ -6,7 +6,7 @@
 # The binary is the one e2e.sh builds and keeps as /results/cuda-b (models.sh's scratchy_features;
 # its features, sha256 and size are in binary-b.json). From a directory
 # holding it, renamed to `cuda`:
-#   docker build --platform linux/amd64 -f backends/cuda/scripts/Dockerfile \
+#   docker build --platform linux/amd64 -f scripts/Dockerfile \
 #     -t "$SCRATCHY_IMAGE_REPO:<sha8>-<stem>" <dir>        # the tag start.sh and images.sh read
 FROM --platform=linux/amd64 nvidia/cuda:12.9.1-base-ubuntu22.04
 COPY cuda /usr/local/bin/cuda

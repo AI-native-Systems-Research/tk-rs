@@ -33,7 +33,7 @@ use scratchy_target_cuda::step::CUDA_KV_BLOCK_SIZE;
 
 /// What a build without the `nvcc` feature says when asked for a CUDA worker.
 pub const NO_NVCC: &str = "this cuda was built without the `nvcc` feature, so the CUDA kernels are \
-     not linked; rebuild on a Linux host with CUDA 12.8+, in `backends/cuda`: `cargo build --release \
+     not linked; rebuild on a Linux host with CUDA 12.8+, at tk-rs's root: `cargo build --release \
      --features nvcc,model/<stem>,quant/fp8-dynamic-per-channel`";
 
 /// The CUDA backend's factory.

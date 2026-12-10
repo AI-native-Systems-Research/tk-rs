@@ -3,7 +3,7 @@
 //! `static` tapes written out by hand from the issue's numbers, which `tape_layout` checks
 //! against what the compiler lowers.
 //!
-//! The ops, in the order the macro emits them (`crates/models/arch/dsl/qwen3-5.py:17-23`, and
+//! The ops, in the order the macro emits them (scratchy's `crates/models/arch/dsl/qwen3-5.py:17-23`, and
 //! `gated_delta_net` as `GatedDeltaNet(qkv, z, a, b, bundle)` at
 //! `crates/compiler/macros/src/to_wavefront.rs:1530-1556`):
 //!

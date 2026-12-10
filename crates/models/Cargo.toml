@@ -8,23 +8,23 @@ description = "The selected models, compiled for CUDA: the model scope `scratchy
 [dependencies]
 # THE MODEL SCOPE: which models and quant presets — `scratchy-models`' own features, published as
 # its build metadata (`DEP_SCRATCHY_MODELS_*`), which this crate's build script reads.
-scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
+scratchy-models = { workspace = true, default-features = false }
 # What the emitted code names: the step and tape types of each model's `static` tapes and the
 # registry its entry is submitted to, and the shared weights struct's types.
 scratchy-target-cuda = { path = "../cuda" }
-scratchy-layers = { path = "../../../../crates/layers" }
-scratchy-tensors = { path = "../../../../crates/tensors" }
-scratchy-forward-compiler = { path = "../../../../crates/compiler" }
-scratchy-quantizations = { path = "../../../../crates/models/quantization" }
+scratchy-layers = { workspace = true }
+scratchy-tensors = { workspace = true }
+scratchy-forward-compiler = { workspace = true }
+scratchy-quantizations = { workspace = true }
 # The recurrent state the emitted code names for an arch that runs a recurrent mixer.
-scratchy-state-decoder-gdn = { path = "../../../../crates/state/decoder/gdn" }
+scratchy-state-decoder-gdn = { workspace = true }
 # The `BakedTokenizer`s the build bakes register against.
 scratchy-core-model = { workspace = true }
 anyhow = { workspace = true }
 
 [build-dependencies]
 # The shared models build driver, and the emitter it runs CUDA's models through.
-scratchy-models-build = { path = "../../../../crates/models/build" }
+scratchy-models-build = { workspace = true }
 scratchy-target-cuda-compiler = { path = "../compiler" }
 
 [dev-dependencies]
@@ -32,9 +32,9 @@ scratchy-target-cuda-compiler = { path = "../compiler" }
 # (`target_model_inputs`), recaptured to check the emitted tapes against what CUDA's compiler
 # lowers from them, and the cuda target's own test helper (`#[path]`, not a copy: `chains.rs`),
 # which names these crates (`scratchy-ir` for the typed model facts its fixtures lower with).
-scratchy-forward-compiler-macro = { path = "../../../../crates/compiler/macros" }
-scratchy-ir = { path = "../../../../crates/compiler/ir" }
-scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
+scratchy-forward-compiler-macro = { workspace = true }
+scratchy-ir = { workspace = true }
+scratchy-subtile = { workspace = true }
 scratchy-target-cuda-compiler = { path = "../compiler", features = ["test-support"] }
 half = { workspace = true }
 # The FP8 tape tests read `tests/fixtures/fp8_headers_*.json`.
@@ -42,7 +42,7 @@ serde_json = { workspace = true }
 # tests/tape_dump.rs: one sha256 per dumped file, per model and over every model.
 sha2 = "0.11"
 # tests/tape_dump.rs: the golden every target's tape-hash test is held to.
-scratchy-golden-hash = { path = "../../../../crates/testing/golden-hash" }
+scratchy-golden-hash = { workspace = true }
 
 # The three FP8 checkpoints' emitted CUDA tapes under `fp8-dynamic-per-channel` (FP8 S2): the fp8
 # steps per bucket, the quant writes and the quant scratch's liveness, the weight table, and

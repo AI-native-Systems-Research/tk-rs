@@ -2,7 +2,7 @@
 
 usage: python3 -I coh.py MODE CK OUT        MODE = scr | vllm | scr-chat | vllm-chat
 
-The first 5 prompts of /work/prompts.txt (crates/e2e/testdata/prompts.txt), each a greedy
+The first 5 prompts of /work/prompts.txt (scripts/testdata/prompts.txt), each a greedy
 /v1/completions of 32 tokens to the model /v1/models serves.
 - vllm: asks for `logprobs: 2` with token ids, so each record carries vLLM's
   token ids and its top-2 logprobs per position, which cmp.py uses to excuse a divergence.

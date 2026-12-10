@@ -22,7 +22,7 @@
 #   VLLM_VERSION, VLLM_PIP (s3), VLLM_IMAGE (s1, s2)  default models.sh's
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
 #                   nvidia/cuda:12.9.1-devel-ubuntu22.04
-#   REPO_URL        the repository s3 clones scratchy from
+#   REPO_URL        the repository s3 clones (tk-rs)
 #   DRY_RUN=1       render the pod and print it through `kubectl --dry-run=client -o yaml`; create
 #                   nothing
 set -o pipefail
@@ -109,7 +109,7 @@ POD=scratchy-cuda-start-$SCEN-$ENGINE-$MODEL-r$REP
 
 # ── the engine's image, where its weights are, and how it serves ──
 if [ "$ENGINE" = scratchy ]; then
-  [[ $SHA =~ ^[0-9a-f]{40}$ ]] || notrun "SHA must be the full commit for every scratchy run"
+  full_sha "$SHA" || notrun "SHA must be the full commit for every scratchy run"
   case "$SCEN" in
     s3) [ -n "$REPO_URL" ] || notrun "REPO_URL must be set for s3 scratchy" ;;
     *) [ -n "$SCRATCHY_IMAGE_REPO" ] || notrun "SCRATCHY_IMAGE_REPO must be set for $SCEN scratchy" ;;
@@ -172,8 +172,8 @@ export DEBIAN_FRONTEND=noninteractive PATH=/root/.cargo/bin:$PATH
 { apt-get update -qq && apt-get install -y -qq git curl ca-certificates build-essential pkg-config libssl-dev python3-venv &&
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
   git clone "$REPO_URL" /root/pr && git -C /root/pr checkout --detach "$SHA" && git -C /root/pr submodule update --init --recursive &&
-  cd /root/pr/backends/cuda && cargo build --release --locked --features "$FEATURES"; } > /results/install.log 2>&1 || fail install
-export PATH=/root/pr/backends/cuda/target/release:$PATH
+  cd /root/pr && cargo build --release --locked --features "$FEATURES"; } > /results/install.log 2>&1 || fail install
+export PATH=/root/pr/target/release:$PATH
 stamp install_done
 stamp weights_start
 { python3 -m venv /opt/hf && /opt/hf/bin/pip install -q huggingface_hub; } > /results/hfpip.log 2>&1 && fetch /opt/hf/bin/hf /results/download.log || fail weights
