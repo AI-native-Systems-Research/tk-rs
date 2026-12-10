@@ -48,8 +48,15 @@ jobs:
   canary:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # The two checkouts side by side: a scratchy inside this workspace's directory would make its
+    # crates members of this workspace (cargo's path-dependency rule), inheriting its dependencies.
+    defaults:
+      run:
+        working-directory: tk-rs
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: tk-rs
       - uses: actions/checkout@v7
         with:
           repository: AI-native-Systems-Research/scratchy
@@ -61,13 +68,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: canary
+          workspaces: tk-rs -> target
       - id: s
-        run: echo "sha=$(git -C scratchy-main rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git -C ../scratchy-main rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       # The patches as a cargo config file (scripts/scratchy-patch.sh): a crate renamed in scratchy's
       # main fails the script, and so this step. The patched run rewrites Cargo.lock, so no --locked.
       - id: checks
         run: |
-          scripts/scratchy-patch.sh scratchy-main > "$RUNNER_TEMP/scratchy-patch.toml"
+          scripts/scratchy-patch.sh ../scratchy-main > "$RUNNER_TEMP/scratchy-patch.toml"
           scripts/ci.sh --config "$RUNNER_TEMP/scratchy-patch.toml"
       - if: failure() && steps.checks.outcome == 'failure'
         run: echo "::error::scratchy main at ${{ steps.s.outputs.sha }} breaks tk-rs at its pinned rev's checks"
