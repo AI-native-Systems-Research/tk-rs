@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # The canary, daily: this repository's checks against scratchy's main.
+  schedule:
+    - cron: "17 6 * * *"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  # The CUDA workspace's lint and host tests at the pinned scratchy rev (scripts/ci.sh). The kernels
+  # build and run only on an H100 (`nvcc`; scripts/README.md), never here. The name is the one
+  # scratchy's CI gave this job.
+  linux-cuda:
+    name: linux-amd64 (cuda, no toolchain)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-cuda
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # --locked, as the pods build (start.sh): a stale Cargo.lock fails here, not on the H100.
+      - run: scripts/ci.sh --locked
+
+  # The same checks against scratchy's main, every crate path-patched onto it
+  # (scripts/scratchy-patch.sh). A failure names the scratchy commit that breaks this repository:
+  # the signal to move the pinned rev (README.md, "Following scratchy").
+  canary:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: AI-native-Systems-Research/scratchy
+          ref: main
+          path: scratchy-main
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: canary
+      - id: s
+        run: echo "sha=$(git -C scratchy-main rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # The patches as a cargo config file (scripts/scratchy-patch.sh): a crate renamed in scratchy's
+      # main fails the script, and so this step. The patched run rewrites Cargo.lock, so no --locked.
+      - id: checks
+        run: |
+          scripts/scratchy-patch.sh scratchy-main > "$RUNNER_TEMP/scratchy-patch.toml"
+          scripts/ci.sh --config "$RUNNER_TEMP/scratchy-patch.toml"
+      - if: failure() && steps.checks.outcome == 'failure'
+        run: echo "::error::scratchy main at ${{ steps.s.outputs.sha }} breaks tk-rs at its pinned rev's checks"
