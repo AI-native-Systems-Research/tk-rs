@@ -33,25 +33,25 @@ tokio = "1"
 tracing = "0.1"
 
 # The shared crates, from scratchy at one pinned commit (every row names the same `rev`).
-scratchy-cli = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84", default-features = false }
-scratchy-core-common = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-core-model = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-serving-engine = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-serving-scheduler = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-const-tokens = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-forward-compiler = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-forward-compiler-macro = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-golden-hash = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-ir = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-layers = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-models = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84", default-features = false }
-scratchy-models-build = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-quantizations = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-state-decoder-gdn = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-subtile = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-scratchy-tensors = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84" }
-model = { package = "scratchy-models", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84", default-features = false }
-quant = { package = "scratchy-quantizations", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "4c78c690b9c4bc83e7184012d0ccfa5e469dac84", default-features = false }
+scratchy-cli = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
+scratchy-core-common = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-core-model = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-serving-engine = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-serving-scheduler = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-const-tokens = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-forward-compiler = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-forward-compiler-macro = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-golden-hash = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-ir = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-layers = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-models = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
+scratchy-models-build = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-quantizations = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-state-decoder-gdn = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-subtile = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+scratchy-tensors = { git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827" }
+model = { package = "scratchy-models", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
+quant = { package = "scratchy-quantizations", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
 
 scratchy-target-cuda-worker = { path = "crates/worker" }
 
