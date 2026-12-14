@@ -12,6 +12,35 @@ scratchy's architecture law, which scratchy's `CLAUDE.md` states in full:
   scratchy, as a scratchy PR followed by a rev bump here.
 - No new env-var behavior toggles; no `#[allow]`; no weakening tests.
 
+## tk-rs's own law
+
+#15 is the plan of record for moving the kernels to cuda-oxide and the lowering to one megakernel
+per bucket; read it (`gh issue view 15`) before work on either, on a kernel port or on batching. It
+adds this law to scratchy's:
+
+- Every fact known at expansion is a compile-time check: a program that would fail at load, boot or
+  serve does not compile. A runtime refusal over such a fact is a defect, fixed by the missing type
+  constraint, never by another check. The device is the one fact checked at boot: SM count, SMEM per
+  SM and the register file are declared target facts, and the cooperative launch errors instead of
+  hanging (a 132-CTA kernel deadlocks on a 114-SM card).
+- One law lives in one place, a type. A second consumer consumes the type and never re-derives its
+  arithmetic.
+- Lowering works on ops, never on a kernel or a model: no shape-keyed special cases, no model, arch
+  or layer arms. A fold matches ops and values only, under one shape predicate, with fixtures for
+  the match and every near-miss.
+- Megakernel-first: the lowering target is one persistent kernel per bucket that plays the tape on
+  the device; the passes that build that tape are CUDA-only and live here. Today's per-op launch
+  chain is the legacy shape: it gets no m > 1 buckets and no new capabilities, and the cutover
+  deletes it whole.
+- One lowering per opcode, nvcc or megakernel, never both and no fallback between them; the mix
+  during the port is transitional state, not a toggle. cuda-rust, once added, is pinned by rev like
+  scratchy, and upstream breakage is fixed by re-pinning, never by a local escape hatch.
+- Static means a static schedule and static barrier counts; data predicates work and sets extents
+  only within const bounds.
+- A port PR states its correctness rule against `main` at matched sampling: bit-identical (same
+  tiles, same reduction order; `e2e.sh`'s token gate PASSes), or a named change to the reduction
+  order with the fixture and tolerance that replace bit-identity.
+
 ## Build
 
 FP8 models only: name `quant/fp8-dynamic-per-channel` with one of `model/qwen3.8-27b-text-only`,
@@ -42,5 +71,6 @@ tk-rs is a SHA-256 repository: its commit ids are 64 hex characters (`scripts/mo
 ## Commits, PRs and issues
 
 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for both, scoped to the
-crate or area (`fix(worker): ...`). CUDA issues live in scratchy's tracker under `target/cuda`;
-reference them as `AI-native-Systems-Research/scratchy#<n>` (`gh -R AI-native-Systems-Research/scratchy`).
+crate or area (`fix(worker): ...`). CUDA issues live in this repository's tracker. Shared-crate
+work that reaches CUDA stays in scratchy's, under `target/cuda`; reference it as
+`AI-native-Systems-Research/scratchy#<n>` (`gh -R AI-native-Systems-Research/scratchy`).
