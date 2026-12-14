@@ -15,5 +15,5 @@ cargo test "$@" -p scratchy-target-cuda-worker -p scratchy-target-cuda-cli \
   --features model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel
 for t in qwen3.8-27b-text-only:27b qwen3.6-35b-a3b:35b gemma-4-26b-a4b-it:gemma4; do
   cargo test "$@" -p scratchy-target-cuda-models --features "scratchy-models/${t%:*},$fp8" \
-    --test "cuda_tapes_${t#*:}_fp8" --test kernel_choices --test tape_dump
+    --test "cuda_tapes_${t#*:}_fp8" --test kernel_choices --test tape_dump --test bytes_floor
 done
