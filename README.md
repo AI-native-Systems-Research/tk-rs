@@ -7,7 +7,9 @@ scratchy's shared crates (the compiler, the models, the serving engine, the CLI 
 dependencies at one pinned scratchy commit, the `rev` on every scratchy row of `Cargo.toml`;
 scratchy depends on nothing here.
 
-Open CUDA work is tracked in scratchy's issues, under the
+Open CUDA work is tracked in this repository's
+[issues](https://github.com/AI-native-Systems-Research/tk-rs/issues); shared-crate work that
+reaches CUDA stays in scratchy's, under the
 [`target/cuda`](https://github.com/AI-native-Systems-Research/scratchy/issues?q=is%3Aopen+label%3Atarget%2Fcuda)
 label.
 
