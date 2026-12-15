@@ -12,8 +12,8 @@
 # Given each captured node's step it also prints the table per opcode. A step's time runs from its
 # first kernel's start to the next step's, so the steps' times sum to the wall time; the launches
 # after the last step (the greedy argmax) are `(after the tape)`. The steps come from NODE_STEPS
-# (`<bucket> <node> <step>` lines), else from NVTX ranges named `step <i>` open on the capturing
-# thread as each node was created; with neither, the totals only.
+# (`<bucket> <node> <step>` lines), else from NVTX ranges named `step`, the index their payload,
+# open on the capturing thread as each node was created; with neither, the totals only.
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: join.sh REPORT.sqlite FLOOR_DIR [NODE_STEPS]" >&2; exit 2; }
 db=$1 floors=$2 node_steps=${3:-}
@@ -35,10 +35,10 @@ text="coalesce(n.text, (select value from StringIds where id = n.textId))"
 if [ -n "$node_steps" ]; then
   cp "$node_steps" "$tmp/steps"
 elif [ -n "$(q "select name from sqlite_master where name = 'NVTX_EVENTS'")" ]; then
-  q "select o.graphNodeId>>32, o.graphNodeId & 4294967295, substr($text, 6)
+  q "select o.graphNodeId>>32, o.graphNodeId & 4294967295, n.uint64Value
      from CUDA_GRAPH_NODE_EVENTS o join NVTX_EVENTS n
        on n.globalTid = o.globalTid and o.start between n.start and n.end
-     where o.originalGraphNodeId is null and $text like 'step %'" |
+     where o.originalGraphNodeId is null and $text = 'step'" |
     awk 'NR == FNR { b[$1] = $2; next } ($1 in b) { print b[$1], $2, $3 }' "$tmp/graphs" - > "$tmp/steps"
 else
   : > "$tmp/steps"

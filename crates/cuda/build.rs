@@ -37,10 +37,15 @@ const MIN_CUDA: (u32, u32) = (12, 8);
 /// The static library the kernels are archived into.
 const KERNEL_LIB: &str = "scratchy_cuda_kernels";
 
+/// The one host-only C++ source, archived beside the kernels: the player's NVTX step ranges. It
+/// lives outside `kernels/`, which holds ThunderKittens kernels only.
+const HOST_SHIM: &str = "host/nvtx_step.cpp";
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/kernel_consts.rs");
     println!("cargo:rerun-if-changed=../../kernels");
+    println!("cargo:rerun-if-changed={HOST_SHIM}");
     println!("cargo:rerun-if-env-changed=PATH");
 
     // The toolchain-free tier: no nvcc, no GPU, nothing linked.
@@ -72,10 +77,16 @@ fn main() {
     std::fs::write(&header, kernel_consts::cuda_header())
         .unwrap_or_else(|e| panic!("write {} failed: {e}", header.display()));
 
-    let objects: Vec<PathBuf> = sources
+    let mut objects: Vec<PathBuf> = sources
         .iter()
         .map(|src| compile_kernel(&nvcc, src, (&kernel_dir, &header), &out_dir))
         .collect();
+    objects.push(compile_host(
+        &nvcc,
+        &manifest_dir.join(HOST_SHIM),
+        cuda_root,
+        &out_dir,
+    ));
 
     // Archive with nvcc itself, so no separate `ar` is needed.
     let lib = out_dir.join(format!("lib{KERNEL_LIB}.a"));
@@ -173,6 +184,27 @@ fn parse_release(text: &str) -> Option<(u32, u32)> {
     let release = rest.split([',', ' ', '\n']).next()?;
     let (major, minor) = release.split_once('.')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// `nvcc -c <src> -o $OUT_DIR/<stem>.o` for host-only C++: no GPU arch and no ThunderKittens,
+/// only the toolkit's headers (NVTX3's among them). nvcc's stderr is inherited.
+fn compile_host(nvcc: &Path, src: &Path, cuda_root: &Path, out_dir: &Path) -> PathBuf {
+    let stem = src.file_stem().unwrap().to_str().unwrap();
+    let obj = out_dir.join(format!("{stem}.o"));
+    let status = Command::new(nvcc)
+        .args(["-std=c++20", "-O3", "-Xcompiler=-fPIC", "-DNDEBUG"])
+        .arg("-I")
+        .arg(cuda_root.join("include"))
+        .arg("-c")
+        .arg(src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .unwrap_or_else(|e| panic!("spawn `{}` failed: {e}", nvcc.display()));
+    if !status.success() {
+        panic!("nvcc failed to compile {}", src.display());
+    }
+    obj
 }
 
 /// `nvcc -c kernels/<stem>.cu -o $OUT_DIR/<stem>.o` with the flags of ThunderKittens'

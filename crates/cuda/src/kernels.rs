@@ -1453,6 +1453,32 @@ impl fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
+unsafe extern "C" {
+    fn scratchy_cuda_nvtx_push_step(step: usize) -> i32;
+    fn scratchy_cuda_nvtx_pop() -> i32;
+}
+
+/// An NVTX range open on this thread until dropped (`host/nvtx_step.cpp`): the player opens one
+/// around each tape step's launches, named `step` with the step's index as its payload, so a
+/// profiler attributes each node a graph capture creates to its step (`scripts/join.sh`, #16).
+/// With no tool attached, NVTX does nothing.
+pub struct NvtxRange(());
+
+impl NvtxRange {
+    pub fn step(step: usize) -> NvtxRange {
+        // SAFETY: takes an integer; the range's name is a static string on the C side.
+        unsafe { scratchy_cuda_nvtx_push_step(step) };
+        NvtxRange(())
+    }
+}
+
+impl Drop for NvtxRange {
+    fn drop(&mut self) {
+        // SAFETY: closes the range `push` opened on this thread.
+        unsafe { scratchy_cuda_nvtx_pop() };
+    }
+}
+
 /// Every kernel's one-time setup, by kernel name: a later kernel adds one row. A kernel with an
 /// attribute to set (its dynamic shared memory) sets it; every other kernel's setup only loads it,
 /// so every kernel any tape launches is loaded before a worker captures its graphs.

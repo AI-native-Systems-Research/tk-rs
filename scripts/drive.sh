@@ -60,10 +60,10 @@ k exec $POD -- sh -c 'cat /logs/exits.txt' > logs/$POD/exits.txt
 for f in $(k exec $POD -- sh -c 'ls /logs'); do k exec $POD -- cat /logs/$f > logs/$POD/$f 2>/dev/null; done
 # The results come out in two parts: one tar of everything but the built binaries and Nsight files,
 # then each of those on its own. A single stream that carried the ~55 MB binaries arrived cut short
-# (2026-12-02).
+# (2026-12-02), and so did one that carried an nsys trace CSV collected from boot (~22 MB, 2026-12-14).
 mkdir -p logs/$POD/results/results
-k exec $POD -- tar cf - -C /results --exclude='./cuda-*' --exclude='./scr-*' --exclude='./*.nsys-rep' --exclude='./*.sqlite' . 2>/dev/null | tar xf - -C logs/$POD/results/results
-for b in $(k exec $POD -- sh -c 'cd /results && ls -d cuda-* scr-* *.nsys-rep *.sqlite 2>/dev/null'); do
+k exec $POD -- tar cf - -C /results --exclude='./cuda-*' --exclude='./scr-*' --exclude='./*.nsys-rep' --exclude='./*.sqlite' --exclude='./*_cuda_gpu_trace.csv' . 2>/dev/null | tar xf - -C logs/$POD/results/results
+for b in $(k exec $POD -- sh -c 'cd /results && ls -d cuda-* scr-* *.nsys-rep *.sqlite *_cuda_gpu_trace.csv 2>/dev/null'); do
     k exec $POD -- cat /results/$b > logs/$POD/results/results/$b
 done
 want=$(k exec $POD -- sh -c 'ls /results | wc -l')
