@@ -99,10 +99,11 @@ matrix_args() {
 bench_args() { echo "bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency $3 --request-rate inf --seed 0 --temperature 0 --input-len $1 --output-len $2"; }
 
 # vLLM's version, the packages pip installs for it (e2e.sh, start.sh s3), and its image at that version.
-export VLLM_VERSION=${VLLM_VERSION:-0.31.0}
-# vLLM 0.31.0's torch pins CUDA 13.0 (cuda-toolkit 13.0.3), but nothing pins the nvcc wheel FlashInfer
-# compiles its sampling kernels with: pip took 13.5.79, whose headers refuse 13.0's ("CUDA compiler
-# and CUDA toolkit headers are incompatible") and the server never came up. Move these with VLLM_VERSION.
+export VLLM_VERSION=${VLLM_VERSION:-0.35.0}
+# vLLM 0.35.0's torch (2.14.0) pins CUDA 13.0 (cuda-toolkit 13.0.3), as 0.31.0's did, but nothing
+# pins the nvcc wheel FlashInfer compiles its sampling kernels with: pip took 13.5.79, whose headers
+# refuse 13.0's ("CUDA compiler and CUDA toolkit headers are incompatible") and the server never
+# came up. Move these with VLLM_VERSION.
 export VLLM_PIP=${VLLM_PIP:-"vllm==$VLLM_VERSION nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88"}
 export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
 
