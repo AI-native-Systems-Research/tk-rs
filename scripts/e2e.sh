@@ -85,7 +85,7 @@ conc_cells() {
 }
 
 # ── setup ───────────────────────────────────────────────────────────
-apt_setup python3 python3-venv python3-pip binutils
+apt_setup python3 python3-venv python3-pip binutils $VLLM_APT
 rustup_setup
 run env sh -c 'nvidia-smi; nvcc --version; rustc --version'
 nvidia-smi --query-gpu=pci.bus_id,name,uuid,clocks.max.sm --format=csv,noheader > /results/gpu-bus.txt
