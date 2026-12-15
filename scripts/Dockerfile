@@ -8,5 +8,5 @@
 # holding it, renamed to `cuda`:
 #   docker build --platform linux/amd64 -f scripts/Dockerfile \
 #     -t "$SCRATCHY_IMAGE_REPO:<sha8>-<stem>" <dir>        # the tag start.sh and images.sh read
-FROM --platform=linux/amd64 nvidia/cuda:12.9.1-base-ubuntu22.04
+FROM --platform=linux/amd64 nvidia/cuda:12.9.1-base-ubuntu24.04
 COPY cuda /usr/local/bin/cuda
