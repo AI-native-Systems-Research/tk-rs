@@ -181,8 +181,8 @@ stamp weights_done' ;;
   s3:vllm) BODY_SCRIPT='stamp container_start
 stamp install_start
 export DEBIAN_FRONTEND=noninteractive
-{ apt-get update -qq && apt-get install -y -qq python3-venv python3-pip $VLLM_APT &&
-  $VLLM_PYTHON -m venv /opt/vllm && /opt/vllm/bin/pip install $VLLM_PIP; } > /results/install.log 2>&1 || fail install
+{ apt-get update -qq && apt-get install -y -qq python3-venv python3-pip &&
+  python3 -m venv /opt/vllm && /opt/vllm/bin/pip install $VLLM_PIP; } > /results/install.log 2>&1 || fail install
 export PATH=/opt/vllm/bin:$PATH
 stamp install_done
 stamp weights_start
@@ -231,10 +231,6 @@ $1- name: VLLM_VERSION
 $1  value: "$VLLM_VERSION"
 $1- name: VLLM_PIP
 $1  value: "$VLLM_PIP"
-$1- name: VLLM_PYTHON
-$1  value: "$VLLM_PYTHON"
-$1- name: VLLM_APT
-$1  value: "$VLLM_APT"
 $1- name: FEATURES
 $1  value: "$(scratchy_features)"
 EOF

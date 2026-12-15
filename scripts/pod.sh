@@ -62,7 +62,7 @@ rustup_setup() { run rustup sh -c "curl -sSf https://sh.rustup.rs | sh -s -- -y 
 # vLLM installs in the background while scratchy builds and runs (pip only downloads);
 # vllm_pip_wait waits for it, and stops the run if it failed.
 vllm_pip_start() {
-  $VLLM_PYTHON -m venv /opt/vllm
+  python3 -m venv /opt/vllm
   ( t0=$(date +%s); /opt/vllm/bin/pip install $VLLM_PIP >/logs/vllm-pip.log 2>&1; rc=$?; echo "EXIT vllm-pip $rc WALL=$(( $(date +%s)-t0 ))s" >> /logs/exits.txt ) &
   VPIP=$!
 }

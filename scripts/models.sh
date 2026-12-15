@@ -105,9 +105,6 @@ export VLLM_VERSION=${VLLM_VERSION:-0.35.0}
 # refuse 13.0's ("CUDA compiler and CUDA toolkit headers are incompatible") and the server never
 # came up. Move these with VLLM_VERSION.
 export VLLM_PIP=${VLLM_PIP:-"vllm==$VLLM_VERSION nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88"}
-# vLLM 0.32+ needs Python 3.11+ (its requires_python), and the pods' Ubuntu 22.04 ships 3.10, so
-# pip saw no release past 0.31.0. vLLM's venv uses the distro's python3.11, which VLLM_APT installs.
-export VLLM_PYTHON=python3.11 VLLM_APT="python3.11 python3.11-venv"
 export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
 
 # The quant preset every model is built at: the CUDA build compiles FP8 only.
