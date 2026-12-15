@@ -121,6 +121,14 @@ OS runtime and samples the CPU, for what the server does on the host around the 
 identical requests, split at the idle gap in the GPU trace. Its numbers are under the profiler, so its
 TTFT is not the page's.
 
+`join.sh REPORT.sqlite FLOOR_DIR [NODE_STEPS]` runs on the driver, not in a pod. It sets an
+`nsys.sh` capture beside the bytes floor (#16): `FLOOR_DIR` is one model's
+`target/tmp/bytes-floor/<stem>/`, which `bytes_floor` writes. Per bucket it prints the replayed
+forwards' wall and busy time, the floor and the gap. Given each captured graph node's step, it also
+prints them per opcode. The steps come from `NODE_STEPS` (`<bucket> <node> <step>` lines), else
+from NVTX ranges named `step <i>` in the report. The node tracing adds about 1 µs per kernel to a
+replayed forward, so a decode capture's TPOT is 5–18% over its warm-up's (27B to 35B, 2026-12-14).
+
 `matrix.sh [C:IN ...]`, one model's concurrency x prompt-length matrix against vLLM, one pod per
 model: it builds the `cuda` CLI with `nvcc` at `SHA` (side B, the page's) and, when `BASE` is set,
 at `BASE` (side A) in a second worktree, and waits for vLLM's background install, so no pip runs
