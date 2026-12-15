@@ -4,7 +4,8 @@
 // a profiler attributes each node a graph capture creates to its step (`scripts/join.sh`). Each is
 // named `step` with the step's index as its payload, so opening one builds no string. NVTX3 is
 // header-only, so Rust reaches it through these two. With no tool attached (Nsight Systems injects
-// one), each call returns at once. No kernel, so nothing to prepare.
+// one), each call returns at once. Host code only, so it lives outside `kernels/`, which holds
+// ThunderKittens kernels only (`kernels_use_thunderkittens`); `build.rs` compiles it beside them.
 
 #include <cstddef>
 #include <nvtx3/nvToolsExt.h>

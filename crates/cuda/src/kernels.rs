@@ -1458,7 +1458,7 @@ unsafe extern "C" {
     fn scratchy_cuda_nvtx_pop() -> i32;
 }
 
-/// An NVTX range open on this thread until dropped (`kernels/nvtx_step.cu`): the player opens one
+/// An NVTX range open on this thread until dropped (`host/nvtx_step.cpp`): the player opens one
 /// around each tape step's launches, named `step` with the step's index as its payload, so a
 /// profiler attributes each node a graph capture creates to its step (`scripts/join.sh`, #16).
 /// With no tool attached, NVTX does nothing.
