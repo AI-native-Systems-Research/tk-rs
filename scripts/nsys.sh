@@ -2,10 +2,11 @@
 # One FP8 model's server under Nsight Systems, at one SHA (pod-side; run through drive.sh, README.md):
 #   NAMESPACE=… MODEL=27b|35b|gemma REPO_URL=… SHA=… ./drive.sh scratchy-cuda-nsys-gemma nsys.sh pins/gemma-4-26b-a4b-it.txt [IN OUT [host]]
 # Builds the `cuda` CLI at SHA with nvcc, serves the pinned checkpoint under `nsys launch` (every
-# kernel a CUDA graph replays traced as its own node), sends 2 warm-up requests, then captures exactly
-# one request of IN prompt tokens and OUT output tokens (default 2048 1: one prefill and its first
-# token) between `nsys start` and `nsys stop`. The bench client sends its own test request first, so
-# the capture holds two identical requests; split them at the idle gap in the GPU trace. With `host`
+# kernel a CUDA graph replays traced as its own node), collecting from boot (each bucket's graph
+# capture, inside `play`'s NVTX step ranges, which `join.sh` reads), sends 2 warm-up requests, then
+# exactly one request of IN prompt tokens and OUT output tokens (default 2048 1: one prefill and its
+# first token) before `nsys stop`. The bench client sends its own test request before each run, so
+# the trace holds five requests of the same shape; split them at the idle gaps in the GPU trace. With `host`
 # as the third argument it also traces the OS runtime (sockets, waits, syscalls) and samples the CPU
 # with context switches, for what the server does on the host around the GPU work; its CUDA API
 # and OS runtime summaries come out beside the kernel ones. Every event, the samples included, is in
@@ -49,11 +50,14 @@ BIN=/root/pr/target/release/cuda
 "$NSYS" launch --session-new=scr --trace=$TRACE --cuda-graph-trace=node \
   $BIN serve $CK $SFLAGS >/logs/serve.log 2>&1 &
 SP=$!
+# Collect from boot: the worker captures each bucket's graph there, each step's launches inside the
+# NVTX range `play` opens for it (`step`, its index the payload), which `join.sh` reads. The warm-up is collected too.
+# CPU sampling and context switches are start-time settings: off for the GPU timeline, on for `host`.
+for _ in $(seq 150); do "$NSYS" sessions list 2>/dev/null | grep -qw scr && break; /bin/sleep 0.2; done
+run nsys-start "$NSYS" start --session=scr $COLLECT --output=/results/$NAME --force-overwrite=true || stop "nsys start"
 waitready 360 $SP || { tail -40 /logs/serve.log | tee -a /logs/exits.txt; stop "serve did not come up under nsys"; }
 A=$(bench_args $IN $OUT 1)
 run warm $BIN $A --num-prompts 2 || stop "warm-up"
-# CPU sampling and context switches are start-time settings: off for the GPU timeline, on for `host`.
-run nsys-start "$NSYS" start --session=scr $COLLECT --output=/results/$NAME --force-overwrite=true || stop "nsys start"
 run capture $BIN $A --num-prompts 1 --save-result --result-dir /results --result-filename $NAME-bench.json || stop "captured request"
 run nsys-stop "$NSYS" stop --session=scr || stop "nsys stop"
 kill $SP 2>/dev/null; wait $SP 2>/dev/null

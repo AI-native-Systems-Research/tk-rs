@@ -1569,6 +1569,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // checked every KV tape has the pool's geometry), and every block a kernel touches is one
         // `forward` checked is inside the pool.
         for (step, s) in tape.steps.iter().enumerate() {
+            // The step's launches inside one NVTX range, `step` with the index as its payload,
+            // which `scripts/join.sh` reads.
+            let _range = kernels::NvtxRange::step(step);
             let launched = 'launch: {
                 match *s {
                     CudaStep::GemvFp8(GemvBf16 {
