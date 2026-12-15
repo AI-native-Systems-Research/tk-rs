@@ -22,7 +22,9 @@
 //! Not modelled: FLOPs, expert-tile padding, the greedy argmax after the tape; the last-row
 //! gather counts the tensor it declares, not the one row it moves.
 //!
-//! It prints one table per tape after a `BYTES_FLOOR` line, and asserts that every part states
+//! It prints one table per tape after a `BYTES_FLOOR` line, writes each step's floor to
+//! `CARGO_TARGET_TMPDIR/bytes-floor/<stem>/m<bucket>.csv` (one line per step, in launch order, for
+//! `scripts/join.sh`), and asserts that every part states
 //! its extents, no touch exceeds its reach, and every loaded weight is read by some step of every
 //! tape. It needs no toolchain and no GPU; CI runs it once per FP8 model, as `tape_dump`. To see
 //! the tables:
@@ -36,6 +38,7 @@
 extern crate scratchy_target_cuda_models as _;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_target_cuda::registry::{self, CudaModelEntry};
@@ -331,8 +334,8 @@ impl Op {
     }
 }
 
-/// The tape's steps by opcode, each its floor's bytes.
-fn floor(tape: &CudaTape) -> BTreeMap<String, Op> {
+/// The tape's steps in launch order, each its opcode and its floor's bytes.
+fn floor(tape: &CudaTape) -> Vec<(String, Op)> {
     let cx = Cx::of(tape);
     let mut weight_read = vec![false; tape.weight_bytes.len()];
     let steps: Vec<Traffic> = (tape.steps.iter())
@@ -359,21 +362,42 @@ fn floor(tape: &CudaTape) -> BTreeMap<String, Op> {
         }
     }
 
-    let mut ops: BTreeMap<String, Op> = BTreeMap::new();
-    for ((s, t), w) in tape.steps.iter().zip(&steps).zip(written) {
-        // Every variant is a tuple variant: its `Debug` starts with its name.
-        let name = format!("{s:?}");
-        let op = name.split('(').next().unwrap_or(&name).to_owned();
-        let step = Op {
-            steps: 1,
-            bytes: [t.weights, cx.touched(&t.reads) + w, t.kv, t.gdn],
-        };
-        ops.entry(op).or_default().add(&step);
-    }
-    ops
+    (tape.steps.iter().zip(&steps).zip(written))
+        .map(|((s, t), w)| {
+            // Every variant is a tuple variant: its `Debug` starts with its name.
+            let name = format!("{s:?}");
+            let op = name.split('(').next().unwrap_or(&name).to_owned();
+            let step = Op {
+                steps: 1,
+                bytes: [t.weights, cx.touched(&t.reads) + w, t.kv, t.gdn],
+            };
+            (op, step)
+        })
+        .collect()
 }
 
-fn print_floor(stem: &str, tape: &CudaTape, ops: &BTreeMap<String, Op>) {
+/// Each step's floor, one CSV line per step in launch order, for the nsys join
+/// (`scripts/join.sh`): `CARGO_TARGET_TMPDIR/bytes-floor/<stem>/m<bucket>.csv`.
+fn write_steps(stem: &str, tape: &CudaTape, steps: &[(String, Op)]) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("bytes-floor")
+        .join(stem);
+    std::fs::create_dir_all(&dir).expect("the floor directory");
+    let mut text = String::from("step,opcode,weights_B,act_B,kv_B,gdn_B,floor_ns\n");
+    for (i, (op, o)) in steps.iter().enumerate() {
+        let [w, a, kv, g] = o.bytes;
+        let ns = o.total() / HBM_BYTES_PER_S * 1e9;
+        text += &format!("{i},{op},{w:.0},{a:.0},{kv:.0},{g:.0},{ns:.1}\n");
+    }
+    let path = dir.join(format!("m{}.csv", tape.bucket_m));
+    std::fs::write(path, text).expect("write a floor file");
+}
+
+fn print_floor(stem: &str, tape: &CudaTape, steps: &[(String, Op)]) {
+    let mut ops: BTreeMap<&str, Op> = BTreeMap::new();
+    for (op, o) in steps {
+        ops.entry(op.as_str()).or_default().add(o);
+    }
     let mut all = Op::default();
     for o in ops.values() {
         all.add(o);
@@ -390,7 +414,7 @@ fn print_floor(stem: &str, tape: &CudaTape, ops: &BTreeMap<String, Op>) {
     );
     println!("| opcode | steps | weights GB | act GB | KV GB | GDN state GB | floor µs | share |");
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
-    let mut rows: Vec<(&str, &Op)> = ops.iter().map(|(k, o)| (k.as_str(), o)).collect();
+    let mut rows: Vec<(&str, &Op)> = ops.iter().map(|(&k, o)| (k, o)).collect();
     rows.sort_by(|a, b| b.1.total().total_cmp(&a.1.total()));
     for (op, o) in rows.into_iter().chain([("all", &all)]) {
         let [w, a, kv, g] = o.bytes.map(|b| b / 1e9);
@@ -411,7 +435,9 @@ fn every_cuda_tape_prints_its_bytes_floor() {
     assert!(!entries.is_empty(), "no CUDA model in this build's scope");
     for e in entries {
         for tape in e.tapes {
-            print_floor(e.stem, tape, &floor(tape));
+            let steps = floor(tape);
+            print_floor(e.stem, tape, &steps);
+            write_steps(e.stem, tape, &steps);
         }
     }
 }
