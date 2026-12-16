@@ -19,7 +19,7 @@ spec:
       effect: NoSchedule
   containers:
     - name: builder
-      # CUDA 12.9 satisfies ThunderKittens' 12.8+ requirement; gcc 13 on 24.04 handles C++20.
+      # CUDA 13.0 (the R580 driver's own toolkit) satisfies ThunderKittens' 12.8+ and cuda-oxide's 13+; gcc 13 on 24.04 handles C++20.
       image: ${IMAGE}
       command: ["sleep", "14400"]
       # Big-model runs (the 35B checkpoint, the HF f32 reference) need reserved host memory and

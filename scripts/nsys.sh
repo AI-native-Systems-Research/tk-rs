@@ -33,7 +33,7 @@ esac
 
 # ── setup: the toolchain, Nsight Systems (from the CUDA apt repository the image carries), the checkpoint
 apt_setup python3-venv
-command -v nsys >/dev/null || run nsys-apt sh -c 'apt-get install -y -qq cuda-nsight-systems-12-9 || apt-get install -y -qq nsight-systems' || stop "Nsight Systems install"
+command -v nsys >/dev/null || run nsys-apt sh -c 'apt-get install -y -qq cuda-nsight-systems-13-0 || apt-get install -y -qq nsight-systems' || stop "Nsight Systems install"
 NSYS=$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys /usr/local/cuda/bin/nsys 2>/dev/null | head -1)
 [ -x "$NSYS" ] || stop "no nsys binary after the install"
 run versions sh -c "nvidia-smi; nvcc --version; $NSYS --version" || stop "nvidia-smi, nvcc or nsys"

@@ -14,7 +14,7 @@ set -o pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
 : "${NAMESPACE:?set NAMESPACE}"
 WORKDIR=${WORKDIR:-$PWD}
-export IMAGE=${IMAGE:-nvidia/cuda:12.9.1-devel-ubuntu24.04}
+export IMAGE=${IMAGE:-nvidia/cuda:13.0.3-devel-ubuntu24.04}
 export NODE_SELECTOR_KEY=${NODE_SELECTOR_KEY:-cloud.google.com/gke-accelerator}
 export NODE_SELECTOR_VALUE=${NODE_SELECTOR_VALUE:-nvidia-h100-80gb}
 export TOLERATION_KEY=${TOLERATION_KEY:-nvidia.com/gpu}
