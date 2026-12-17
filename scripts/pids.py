@@ -2,8 +2,10 @@
 
 usage: python3 -I pids.py ENGINE SIDE OUT
 For prompts 3 and 4 of /work/prompts.txt: POST /tokenize {"prompt": p} (the default
-add_special_tokens), then the plain coherence step's /v1/completions (32 tokens, temperature 0) and
-its usage.prompt_tokens. Report-only: every error is recorded, and the exit is always 0.
+add_special_tokens), then a /v1/completions of the prompt as text (32 tokens, temperature 0) and its
+usage.prompt_tokens: what each server makes of the bare text. The plain coherence step itself sends
+ids, `<bos>` first, when the checkpoint names one (coh.py, #26). Report-only: every error is
+recorded, and the exit is always 0.
 """
 import json
 import sys

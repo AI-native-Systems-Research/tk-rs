@@ -4,6 +4,13 @@ usage: python3 -I coh.py MODE CK OUT        MODE = scr | vllm | scr-chat | vllm-
 
 The first 5 prompts of /work/prompts.txt (scripts/testdata/prompts.txt), each a greedy
 /v1/completions of 32 tokens to the model /v1/models serves.
+- The plain modes send each prompt as the model expects its text to begin: when CK's
+  tokenizer_config.json names a `bos_token`, as token ids, that token's id and then the prompt's
+  (`/tokenize`, `add_special_tokens: false`), and the server's `usage.prompt_tokens` must count
+  exactly those ids. A tokenizer can name a bos token its post-processor never prepends (Gemma 4's:
+  only its chat template writes `<bos>`), and without it the forward is off its training
+  distribution and both servers' text degenerates (#26). With no `bos_token` (the Qwens), the prompt
+  goes as text, as before.
 - vllm: asks for `logprobs: 2` with token ids, so each record carries vLLM's
   token ids and its top-2 logprobs per position, which cmp.py uses to excuse a divergence.
 - scr: the CUDA worker refuses logprobs (plan.rs `PlanError::Logprobs`), so the same request goes
@@ -45,14 +52,27 @@ def main():
         return chat(mode, ck, out)
     model = call("/v1/models")["data"][0]["id"]
     prompts = [l.rstrip("\n") for l in open("/work/prompts.txt") if l.strip()][:5]
+    bos = bos_token(ck)
+    bos_id = None
+    if bos is not None:
+        ids = ids_of(bos)
+        assert len(ids) == 1, f"bos_token {bos!r} is not one token: {ids}"
+        bos_id = ids[0]
     res, failed = [], 0
     for i, p in enumerate(prompts):
-        body = {"model": model, "prompt": p, "max_tokens": 32, "temperature": 0}
-        if mode == "vllm":
-            body.update({"logprobs": 2, "return_tokens_as_token_ids": True})
         rec = {"idx": i, "prompt": p, "model": model}
         try:
-            c = call("/v1/completions", body)["choices"][0]
+            prompt = p if bos_id is None else [bos_id] + ids_of(p)
+            if bos_id is not None:
+                rec["prompt_ids"] = prompt
+            body = {"model": model, "prompt": prompt, "max_tokens": 32, "temperature": 0}
+            if mode == "vllm":
+                body.update({"logprobs": 2, "return_tokens_as_token_ids": True})
+            reply = call("/v1/completions", body)
+            if bos_id is not None:
+                used = (reply.get("usage") or {}).get("prompt_tokens")
+                assert used == len(prompt), f"usage.prompt_tokens {used} != the {len(prompt)} ids sent"
+            c = reply["choices"][0]
             rec["text"] = c["text"]
             rec["finish_reason"] = c.get("finish_reason")
             if mode == "vllm":
@@ -75,6 +95,12 @@ def main():
 
 def ids_of(text):
     return call("/tokenize", {"prompt": text, "add_special_tokens": False})["tokens"]
+
+
+def bos_token(ck):
+    # tokenizer_config.json's bos_token: a string, an AddedToken-style {"content": ...}, or null.
+    b = json.load(open(f"{ck}/tokenizer_config.json")).get("bos_token")
+    return b.get("content") if isinstance(b, dict) else b
 
 
 def chat(mode, ck, out):

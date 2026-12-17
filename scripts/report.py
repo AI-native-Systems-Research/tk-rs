@@ -3,7 +3,7 @@
 usage: SHA_A=… SHA_B=… MODEL=… python3 -I report.py RESULTS BASELINE_COHERENCE OUT.md
   RESULTS       the pod's /results: ab-{a,b}-r{1,2}-{IN}-{OUT}.json (the bench cells, run in the order
                 A1, B1, A2, B2), coherence-{a,b}.json (each SHA's 5 prompts), coherence-vllm.json
-                (vLLM 0.31.0 in the same pod, with its top-2 logprobs) and gpu-bus.txt;
+                (vLLM $VLLM_VERSION in the same pod, with its top-2 logprobs) and gpu-bus.txt;
   BASELINE_COHERENCE  an earlier run's coherence-scr.json for this model, or a missing file.
 Per SHA and per run: TTFT and TPOT; the mean of the two runs; the delta B − A; each SHA's drift (run
 2 − run 1). Coherence, the D2 rule (cmp.py's `coherence`) against vLLM per SHA, and each SHA's

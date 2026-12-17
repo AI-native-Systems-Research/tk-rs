@@ -17,6 +17,8 @@ import os
 import re
 import sys
 
+# The vLLM the pod runs: models.sh's VLLM_VERSION, which e2e.sh and matrix.sh source.
+VLLM = os.environ.get("VLLM_VERSION", "(VLLM_VERSION unset)")
 CELLS = [(128, 128), (512, 128), (2048, 128), (128, 512)]
 POOL_TOKENS = 129 * 64
 # §3.2-3.3: the expected scratchy TPOT ranges (ms), TTFT at 128 and 2048 (ms), and GPU after load (GB).
@@ -120,7 +122,7 @@ def chat_report(tag, res, out):
     side (the same ids rule out the template before a divergence is blamed on the forward), and a
     plain verdict line for a token-0 divergence against a large vLLM gap."""
     scr, vllm = load(f"{res}/coherence-scr-chat.json"), load(f"{res}/coherence-vllm-chat.json")
-    L = [f"# {tag}: chat-templated coherence, scratchy against vLLM 0.31.0 in the same pod\n"]
+    L = [f"# {tag}: chat-templated coherence, scratchy against vLLM {VLLM} in the same pod\n"]
     L.append("Each of the 5 prompts as one user message to `/v1/chat/completions`, `max_tokens 32`, "
              "temperature 0, `chat_template_kwargs {\"enable_thinking\": false}`. vLLM with "
              "`logprobs: true, top_logprobs: 2`; scratchy without logprobs, its ids from `/tokenize` "
@@ -167,7 +169,7 @@ def main():
         return chat_report(*sys.argv[2:5])
     tag, res, s0, out = sys.argv[1:5]
     exp = EXPECT.get(tag, {})
-    L = [f"# {tag}: scratchy against vLLM 0.31.0 in the same pod\n"]
+    L = [f"# {tag}: scratchy against vLLM {VLLM} in the same pod\n"]
     L.append("One request at a time (`--max-concurrency 1`, batch size 1), `--ignore-eos`, temperature 0, "
              "`scr bench serve --dataset-name random`, 10 requests after 2 warm-ups. "
              "Both servers: `--max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8`; vLLM also `--max-model-len 8192`.\n")
