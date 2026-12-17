@@ -11,7 +11,7 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `NAMESPACE` | the namespace the pod runs in | required |
 | `KUBE_CONTEXT` | the kubectl context | kubectl's current one |
 | `WORKDIR` | where `logs/<pod>/` is written | the current directory |
-| `IMAGE` | the pod's image (CUDA 12.8+ devel) | `nvidia/cuda:12.9.1-devel-ubuntu24.04` |
+| `IMAGE` | the pod's image (CUDA 12.8+ devel) | `nvidia/cuda:13.0.3-devel-ubuntu24.04` |
 | `NODE_SELECTOR_KEY`, `NODE_SELECTOR_VALUE` | the H100 node pool | `cloud.google.com/gke-accelerator`, `nvidia-h100-80gb` (GKE) |
 | `TOLERATION_KEY`, `TOLERATION_VALUE` | the pool's `NoSchedule` taint | `nvidia.com/gpu`, `present` (GKE) |
 | `HF_SECRET` | a Kubernetes Secret holding a Hugging Face token under the key `token` (optional: the pinned checkpoints are public) | `hf-token` |
@@ -22,7 +22,7 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
 | `SCRATCHY_IMAGE_REPO` (`start.sh` s1, s2 scratchy; `images.sh`) | where the scratchy runtime images (`Dockerfile`) were pushed, e.g. `quay.io/<you>/scratchy-cuda`; each model's image is `<repo>:<sha8>-<stem>` at `SHA` (`models.sh`'s `scratchy_image`) | required |
 | `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION`, `VLLM_PIP` (`start.sh` s3, `e2e.sh`) | vLLM's image, the version pip installs, and everything pip installs for it: vLLM plus the nvcc wheels pinned to its torch's CUDA, which move with `VLLM_VERSION` | `models.sh`'s: `vllm/vllm-openai:v<VLLM_VERSION>`, `0.35.0`, `vllm==<VLLM_VERSION> nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88` |
-| `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:12.9.1-devel-ubuntu24.04` |
+| `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:13.0.3-devel-ubuntu24.04` |
 | `DRY_RUN` (`start.sh`) | `1`: render the pod and print it through `kubectl --dry-run=client -o yaml`, creating nothing | unset |
 
 A token is never written to a file: the pod reads it from the Secret, as `HF_TOKEN`.
@@ -94,7 +94,7 @@ NAMESPACE=… REPO_URL=… SHA=… MODEL=27b ./drive.sh scratchy-cuda-smoke-27b 
      first into the pod's own `emptyDir`, outside the clock (its time is kept as the `weights`
      phase); the start time is schedule + pull + server init + first answer;
    - `s2`, weights downloaded: the same, with the download inside the clock (creation to answer);
-   - `s3`, install: `nvidia/cuda:12.9.1-devel-ubuntu24.04`, then apt, rustup, clone and `cargo build`
+   - `s3`, install: `nvidia/cuda:13.0.3-devel-ubuntu24.04`, then apt, rustup, clone and `cargo build`
      (scratchy at `SHA`) or a venv and `pip install $VLLM_PIP`, then the download, all on
      the clock.
 
@@ -232,7 +232,7 @@ for it.
 `vllm-ref-test.sh [RUNS]` is the CPU check: synthetic runs for each rule, and, given a folder of real
 full matrix runs (`27b`, `35b`, `gemma`), those kept and compared against a smoke at today's settings.
 
-`Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:12.9.1-base-ubuntu24.04`
+`Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:13.0.3-base-ubuntu24.04`
 plus `COPY cuda`, amd64, one image per model (the model is fixed when the binary is compiled).
 Each is pushed as `$SCRATCHY_IMAGE_REPO:<sha8>-<stem>`, the tag `start.sh` pulls for that commit.
 `images.sh` reads every model's scratchy image and vLLM's image from the registry and writes

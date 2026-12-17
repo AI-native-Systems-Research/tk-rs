@@ -21,7 +21,7 @@
 #   SCRATCHY_IMAGE_REPO  where that image was pushed (s1, s2 scratchy), e.g. quay.io/<you>/scratchy-cuda
 #   VLLM_VERSION, VLLM_PIP (s3), VLLM_IMAGE (s1, s2)  default models.sh's
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
-#                   nvidia/cuda:12.9.1-devel-ubuntu24.04
+#                   nvidia/cuda:13.0.3-devel-ubuntu24.04
 #   REPO_URL        the repository s3 clones (tk-rs)
 #   DRY_RUN=1       render the pod and print it through `kubectl --dry-run=client -o yaml`; create
 #                   nothing
@@ -99,7 +99,7 @@ model_pins "$MODEL" || notrun "MODEL must be 27b, 35b or gemma"
 : "${NAMESPACE:?set NAMESPACE}"
 WORKDIR=${WORKDIR:-$PWD}
 DOWNLOADER_IMAGE=${DOWNLOADER_IMAGE:-python:3.12-slim}
-CUDA_DEVEL_IMAGE=${CUDA_DEVEL_IMAGE:-nvidia/cuda:12.9.1-devel-ubuntu24.04}
+CUDA_DEVEL_IMAGE=${CUDA_DEVEL_IMAGE:-nvidia/cuda:13.0.3-devel-ubuntu24.04}
 export NODE_SELECTOR_KEY=${NODE_SELECTOR_KEY:-cloud.google.com/gke-accelerator}
 export NODE_SELECTOR_VALUE=${NODE_SELECTOR_VALUE:-nvidia-h100-80gb}
 export TOLERATION_KEY=${TOLERATION_KEY:-nvidia.com/gpu}
