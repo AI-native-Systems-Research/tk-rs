@@ -51,13 +51,14 @@ repository and every SHA a script needs; `clone_at SHA [BASE]`: `/root/pr` check
 `/root/base` a worktree at `BASE`, each checked), and the setup steps (apt and rustup, each script
 naming its own extra packages and components; vLLM's pip in the background, `vllm_pip_start` and
 `vllm_pip_wait`; the `huggingface_hub` venv and the checkpoint). `drive.sh` copies it in beside
-`models.sh`, and `e2e.sh`, `kernels.sh`, `nsys.sh` and `matrix.sh` source it as `/work/pod.sh`.
-`kernels.sh` serves no model, so it does not source `models.sh`.
+`models.sh`, and `e2e.sh`, `kernels.sh`, `oxide.sh`, `nsys.sh` and `matrix.sh` source it as `/work/pod.sh`.
+`kernels.sh` and `oxide.sh` serve no model, so they do not source `models.sh`.
 
 ## The order
 
 ```bash
 NAMESPACE=… REPO_URL=… SHA=… BASE=… ./drive.sh scratchy-cuda-k kernels.sh -
+NAMESPACE=… REPO_URL=… SHA=… ./drive.sh scratchy-cuda-oxide oxide.sh -
 NAMESPACE=… REPO_URL=… SHA_A=… SHA_B=… ./chain.sh
 NAMESPACE=… SHA=… SCRATCHY_IMAGE_REPO=… ./start.sh s1 scratchy 27b 1    # and vllm, s2, s3 (REPO_URL)
 SHA=… SCRATCHY_IMAGE_REPO=… ./images.sh
@@ -69,6 +70,11 @@ NAMESPACE=… REPO_URL=… SHA=… MODEL=27b ./drive.sh scratchy-cuda-smoke-27b 
 1. `kernels.sh`, the GPU suite at `SHA`: the build, the ThunderKittens source check, ptxas over
    every kernel (0 spills), every CUDA test binary built with `nvcc` (and at `BASE`, compared by
    `ab.py`), the FP8 tape tests, and the CLI build, which must link no cuBLAS or cuDNN.
+
+   `oxide.sh`, the kernel tier over cuda-oxide (`oxide/`, #15 phase 1) at `SHA`: `oxide-build.sh`
+   (the toolchain, `cargo oxide build --arch sm_90a`, ptxas with 0 bytes of stack and spills; CI's
+   `oxide` job runs the same script, without a GPU), then the spike against the tier's own
+   `gemv_fp8_tc.o`: every case bit-identical (`SPIKE_PASS`), and one timed case.
 2. `chain.sh`, the end-to-end A/B: `e2e.sh` once per model (`MODEL=27b|35b|gemma`, the checkpoint
    pinned to `pins/`), one pod each, one after another. Both SHAs build in one pod and serve on the
    same GPU, A1, B1, A2, B2; vLLM serves the same checkpoint in the same pod as the reference, twice,
@@ -250,7 +256,7 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
 - `EXIT <step> <code> WALL=<s>`: one step, its exit code and wall time (`/logs/<step>.log` holds
   its output);
 - `STOP: <why>`: a step the run cannot go on without failed; the script ends there;
-- `K_DONE` (`kernels.sh`), `MODEL_DONE` (`e2e.sh`), `NSYS_DONE` (`nsys.sh`), `MATRIX_DONE`
+- `K_DONE` (`kernels.sh`, `oxide.sh`), `MODEL_DONE` (`e2e.sh`), `NSYS_DONE` (`nsys.sh`), `MATRIX_DONE`
   (`matrix.sh`): the script's last line, which `drive.sh` waits for;
 - `SEQS <tag> <L> server_info|unreported|flag` (`matrix.sh`): a server's sequence limit and where it
   came from: scratchy's `/server_info`, a scratchy server that did not report one or

@@ -1,0 +1,68 @@
+//! Warpgroup MMA: `warpgroup::mma_ABt` of an `StFp8<64, C>` (A, the M side: WGMMA's m64) by an
+//! `StFp8<32, C>` (B, the N side: n32) into an `RtFl16x32` (TK/ops/group/mma/warpgroup.cuh,
+//! TK/ops/group/mma/base/64x32.impl). FP8 WGMMA is not upstream in cuda-oxide (its WGMMA covers
+//! bf16, f16 and tf32): this is TK's PTX.
+
+use crate::rt::RtFl16x32;
+use crate::st::StFp8;
+use cuda_device::ptx_asm;
+
+/// `mma_fence(acc)`: pin the accumulator's registers, then `wgmma.fence` and the async-proxy fence.
+#[inline(always)]
+pub unsafe fn mma_fence(acc: &mut RtFl16x32) {
+    for v in acc.r.iter_mut() {
+        unsafe { ptx_asm!("", inout("+f") * v, clobber("memory")) };
+    }
+    unsafe {
+        ptx_asm!(
+            "wgmma.fence.sync.aligned;\nfence.proxy.async.shared::cta;",
+            clobber("memory")
+        )
+    };
+}
+
+/// `mma_commit_group`.
+#[inline(always)]
+pub unsafe fn mma_commit_group() {
+    unsafe { ptx_asm!("wgmma.commit_group.sync.aligned;", clobber("memory")) };
+}
+
+/// `mma_async_wait<0>`.
+#[inline(always)]
+pub unsafe fn mma_async_wait() {
+    unsafe { ptx_asm!("wgmma.wait_group.sync.aligned 0;", clobber("memory")) };
+}
+
+/// One `wgmma.mma_async m64n32k32 f32.e4m3.e4m3`, scale-d 1 (accumulate), imm-scale-a/b 1.
+#[inline(always)]
+pub unsafe fn wgmma_m64n32k32_e4m3(acc: &mut RtFl16x32, a: u64, b: u64) {
+    let r = &mut acc.r;
+    let scale_d: u32 = 1;
+    unsafe {
+        ptx_asm!(
+            "{\n.reg .pred p;\nsetp.ne.b32 p, %18, 0;\nwgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, %16, %17, p, 1, 1;\n}",
+            inout("+f") r[0], inout("+f") r[1], inout("+f") r[2], inout("+f") r[3],
+            inout("+f") r[4], inout("+f") r[5], inout("+f") r[6], inout("+f") r[7],
+            inout("+f") r[8], inout("+f") r[9], inout("+f") r[10], inout("+f") r[11],
+            inout("+f") r[12], inout("+f") r[13], inout("+f") r[14], inout("+f") r[15],
+            in("l") a,
+            in("l") b,
+            in("r") scale_d,
+            clobber("memory"),
+        )
+    };
+}
+
+/// `warpgroup::mma_ABt(acc, a, b)` over one C-wide K step: `mma_fence`, the `C / 32` K chunks in
+/// order, `mma_commit_group`. The tiles' types fix the shape: A's 64 rows are m64, B's 32 are n32,
+/// and both share the K step C.
+#[inline(always)]
+pub unsafe fn mma_abt<const C: u32>(acc: &mut RtFl16x32, a: StFp8<64, C>, b: StFp8<32, C>) {
+    unsafe {
+        mma_fence(acc);
+        for k in 0..StFp8::<64, C>::CHUNKS {
+            wgmma_m64n32k32_e4m3(acc, a.chunk_descriptor(k), b.chunk_descriptor(k));
+        }
+        mma_commit_group();
+    }
+}

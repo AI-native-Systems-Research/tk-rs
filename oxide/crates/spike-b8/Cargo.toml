@@ -1,0 +1,14 @@
+[package]
+name = "scratchy-target-cuda-spike-b8"
+description = "#15's spike: gemv_fp8_tc.cu's B8 over the tiles crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cuda-bindings.workspace = true
+cuda-core.workspace = true
+cuda-device.workspace = true
+cuda-host.workspace = true
+scratchy-target-cuda-tiles.workspace = true
+libloading = "0.8"

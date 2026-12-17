@@ -1,0 +1,9 @@
+[package]
+name = "scratchy-target-cuda-tiles"
+description = "ThunderKittens' tile types and Hopper intrinsics as cuda-oxide device code"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND MIT"
+
+[dependencies]
+cuda-device.workspace = true

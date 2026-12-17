@@ -42,6 +42,18 @@ jobs:
       # --locked, as the pods build (start.sh): a stale Cargo.lock fails here, not on the H100.
       - run: scripts/ci.sh --locked
 
+  # The kernel tier over cuda-oxide (`oxide/`), compiled for sm_90a with ptxas's 0-stack, 0-spill
+  # gate (scripts/oxide-build.sh). Compile only: oxide.sh runs it on an H100 (scripts/README.md).
+  oxide:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/oxide-build.sh
+
   # The same checks against scratchy's main, every crate path-patched onto it
   # (scripts/scratchy-patch.sh). A failure names the scratchy commit that breaks this repository:
   # the signal to move the pinned rev (README.md, "Following scratchy").
