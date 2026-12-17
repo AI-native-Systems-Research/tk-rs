@@ -2,13 +2,17 @@
 
 usage: SHA_A=… SHA_B=… MODEL=… python3 -I report.py RESULTS BASELINE_COHERENCE OUT.md
   RESULTS       the pod's /results: ab-{a,b}-r{1,2}-{IN}-{OUT}.json (the bench cells, run in the order
-                A1, B1, A2, B2), coherence-{a,b}.json (each SHA's 5 prompts), coherence-vllm.json
-                (vLLM $VLLM_VERSION in the same pod, with its top-2 logprobs) and gpu-bus.txt;
+                A1, B1, A2, B2), coherence-{a,b}.json and coherence-chat-scr-{a,b}.json (each
+                SHA's 5 prompts, raw and through the chat template), coherence-vllm.json and
+                coherence-chat-vllm.json (vLLM $VLLM_VERSION in the same pod, with its top-2
+                logprobs) and gpu-bus.txt;
   BASELINE_COHERENCE  an earlier run's coherence-scr.json for this model, or a missing file.
 Per SHA and per run: TTFT and TPOT; the mean of the two runs; the delta B − A; each SHA's drift (run
-2 − run 1). Coherence, the D2 rule (cmp.py's `coherence`) against vLLM per SHA, and each SHA's
-first differing token index against the baseline's tokens. Exit 1 when a cell or a coherence file
-is missing or B's D2 verdict is not 5/5 PASS.
+2 − run 1). Coherence, the D2 rule (cmp.py's `coherence`) against vLLM per SHA: gated on the
+chat-templated prompts, the way these instruction-tuned checkpoints are served (Gemma's raw text
+degenerates on both servers, #26), and reported on the raw ones with each SHA's first differing
+token index against the baseline's tokens. Exit 1 when a cell or a coherence file is missing, B's
+chat D2 verdict is not 5/5 PASS, or B's rendered chat prompts differ from vLLM's.
 """
 import importlib.util
 import json
@@ -79,7 +83,7 @@ for side, name in SHAS:
         continue
     rows, verdicts = cmp.coherence(scr, vllm)
     passed = sum(v == "PASS" for v in verdicts)
-    L += [f"## Coherence, {name} (D2: non-empty, and the first 8 tokens equal vLLM's or vLLM's top-2 gap < 1.0 nat at the first difference): {passed}/{len(verdicts)} PASS", "",
+    L += [f"## Coherence, raw, {name} (reported; D2: non-empty, and the first 8 tokens equal vLLM's or vLLM's top-2 gap < 1.0 nat at the first difference): {passed}/{len(verdicts)} PASS", "",
           "| prompt | first differing token vs vLLM | vLLM top-2 gap (nat) | verdict | why | repeat rule | first differing token vs the baseline |",
           "|---|---|---|---|---|---|---|"]
     w1_recs = {r["idx"]: r for r in (w1c or {}).get("records", [])}
@@ -96,8 +100,32 @@ for side, name in SHAS:
         L.append(f"| {idx} | {'-' if first is None else first} | {'-' if gap is None else f'{gap:.3f}'} "
                  f"| {verdict} | {why} | {repeat} | {vs_w1} |")
     L.append("")
+
+# The gate: D2 over the chat-templated prompts, which both servers must render to the same ids.
+chat_vllm = load("coherence-chat-vllm.json")
+v_ids = {r["idx"]: r.get("prompt_ids") for r in (chat_vllm or {}).get("records", [])}
+for side, name in SHAS:
+    scr = load(f"coherence-chat-scr-{side}.json")
+    if scr is None:
+        continue
+    rows, verdicts = cmp.coherence(scr, chat_vllm)
+    passed = sum(v == "PASS" for v in verdicts)
+    s_ids = {r["idx"]: r.get("prompt_ids") for r in scr["records"]}
+    L += [f"## Coherence, chat, {name} (the gate; D2 as above, over the chat-templated prompts): {passed}/{len(verdicts)} PASS", "",
+          "| prompt | rendered prompt ids as vLLM's | first differing token vs vLLM | vLLM top-2 gap (nat) | verdict | why | repeat rule |",
+          "|---|---|---|---|---|---|---|"]
+    differ = []
+    for idx, _, _, first, gap, verdict, why, repeat in rows:
+        same = s_ids.get(idx) is not None and s_ids.get(idx) == v_ids.get(idx)
+        if not same:
+            differ.append(idx)
+        L.append(f"| {idx} | {'yes' if same else 'NO'} | {'-' if first is None else first} "
+                 f"| {'-' if gap is None else f'{gap:.3f}'} | {verdict} | {why} | {repeat} |")
+    L.append("")
     if side == "b" and (passed != 5 or len(verdicts) != 5):
-        bad.append(f"{name} coherence {passed}/{len(verdicts)} PASS (D2 needs 5/5)")
+        bad.append(f"{name} chat coherence {passed}/{len(verdicts)} PASS (D2 needs 5/5)")
+    if side == "b" and differ:
+        bad.append(f"{name} chat prompts {differ}: rendered to other ids than vLLM's (compare the templates)")
 if bad:
     L += ["## Problems", ""] + [f"- {b}" for b in bad]
 open(out, "w").write("\n".join(L) + "\n")

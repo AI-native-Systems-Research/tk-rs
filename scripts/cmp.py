@@ -154,7 +154,7 @@ def chat_report(tag, res, out):
     L.append(f"\nCoherence (chat): {verdicts.count('PASS')}/{len(verdicts)} PASS.")
     if forward_bug:
         msg = (f"prompts {forward_bug}: the same rendered prompt, and scratchy's first token differs "
-               "from vLLM's where vLLM's top-2 gap is at least 1 nat: a Gemma forward bug, to "
+               "from vLLM's where vLLM's top-2 gap is at least 1 nat: a forward bug, to "
                "diagnose before S8")
         warn(msg)
         L.append(f"\n**VERDICT: {msg}.**")
