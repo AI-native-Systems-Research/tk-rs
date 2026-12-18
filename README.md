@@ -28,8 +28,9 @@ crates/cli/        scratchy-target-cuda-cli: the `cuda` binary
 oxide/            the kernel tier over cuda-oxide (#15, phase 1): its own workspace on cuda-oxide's
                    toolchain, built by `cargo oxide` (scripts/oxide-build.sh): `tiles`, the
                    ThunderKittens primitives in Rust; `fixtures`, each primitive's cases against
-                   TK's own (`fixtures/tk/*.cu`) byte for byte; and `spike-b8`, B8 over them
-                   checked against TK's B8 bit for bit
+                   TK's own (`fixtures/tk/*.cu`) and each ported live kernel against the tier's
+                   own build of it, byte for byte; and `spike-b8`, B8 over them checked against
+                   TK's B8 bit for bit
 scripts/           the H100 drivers (scripts/README.md)
 ```
 

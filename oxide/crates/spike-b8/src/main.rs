@@ -9,24 +9,18 @@
 //! `ptxas -v` (no spills, no stack) is the build's half of the gate, read from its log.
 
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::time::Instant;
 
-use cuda_core::sys::{
-    self as cuda_sys, CUtensorMap, CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
-    CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-    CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
-    CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_NONE,
-    CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B, cuTensorMapEncodeTiled,
-};
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
-use cuda_device::tma::TmaDescriptor;
 use cuda_device::{cuda_module, kernel, launch_bounds, launch_contract, thread};
 
+use scratchy_target_cuda_tiles::dtype::Fp8e4m3;
+use scratchy_target_cuda_tiles::gl::Gl;
 use scratchy_target_cuda_tiles::ring::Ring;
 use scratchy_target_cuda_tiles::st::StFp8e4m3;
 use scratchy_target_cuda_tiles::sync::WARPGROUP;
+use scratchy_target_cuda_tiles::tma::TensorMap;
 
 /// B8's instance (`tc_b8`), every constant a parameter of its types: a CTA's 64 weight rows by one
 /// 256-wide K step (`W`), the 32 activation rows WGMMA's n32 reads (`X`), a ring of 4 stages with
@@ -34,6 +28,8 @@ use scratchy_target_cuda_tiles::sync::WARPGROUP;
 type W = StFp8e4m3<64, 256>;
 type X = StFp8e4m3<32, 256>;
 type B8Ring = Ring<4, 1024, W, X>;
+/// B8's `gl`s: e4m3 `[1, depth, rows, k]`, their maps along axis 2 (TK's default for a tile).
+type Fp8Gl = Gl<Fp8e4m3, 1, -1, -1, -1>;
 const THREADS: u32 = 2 * WARPGROUP;
 
 // `#[launch_bounds]` and `#[launch_contract]` take literals: the types above must agree with them.
@@ -49,6 +45,7 @@ const _: () = assert!(
 #[cuda_module]
 mod kernels {
     use super::*;
+    use scratchy_target_cuda_tiles::gl::Coord;
     use scratchy_target_cuda_tiles::mma::{mma_abt, mma_async_wait, mma_fence};
     use scratchy_target_cuda_tiles::rt::RtFl16x32;
     use scratchy_target_cuda_tiles::rv::ColVec;
@@ -62,10 +59,10 @@ mod kernels {
     #[launch_bounds(256, 2)]
     #[launch_contract(domain = 2, block = (256, 1, 1), dynamic_shared = 99328, dynamic_shared_alignment = 1024, min_compute_capability = (9, 0))]
     pub unsafe fn gemv_fp8_b8<const EXPERT: bool, const F32: bool>(
-        #[grid_constant] x: &TmaDescriptor,
-        #[grid_constant] b0: &TmaDescriptor,
-        #[grid_constant] b1: &TmaDescriptor,
-        #[grid_constant] b2: &TmaDescriptor,
+        #[grid_constant] x: &TensorMap<X, 2>,
+        #[grid_constant] b0: &TensorMap<W, 2>,
+        #[grid_constant] b1: &TensorMap<W, 2>,
+        #[grid_constant] b2: &TensorMap<W, 2>,
         a_scale: *const f32,
         s: [*const f32; 3],
         c: [*mut u8; 3],
@@ -137,9 +134,19 @@ mod kernels {
                             sync::wait(done(st), B8Ring::refill_phase(j));
                         }
                         if tid % WARP == 0 {
-                            sync::expect_bytes::<{ B8Ring::STAGE_BYTES }>(arrived(st));
-                            tma::load_async(x_s(st), x, arrived(st), 0, xrow, 0, j);
-                            tma::load_async(w_s(st), b, arrived(st), 0, depth, local, j);
+                            tma::expect_bytes(arrived(st), B8Ring::STAGE_BYTES);
+                            tma::load_async(
+                                x_s(st),
+                                x,
+                                Coord::new(0, xrow as i32, 0, j as i32),
+                                arrived(st),
+                            );
+                            tma::load_async(
+                                w_s(st),
+                                b,
+                                Coord::new(0, depth as i32, local as i32, j as i32),
+                                arrived(st),
+                            );
                         }
                     }
                 }
@@ -212,51 +219,6 @@ mod kernels {
             }
         }
     }
-}
-
-/// TK's 5-D map of an e4m3 `[1, depth, rows, k]` view whose box is one `st_fp8e4m3<R, C>`
-/// (`TK/types/global/tma.cuh`, swizzled, axis 2): dims `{128, rows, ⌈k/128⌉, depth, 1}`, box
-/// `{128, R, C / 128, 1, 1}`, 128B swizzle (one 128-byte atom per box column).
-fn tensor_map<const R: u32, const C: u32>(
-    ptr: u64,
-    depth: u64,
-    rows: u64,
-    k: u64,
-) -> TmaDescriptor {
-    let atom = StFp8e4m3::<R, C>::SWIZZLE_ELEMENTS;
-    let mut map = MaybeUninit::<CUtensorMap>::uninit();
-    let dims: [u64; 5] = [u64::from(atom), rows, k.div_ceil(u64::from(atom)), depth, 1];
-    let strides: [u64; 4] = [k, u64::from(atom), rows * k, depth * rows * k];
-    let boxes: [u32; 5] = [
-        atom,
-        StFp8e4m3::<R, C>::ROWS,
-        StFp8e4m3::<R, C>::ATOMS,
-        1,
-        1,
-    ];
-    let elem: [u32; 5] = [1; 5];
-    let r = unsafe {
-        cuTensorMapEncodeTiled(
-            map.as_mut_ptr(),
-            CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
-            5,
-            ptr as *mut c_void,
-            dims.as_ptr(),
-            strides.as_ptr(),
-            boxes.as_ptr(),
-            elem.as_ptr(),
-            CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
-            CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
-            CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_NONE,
-            CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-        )
-    };
-    assert_eq!(
-        r,
-        cuda_sys::cudaError_enum_CUDA_SUCCESS,
-        "cuTensorMapEncodeTiled"
-    );
-    unsafe { map.as_ptr().cast::<TmaDescriptor>().read() }
 }
 
 /// One B8 launch's shape, as `scratchy_cuda_gemv_fp8_b8` takes it.
@@ -526,25 +488,31 @@ fn launch_ours(
     run: &Run,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let expert = c.experts > 0;
-    let depth = u64::from(if expert { c.experts } else { 1 });
+    let depth = if expert { c.experts } else { 1 };
     let at = |i: usize| i.min(c.count as usize - 1);
     let rows = |i: usize| if expert { c.expert_rows } else { c.n[at(i)] };
-    let x = tensor_map::<{ X::ROWS }, { X::COLS }>(
-        run.q.cu_deviceptr(),
-        u64::from(run.a_rows),
+    // The activations are `[1, a_rows, 1, k]`: a row per depth, the box's other 31 rows filled.
+    let x = TensorMap::<X, 2>::new(Fp8Gl::new(
+        run.q.cu_deviceptr() as *mut Fp8e4m3,
         1,
-        u64::from(c.k),
-    );
-    let b: Vec<TmaDescriptor> = (0..3)
+        run.a_rows,
+        1,
+        c.k,
+    ))
+    .map_err(|e| format!("cuTensorMapEncodeTiled: {e}"))?;
+    let b = [0, 1, 2]
         .map(|i| {
-            tensor_map::<{ W::ROWS }, { W::COLS }>(
-                run.b[at(i)].cu_deviceptr(),
+            TensorMap::<W, 2>::new(Fp8Gl::new(
+                run.b[at(i)].cu_deviceptr() as *mut Fp8e4m3,
+                1,
                 depth,
-                u64::from(rows(i)),
-                u64::from(c.k),
-            )
+                rows(i),
+                c.k,
+            ))
         })
-        .collect();
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cuTensorMapEncodeTiled: {e}"))?;
     let (all, start1, start2, k_steps, tail_from, tail_to) = geometry(c);
     let s = [0, 1, 2].map(|i| run.s[at(i)].cu_deviceptr() as *const f32);
     let o = [0, 1, 2].map(|i| run.ours[at(i)].cu_deviceptr() as *mut u8);

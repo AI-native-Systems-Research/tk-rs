@@ -1,12 +1,22 @@
 //! The element types a TK tile holds (TK/common/base_types.cuh), and the tile dimensions they set
-//! (TK/common/util.cuh): `bf16`, `float` and `fp8e4m3`, each its storage bits in Rust.
+//! (TK/common/util.cuh): `bf16`, `float` and `fp8e4m3`, each its storage bits in Rust, and `int`,
+//! which a `gl` of indices holds.
 //!
 //! TK's `packing<T>` (unpacked and packed forms) is carried by the converters
 //! ([`crate::convert`]); a tile's element is always the unpacked type.
 
-/// An element a shared or global TK type holds: its size, as `sizeof(T)`.
+use cuda_core::sys::{
+    CUtensorMapDataType, CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+    CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+    CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_INT32,
+    CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
+};
+
+/// An element a shared or global TK type holds: its size, as `sizeof(T)`, and the tensor-map
+/// element format `create_tensor_map` encodes it as (TK/types/global/tma.cuh's `tma_format`).
 pub trait Dtype: Copy {
     const BYTES: u32;
+    const TMA_FORMAT: CUtensorMapDataType;
 }
 
 /// `bf16` (`__nv_bfloat16`): its 16 bits.
@@ -36,12 +46,21 @@ pub struct Bf16x2(pub u32);
 
 impl Dtype for Bf16 {
     const BYTES: u32 = 2;
+    const TMA_FORMAT: CUtensorMapDataType =
+        CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
 }
 impl Dtype for f32 {
     const BYTES: u32 = 4;
+    const TMA_FORMAT: CUtensorMapDataType =
+        CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
 }
 impl Dtype for Fp8e4m3 {
     const BYTES: u32 = 1;
+    const TMA_FORMAT: CUtensorMapDataType = CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8;
+}
+impl Dtype for i32 {
+    const BYTES: u32 = 4;
+    const TMA_FORMAT: CUtensorMapDataType = CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_INT32;
 }
 
 /// `BASE_TILE_DIM`.
