@@ -1,10 +1,11 @@
-//! Warpgroup MMA: `warpgroup::mma_ABt` of an `StFp8<64, C>` (A, the M side: WGMMA's m64) by an
-//! `StFp8<32, C>` (B, the N side: n32) into an `RtFl16x32` (TK/ops/group/mma/warpgroup.cuh,
+//! Warpgroup MMA: `warpgroup::mma_ABt` of an `st_fp8e4m3<64, C>` (A, the M side: WGMMA's m64) by an
+//! `st_fp8e4m3<32, C>` (B, the N side: n32) into an `RtFl16x32` (TK/ops/group/mma/warpgroup.cuh,
 //! TK/ops/group/mma/base/64x32.impl). FP8 WGMMA is not upstream in cuda-oxide (its WGMMA covers
 //! bf16, f16 and tf32): this is TK's PTX.
 
+use crate::dtype::Fp8e4m3;
 use crate::rt::RtFl16x32;
-use crate::st::StFp8;
+use crate::st::{StDescriptor, StFp8e4m3};
 use cuda_device::ptx_asm;
 
 /// `mma_fence(acc)`: pin the accumulator's registers, then `wgmma.fence` and the async-proxy fence.
@@ -57,10 +58,15 @@ pub unsafe fn wgmma_m64n32k32_e4m3(acc: &mut RtFl16x32, a: u64, b: u64) {
 /// order, `mma_commit_group`. The tiles' types fix the shape: A's 64 rows are m64, B's 32 are n32,
 /// and both share the K step C.
 #[inline(always)]
-pub unsafe fn mma_abt<const C: u32>(acc: &mut RtFl16x32, a: StFp8<64, C>, b: StFp8<32, C>) {
+pub unsafe fn mma_abt<const C: u32>(acc: &mut RtFl16x32, a: StFp8e4m3<64, C>, b: StFp8e4m3<32, C>) {
+    // Both operands K-major (`st_descriptor<ST, 0>`); one e4m3 k32 chunk is 32 bytes.
+    let (a, b) = (
+        StDescriptor::<Fp8e4m3, 64, C, 0, false>::new(a),
+        StDescriptor::<Fp8e4m3, 32, C, 0, false>::new(b),
+    );
     unsafe {
         mma_fence(acc);
-        for k in 0..StFp8::<64, C>::CHUNKS {
+        for k in 0..C / 32 {
             wgmma_m64n32k32_e4m3(acc, a.chunk_descriptor(k), b.chunk_descriptor(k));
         }
         mma_commit_group();

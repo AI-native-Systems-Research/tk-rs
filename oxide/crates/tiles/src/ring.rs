@@ -10,11 +10,11 @@
 
 use core::marker::PhantomData;
 
-use crate::st::Tile;
+use crate::st::Shared;
 
-pub struct Ring<const STAGES: u32, const SLACK: u32, A: Tile, B: Tile>(PhantomData<(A, B)>);
+pub struct Ring<const STAGES: u32, const SLACK: u32, A: Shared, B: Shared>(PhantomData<(A, B)>);
 
-impl<const STAGES: u32, const SLACK: u32, A: Tile, B: Tile> Ring<STAGES, SLACK, A, B> {
+impl<const STAGES: u32, const SLACK: u32, A: Shared, B: Shared> Ring<STAGES, SLACK, A, B> {
     const SHAPE: bool = {
         assert!(STAGES > 0, "a ring has a stage");
         true

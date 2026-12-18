@@ -25,14 +25,14 @@ use cuda_device::tma::TmaDescriptor;
 use cuda_device::{cuda_module, kernel, launch_bounds, launch_contract, thread};
 
 use scratchy_target_cuda_tiles::ring::Ring;
-use scratchy_target_cuda_tiles::st::StFp8;
+use scratchy_target_cuda_tiles::st::StFp8e4m3;
 use scratchy_target_cuda_tiles::sync::WARPGROUP;
 
 /// B8's instance (`tc_b8`), every constant a parameter of its types: a CTA's 64 weight rows by one
 /// 256-wide K step (`W`), the 32 activation rows WGMMA's n32 reads (`X`), a ring of 4 stages with
 /// TK's 1,024 bytes of slack, and two warpgroups (consumer, producer).
-type W = StFp8<64, 256>;
-type X = StFp8<32, 256>;
+type W = StFp8e4m3<64, 256>;
+type X = StFp8e4m3<32, 256>;
 type B8Ring = Ring<4, 1024, W, X>;
 const THREADS: u32 = 2 * WARPGROUP;
 
@@ -214,7 +214,7 @@ mod kernels {
     }
 }
 
-/// TK's 5-D map of an e4m3 `[1, depth, rows, k]` view whose box is one `StFp8<R, C>`
+/// TK's 5-D map of an e4m3 `[1, depth, rows, k]` view whose box is one `st_fp8e4m3<R, C>`
 /// (`TK/types/global/tma.cuh`, swizzled, axis 2): dims `{128, rows, ⌈k/128⌉, depth, 1}`, box
 /// `{128, R, C / 128, 1, 1}`, 128B swizzle (one 128-byte atom per box column).
 fn tensor_map<const R: u32, const C: u32>(
@@ -223,11 +223,17 @@ fn tensor_map<const R: u32, const C: u32>(
     rows: u64,
     k: u64,
 ) -> TmaDescriptor {
-    let atom = StFp8::<R, C>::ATOM_COLS;
+    let atom = StFp8e4m3::<R, C>::SWIZZLE_ELEMENTS;
     let mut map = MaybeUninit::<CUtensorMap>::uninit();
     let dims: [u64; 5] = [u64::from(atom), rows, k.div_ceil(u64::from(atom)), depth, 1];
     let strides: [u64; 4] = [k, u64::from(atom), rows * k, depth * rows * k];
-    let boxes: [u32; 5] = [atom, StFp8::<R, C>::ROWS, StFp8::<R, C>::ATOMS, 1, 1];
+    let boxes: [u32; 5] = [
+        atom,
+        StFp8e4m3::<R, C>::ROWS,
+        StFp8e4m3::<R, C>::ATOMS,
+        1,
+        1,
+    ];
     let elem: [u32; 5] = [1; 5];
     let r = unsafe {
         cuTensorMapEncodeTiled(
@@ -485,7 +491,7 @@ fn setup(stream: &CudaStream, c: &Case, seed: u64) -> Result<Run, Box<dyn std::e
 
 /// TK's launcher's tile counts and K tail (`launch_b8`, `b8_tail`).
 fn geometry(c: &Case) -> (u32, u32, u32, u32, u32, u32) {
-    let (rows, step, atom) = (W::ROWS, W::COLS, W::ATOM_COLS);
+    let (rows, step, atom) = (W::ROWS, W::COLS, W::SWIZZLE_ELEMENTS);
     let tiles: Vec<u32> = (0..3)
         .map(|i| {
             if i < c.count as usize {
