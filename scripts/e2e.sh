@@ -6,14 +6,16 @@
 #   2. both SHAs' CLI built in two worktrees of one clone, each its own target dir, and each
 #      side's tape dump (tape_dump, no GPU), A's and B's compared;
 #   3. per run (A1, B1, A2, B2) a fresh server: `bench serve` 128x128 and 2048x128 (2 warm-ups,
-#      then 10 requests), and at the first run of each SHA the 5 coherence prompts (coh.py scr);
+#      then 10 requests), and at the first run of each SHA the 5 coherence prompts, raw (coh.py
+#      scr) and through the chat template (coh.py scr-chat);
 #   4. vLLM in the same pod, twice, a fresh server each (--no-enable-prefix-caching): its 5
-#      coherence prompts with top-2 logprobs (the D2 reference, run 1), and the same cells as
+#      coherence prompts with top-2 logprobs, raw and chat (the D2 reference, run 1), and the same cells as
 #      scratchy's; then a second vLLM server per run that batches (up to 64 sequences) for the
 #      concurrency cells;
 #   5. report.py: /results/ab.md (TTFT and TPOT per SHA and run, the means, the delta, the drift;
-#      D2 per SHA against vLLM, and each SHA's first differing token against the baseline's, when
-#      drive.sh was given BASELINE_COHERENCE); then the gate that A's and B's tokens are identical.
+#      D2 per SHA against vLLM, gated on the chat-templated prompts and reported on the raw ones,
+#      and each SHA's first differing raw token against the baseline's, when drive.sh was given
+#      BASELINE_COHERENCE); then the gate that A's and B's raw tokens are identical.
 # Every tool by absolute path or on PATH for the subprocesses; GPU hygiene before every server start
 # and after every kill; `stop` on every failure; MODEL_DONE at the end.
 # Around every server, both engines: GPU memory every 200 ms (/results/mem-<tag>.csv, its peak in
@@ -161,13 +163,12 @@ for rs in a:1 b:1 a:2 b:2; do
   done
   if [ $rn = 1 ]; then
     run coh-$side python3 -I /work/coh.py scr $CK /results/coherence-$side.json || { kill_server $SP $tag; stop "coherence $side"; }
-    if [ $MODEL = gemma ]; then
-      # Report-only (never a stop): the prompt ids as this server encodes them, and the
-      # chat-templated coherence (the template adds Gemma's <bos>).
-      run pids-scr-$side python3 -I /work/pids.py scr $side /results/prompt-ids-scr-$side.json
-      grep -h "^PROMPT_IDS" /logs/pids-scr-$side.log | tee -a /logs/exits.txt
-      run coh-chat-scr-$side python3 -I /work/coh.py scr-chat $CK /results/coherence-chat-scr-$side.json
-    fi
+    # The prompt ids as this server encodes them (report-only), and the chat-templated coherence,
+    # D2's gate: these are instruction-tuned checkpoints, and Gemma's raw text degenerates on
+    # both servers even with its <bos> (#26).
+    run pids-scr-$side python3 -I /work/pids.py scr $side /results/prompt-ids-scr-$side.json
+    grep -h "^PROMPT_IDS" /logs/pids-scr-$side.log | tee -a /logs/exits.txt
+    run coh-chat-scr-$side python3 -I /work/coh.py scr-chat $CK /results/coherence-chat-scr-$side.json || { kill_server $SP $tag; stop "chat coherence $side"; }
   fi
   france scr-$tag
   # The page's commit (B) also takes the concurrency cells, queued at --max-num-seqs 1.
@@ -188,12 +189,10 @@ for rn in 1 2; do
   echo "$tag up" | tee -a /logs/exits.txt
   if [ $rn = 1 ]; then
     run coh-vllm /opt/vllm/bin/python -I /work/coh.py vllm $CK /results/coherence-vllm.json || { server_stop vllm; stop "vllm coherence"; }
-    if [ $MODEL = gemma ]; then
-      # Report-only, as scratchy's: vLLM's prompt ids, and its chat-templated coherence (the reference).
-      run pids-vllm /opt/vllm/bin/python -I /work/pids.py vllm ref /results/prompt-ids-vllm-ref.json
-      grep -h "^PROMPT_IDS" /logs/pids-vllm.log | tee -a /logs/exits.txt
-      run coh-chat-vllm /opt/vllm/bin/python -I /work/coh.py vllm-chat $CK /results/coherence-chat-vllm.json
-    fi
+    # As scratchy's: vLLM's prompt ids (report-only), and its chat-templated coherence (D2's reference).
+    run pids-vllm /opt/vllm/bin/python -I /work/pids.py vllm ref /results/prompt-ids-vllm-ref.json
+    grep -h "^PROMPT_IDS" /logs/pids-vllm.log | tee -a /logs/exits.txt
+    run coh-chat-vllm /opt/vllm/bin/python -I /work/coh.py vllm-chat $CK /results/coherence-chat-vllm.json || { server_stop vllm; stop "vllm chat coherence"; }
   fi
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
@@ -210,17 +209,16 @@ for rn in 1 2; do
   server_stop "$tag"
 done
 
-if [ $MODEL = gemma ]; then
-  # The chat-templated coherence per side against vLLM's (report-only).
-  for side in a b; do
-    mkdir -p /work/chat-$side
-    cp /results/coherence-chat-scr-$side.json /work/chat-$side/coherence-scr-chat.json 2>/dev/null
-    cp /results/coherence-chat-vllm.json /work/chat-$side/coherence-vllm-chat.json 2>/dev/null
-    run cmp-chat-$side python3 -I /work/cmp.py --chat $TAG-$side /work/chat-$side /results/coherence-chat-$side.md
-    n=$(grep -h -o "Coherence (chat): [0-9]*/[0-9]*" /results/coherence-chat-$side.md 2>/dev/null | grep -o "[0-9]*/[0-9]*")
-    echo "COH_CHAT $side ${n:-missing}" | tee -a /logs/exits.txt
-  done
-fi
+# The chat-templated coherence per side against vLLM's, in detail: the rendered prompts, the texts
+# (report.py gates on the same D2).
+for side in a b; do
+  mkdir -p /work/chat-$side
+  cp /results/coherence-chat-scr-$side.json /work/chat-$side/coherence-scr-chat.json 2>/dev/null
+  cp /results/coherence-chat-vllm.json /work/chat-$side/coherence-vllm-chat.json 2>/dev/null
+  run cmp-chat-$side python3 -I /work/cmp.py --chat $TAG-$side /work/chat-$side /results/coherence-chat-$side.md
+  n=$(grep -h -o "Coherence (chat): [0-9]*/[0-9]*" /results/coherence-chat-$side.md 2>/dev/null | grep -o "[0-9]*/[0-9]*")
+  echo "COH_CHAT $side ${n:-missing}" | tee -a /logs/exits.txt
+done
 
 # ── 4. the report ───────────────────────────────────────────────────
 run report python3 -I /work/report.py /results /work/baseline-coherence.json /results/ab.md
