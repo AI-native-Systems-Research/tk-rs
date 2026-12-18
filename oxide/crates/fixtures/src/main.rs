@@ -10,6 +10,7 @@ mod live;
 mod rt;
 mod tma;
 mod types;
+mod wgmma_bf16;
 
 use cuda_core::CudaContext;
 
@@ -33,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let failed = types::run(&ctx, &stream, &tk)?
         + tma::run(&ctx, &stream, &tk)?
         + rt::run(&ctx, &stream, &tk)?
+        + wgmma_bf16::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");

@@ -4,26 +4,34 @@
 //! bf16, f16 and tf32): this is TK's PTX.
 
 use crate::dtype::Fp8e4m3;
-use crate::rt::RtFl16x32;
+use crate::rt::{RtFl, RtFl16x32};
 use crate::st::{StDescriptor, StFp8e4m3};
+use crate::unroll;
 use cuda_device::ptx_asm;
 
-/// `mma_fence(acc)`: pin the accumulator's registers, then `wgmma.fence` and the async-proxy fence.
+/// `mma_fence(D &dst)` for an f32 row-layout tile: pin each accumulator register (`asm volatile(""
+/// : "+f"(..) :: "memory")`, `.x` then `.y`), then `wgmma.fence` and the async-proxy fence.
 #[inline(always)]
-pub unsafe fn mma_fence(acc: &mut RtFl16x32) {
-    for t in acc.tiles[0].iter_mut() {
-        for p in t.data.iter_mut() {
-            for v in p.0.iter_mut() {
-                unsafe { ptx_asm!("", inout("+f") * v, clobber("memory")) };
-            }
-        }
-    }
-    unsafe {
-        ptx_asm!(
-            "wgmma.fence.sync.aligned;\nfence.proxy.async.shared::cta;",
-            clobber("memory")
-        )
-    };
+pub unsafe fn mma_fence<const H: usize, const W: usize>(dst: &mut RtFl<H, W>) {
+    unroll!(H, |i| {
+        unroll!(W, |j| {
+            unroll!(RtFl::<H, W>::PACKED_PER_TILE, |k| {
+                let d = &mut dst.tiles[i][j].data[k as usize].0;
+                unsafe { ptx_asm!("", inout("+f") d[0], clobber("memory")) };
+                unsafe { ptx_asm!("", inout("+f") d[1], clobber("memory")) };
+            });
+        });
+    });
+    unsafe { ptx_asm!("wgmma.fence.sync.aligned;\n", clobber("memory")) };
+    unsafe { ptx_asm!("fence.proxy.async.shared::cta;\n", clobber("memory")) };
+}
+
+/// `mma_fence()`, TK's overload with no tile: `wgmma.fence` and the async-proxy fence alone (the
+/// attention and GDN kernels' fence over a shared operand they wrote, before the barrier).
+#[inline(always)]
+pub unsafe fn mma_fence_no_tile() {
+    unsafe { ptx_asm!("wgmma.fence.sync.aligned;\n", clobber("memory")) };
+    unsafe { ptx_asm!("fence.proxy.async.shared::cta;\n", clobber("memory")) };
 }
 
 /// `mma_commit_group`.
