@@ -25,6 +25,10 @@ crates/compiler/   scratchy-target-cuda-compiler: CUDA's emitter (`Cuda`, the sh
 crates/worker/     scratchy-target-cuda-worker: the `WorkerFactory` the engine serves through
 crates/models/     scratchy-target-cuda-models: the selected models, compiled with CUDA's emitter
 crates/cli/        scratchy-target-cuda-cli: the `cuda` binary
+oxide/            the kernel tier over cuda-oxide (#15, phase 1): its own workspace on cuda-oxide's
+                   toolchain, built by `cargo oxide` (scripts/oxide-build.sh): `tiles`, the
+                   ThunderKittens primitives in Rust, and `spike-b8`, B8 over them checked against
+                   TK's B8 bit for bit
 scripts/           the H100 drivers (scripts/README.md)
 ```
 
@@ -60,7 +64,9 @@ scripts/ci.sh    # clippy, the host, worker and CLI tests, and the three FP8 mod
 ```
 
 The kernels' own tests (`--features nvcc`) need an H100, so CI never builds them: the H100 run
-(`scripts/kernels.sh`, `scripts/chain.sh`) is their only gate.
+(`scripts/kernels.sh`, `scripts/chain.sh`) is their only gate. The `oxide` job compiles `oxide/` for
+`sm_90a` in a CUDA devel container and gates ptxas on 0 bytes of stack and spills
+(`scripts/oxide-build.sh`); `scripts/oxide.sh` runs it on an H100.
 
 ## Following scratchy
 

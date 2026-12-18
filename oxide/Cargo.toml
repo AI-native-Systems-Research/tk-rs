@@ -1,0 +1,19 @@
+# The kernel tier over cuda-oxide (#15, phase 1): its own workspace, built by `cargo oxide` on the
+# toolchain cuda-oxide pins, apart from the root workspace (whose `Cargo.toml` excludes it).
+[workspace]
+resolver = "2"
+members = ["crates/tiles", "crates/spike-b8"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# cuda-rust at one pinned commit (every row names the same `rev`; re-pins are reviewed PRs).
+# `cargo-oxide` builds its codegen backend from the commit these resolve to.
+[workspace.dependencies]
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+scratchy-target-cuda-tiles = { path = "crates/tiles" }

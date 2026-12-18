@@ -1,0 +1,5 @@
+# cuda-oxide's pinned toolchain (`cuda-oxide/rust-toolchain.toml` at the cuda-rust rev in Cargo.toml).
+[toolchain]
+channel = "1.99.1"
+components = ["rust-src", "rustc-dev", "llvm-tools", "clippy", "rustfmt"]
+profile = "minimal"
