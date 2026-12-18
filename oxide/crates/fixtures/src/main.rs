@@ -6,6 +6,7 @@
 //! Prints `FIXTURE <set>/<case> IDENTICAL|DIFFER`, then `FIXTURES_PASS` when every case is
 //! identical; exits non-zero otherwise.
 
+mod broadcasts;
 mod clusters;
 mod live;
 mod live_maps;
@@ -45,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + wgmma_fp8::run(&ctx, &stream, &tk)?
         + wgmma_bf16::run(&ctx, &stream, &tk)?
         + maps::run(&ctx, &stream, &tk)?
+        + broadcasts::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?
         + live_maps::run(&ctx, &stream, &tier)?;
