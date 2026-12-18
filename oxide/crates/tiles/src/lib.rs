@@ -10,10 +10,13 @@
 #![no_std]
 
 pub mod alloc;
+pub mod conversions;
 pub mod convert;
 pub mod dtype;
 pub mod fmath;
 pub mod gl;
+pub mod group;
+pub mod memory;
 pub mod mma;
 pub mod ring;
 pub mod rt;
@@ -22,3 +25,4 @@ pub mod st;
 pub mod sv;
 pub mod sync;
 pub mod tma;
+pub mod unroll;

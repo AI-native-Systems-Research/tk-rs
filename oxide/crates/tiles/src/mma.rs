@@ -11,8 +11,12 @@ use cuda_device::ptx_asm;
 /// `mma_fence(acc)`: pin the accumulator's registers, then `wgmma.fence` and the async-proxy fence.
 #[inline(always)]
 pub unsafe fn mma_fence(acc: &mut RtFl16x32) {
-    for v in acc.r.iter_mut() {
-        unsafe { ptx_asm!("", inout("+f") * v, clobber("memory")) };
+    for t in acc.tiles[0].iter_mut() {
+        for p in t.data.iter_mut() {
+            for v in p.0.iter_mut() {
+                unsafe { ptx_asm!("", inout("+f") * v, clobber("memory")) };
+            }
+        }
     }
     unsafe {
         ptx_asm!(
@@ -37,15 +41,17 @@ pub unsafe fn mma_async_wait() {
 /// One `wgmma.mma_async m64n32k32 f32.e4m3.e4m3`, scale-d 1 (accumulate), imm-scale-a/b 1.
 #[inline(always)]
 pub unsafe fn wgmma_m64n32k32_e4m3(acc: &mut RtFl16x32, a: u64, b: u64) {
-    let r = &mut acc.r;
+    // Accumulator register `8j + 2k + e` is base tile `j`'s `data[k]`, element `e`.
+    let [t0, t1] = &mut acc.tiles[0];
+    let ([d0, d1, d2, d3], [d4, d5, d6, d7]) = (&mut t0.data, &mut t1.data);
     let scale_d: u32 = 1;
     unsafe {
         ptx_asm!(
             "{\n.reg .pred p;\nsetp.ne.b32 p, %18, 0;\nwgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, %16, %17, p, 1, 1;\n}",
-            inout("+f") r[0], inout("+f") r[1], inout("+f") r[2], inout("+f") r[3],
-            inout("+f") r[4], inout("+f") r[5], inout("+f") r[6], inout("+f") r[7],
-            inout("+f") r[8], inout("+f") r[9], inout("+f") r[10], inout("+f") r[11],
-            inout("+f") r[12], inout("+f") r[13], inout("+f") r[14], inout("+f") r[15],
+            inout("+f") d0.0[0], inout("+f") d0.0[1], inout("+f") d1.0[0], inout("+f") d1.0[1],
+            inout("+f") d2.0[0], inout("+f") d2.0[1], inout("+f") d3.0[0], inout("+f") d3.0[1],
+            inout("+f") d4.0[0], inout("+f") d4.0[1], inout("+f") d5.0[0], inout("+f") d5.0[1],
+            inout("+f") d6.0[0], inout("+f") d6.0[1], inout("+f") d7.0[0], inout("+f") d7.0[1],
             in("l") a,
             in("l") b,
             in("r") scale_d,

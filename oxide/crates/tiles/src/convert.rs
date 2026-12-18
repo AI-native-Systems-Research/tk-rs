@@ -5,7 +5,7 @@
 
 use cuda_device::ptx_asm;
 
-use crate::dtype::{Bf16x2, Fp8e4m3, Fp8e4m3x2, Fp8e4m3x4};
+use crate::dtype::{Bf16x2, F32x2, Fp8e4m3, Fp8e4m3x2, Fp8e4m3x4};
 
 /// `__nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3)`: `lo` in the low byte, `hi` in the high.
 #[inline(always)]
@@ -135,4 +135,43 @@ pub fn bf16x2_from_e4m3x4(u: Fp8e4m3x4) -> Bf16x2 {
 pub fn e4m3x4_from_bf16x2(u: Bf16x2) -> Fp8e4m3x4 {
     let f2 = f32x2_from_bf16x2(u);
     e4m3x4_from_f32x4([f2[0], f2[1], 0.0, 0.0])
+}
+
+/// `base_types::convertor<T, U>` between the packed register types: `convert(u)` is `T` from `U`.
+/// The same type converts as the identity (TK's generic `(T)u`).
+pub trait Convertor<U>: Sized {
+    fn convert(u: U) -> Self;
+}
+
+impl Convertor<F32x2> for F32x2 {
+    #[inline(always)]
+    fn convert(u: F32x2) -> Self {
+        u
+    }
+}
+impl Convertor<Bf16x2> for Bf16x2 {
+    #[inline(always)]
+    fn convert(u: Bf16x2) -> Self {
+        u
+    }
+}
+impl Convertor<Fp8e4m3x4> for Fp8e4m3x4 {
+    #[inline(always)]
+    fn convert(u: Fp8e4m3x4) -> Self {
+        u
+    }
+}
+/// `convertor<float2, bf16_2>`: `__bfloat1622float2`.
+impl Convertor<Bf16x2> for F32x2 {
+    #[inline(always)]
+    fn convert(u: Bf16x2) -> Self {
+        F32x2(f32x2_from_bf16x2(u))
+    }
+}
+/// `convertor<bf16_2, float2>`: `__float22bfloat162_rn`.
+impl Convertor<F32x2> for Bf16x2 {
+    #[inline(always)]
+    fn convert(u: F32x2) -> Self {
+        bf16x2_from_f32x2(u.0)
+    }
 }
