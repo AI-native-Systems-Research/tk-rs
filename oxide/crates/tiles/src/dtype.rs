@@ -1,0 +1,71 @@
+//! The element types a TK tile holds (TK/common/base_types.cuh), and the tile dimensions they set
+//! (TK/common/util.cuh): `bf16`, `float` and `fp8e4m3`, each its storage bits in Rust.
+//!
+//! TK's `packing<T>` (unpacked and packed forms) is carried by the converters
+//! ([`crate::convert`]); a tile's element is always the unpacked type.
+
+/// An element a shared or global TK type holds: its size, as `sizeof(T)`.
+pub trait Dtype: Copy {
+    const BYTES: u32;
+}
+
+/// `bf16` (`__nv_bfloat16`): its 16 bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(transparent)]
+pub struct Bf16(pub u16);
+
+/// `fp8e4m3` (`__nv_fp8_e4m3`): its 8 bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(transparent)]
+pub struct Fp8e4m3(pub u8);
+
+/// `fp8e4m3_2` (`__nv_fp8x2_e4m3`): two e4m3, element 0 in the low byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(transparent)]
+pub struct Fp8e4m3x2(pub u16);
+
+/// `fp8e4m3_4` (`__nv_fp8x4_e4m3`): four e4m3, element 0 in the low byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(transparent)]
+pub struct Fp8e4m3x4(pub u32);
+
+/// `bf16_2` (`__nv_bfloat162`): two bf16, `.x` in the low half.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(transparent)]
+pub struct Bf16x2(pub u32);
+
+impl Dtype for Bf16 {
+    const BYTES: u32 = 2;
+}
+impl Dtype for f32 {
+    const BYTES: u32 = 4;
+}
+impl Dtype for Fp8e4m3 {
+    const BYTES: u32 = 1;
+}
+
+/// `BASE_TILE_DIM`.
+pub const BASE_TILE_DIM: u32 = 16;
+
+/// `TILE_COL_DIM<T>`: 32 for a one-byte element, else 16.
+pub const fn tile_col_dim<T: Dtype>() -> u32 {
+    if T::BYTES == 1 {
+        BASE_TILE_DIM * 2
+    } else {
+        BASE_TILE_DIM
+    }
+}
+
+/// `TILE_ROW_DIM<T>`: 16.
+pub const fn tile_row_dim<T: Dtype>() -> u32 {
+    BASE_TILE_DIM
+}
+
+/// `KITTENS_DEFAULT_ALIGN` on sm_90: every `st` and `sv` is 128-byte aligned, so `sizeof` (an
+/// array's stride, an allocation's size) rounds up to 128.
+pub const DEFAULT_ALIGN: u32 = 128;
+
+/// `x` rounded up to a multiple of `DEFAULT_ALIGN`.
+pub const fn aligned_size(x: u32) -> u32 {
+    x.div_ceil(DEFAULT_ALIGN) * DEFAULT_ALIGN
+}

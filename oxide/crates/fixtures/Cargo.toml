@@ -1,0 +1,13 @@
+[package]
+name = "scratchy-target-cuda-fixtures"
+description = "The tiles crate's per-primitive H100 fixtures against ThunderKittens, in process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cuda-core.workspace = true
+cuda-device.workspace = true
+cuda-host.workspace = true
+scratchy-target-cuda-tiles.workspace = true
+libloading = "0.8"
