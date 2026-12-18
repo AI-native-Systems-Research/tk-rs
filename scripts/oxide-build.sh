@@ -7,7 +7,11 @@
 # 1. LLVM 21 from apt.llvm.org (cuda-oxide's codegen backend links it), unless llc-21 is installed;
 # 2. rustup, unless cargo is installed, and `oxide/rust-toolchain.toml`'s toolchain;
 # 3. cargo-oxide at the one cuda-rust rev `oxide/Cargo.toml` pins;
-# 4. `cargo fmt --check`, `cargo oxide build --arch sm_90a`, then `ptxas -v` over its PTX.
+# 4. `cargo fmt --check`, `cargo oxide build --arch sm_90a` for each crate, then `ptxas -v` over
+#    their PTX;
+# 5. the fixtures' TK references (`crates/fixtures/tk/*.cu`) into `target/libtkfix.so`, with the nvcc
+#    tier's flags (`crates/cuda/build.rs`'s `compile_kernel`, minus its `-include` of the shared
+#    constants, which no fixture reads).
 set -euo pipefail
 O="$(cd "$(dirname "$0")/.." && pwd)/oxide"
 
@@ -37,7 +41,7 @@ revs=$(grep -o 'cuda-rust", rev = "[0-9a-f]*"' Cargo.toml | sed 's/.*rev = "\(.*
 [ "$(echo "$revs" | wc -l)" -eq 1 ] && [ -n "$revs" ] || { echo "oxide/Cargo.toml must pin cuda-rust at one rev, got: $revs" >&2; exit 1; }
 cargo install --locked --git https://github.com/NVIDIA/cuda-rust --rev "$revs" cargo-oxide
 
-(cd crates/spike-b8 && cargo oxide build --arch sm_90a)
+for c in spike-b8 fixtures; do (cd "crates/$c" && cargo oxide build --arch sm_90a); done
 for ptx in "$O"/*.ptx; do
   out=$(ptxas -arch=sm_90a -O3 -v "$ptx" -o /dev/null 2>&1)
   echo "$out"
@@ -46,3 +50,10 @@ for ptx in "$O"/*.ptx; do
     exit 1
   fi
 done
+
+TK="$O/../kernels/thunderkittens"
+mkdir -p target
+nvcc -std=c++20 -O3 --use_fast_math --expt-extended-lambda --expt-relaxed-constexpr \
+  -forward-unknown-to-host-compiler -Xcompiler=-Wno-psabi -Xcompiler=-fno-strict-aliasing -Xcompiler=-fPIC \
+  -DNDEBUG -lineinfo -ftemplate-backtrace-limit=0 -DKITTENS_SM90 -gencode arch=compute_90a,code=sm_90a \
+  -I "$TK/include" -I "$TK/prototype" -shared -o target/libtkfix.so crates/fixtures/tk/*.cu -lcuda

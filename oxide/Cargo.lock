@@ -502,6 +502,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
+name = "scratchy-target-cuda-fixtures"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "libloading",
+ "scratchy-target-cuda-tiles",
+]
+
+[[package]]
 name = "scratchy-target-cuda-spike-b8"
 version = "0.1.0"
 dependencies = [

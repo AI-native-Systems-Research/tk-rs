@@ -15,7 +15,7 @@
 //! | T5 | `asm` anywhere but an exact `(file, PTX string)` pair of [`ASM_ALLOWLIST`], each at most as often as it is listed |
 //! | T6 | `__shared__` of anything but TK semaphores, `st`/`sv` tiles and vectors, or the `extern __shared__` buffer TK's allocators carve; that buffer named anywhere but its declaration and a TK allocator's argument; a type of the file named as a TK allocator |
 //! | T7 | a kernel file with no kernel, or a `__global__` body that names no TK scope, nor a TK tile, vector or view type as a whole identifier |
-//! | T8 | a `.cu`/`.cuh` outside `kernels/` (but the vendored tree), a `.cuh` there but the op header, a `__global__` in the op header |
+//! | T8 | a `.cu`/`.cuh` outside `kernels/` (but the vendored tree and the `.cu` TK references of `oxide/`'s fixtures, [`FIXTURE_REFERENCES`]), a `.cuh` there but the op header, a `__global__` in the op header |
 //! | T9 | a T3/T5 construct in the op header outside a `// TK-GAP(<name>)` block, or a gap name not on [`TK_GAPS`] |
 //! | T10 | the checker itself: plain-CUDA fixtures must be refused, TK fixtures accepted |
 //!
@@ -2450,9 +2450,15 @@ fn cuda_sources(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The one directory of CUDA sources outside `kernels/`: `oxide/`'s fixtures' TK references (#23),
+/// test-only `.cu` files that run a primitive's cases through ThunderKittens for the port to match.
+/// The tier never builds them (`scripts/oxide-build.sh` does, into the fixtures' library), and they
+/// go with the vendored tree at the cutover (#15).
+const FIXTURE_REFERENCES: &str = "oxide/crates/fixtures/tk";
+
 /// T8: the workspace's CUDA sources are the kernels and the op header directly under `kernels/`
 /// (`build.rs` compiles exactly the top-level `.cu` files, so the checked set is the built set),
-/// and the vendored tree.
+/// the vendored tree, and the `.cu` files directly under [`FIXTURE_REFERENCES`].
 #[test]
 fn the_crate_holds_cuda_sources_only_under_kernels() {
     let (root, kernels) = (crate_dir(), kernels_dir());
@@ -2471,7 +2477,13 @@ fn the_crate_holds_cuda_sources_only_under_kernels() {
         let top = path.parent() == Some(kernels.as_path());
         let header = path.extension().is_some_and(|e| e == "cuh");
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        if !top {
+        if path.parent() == Some(root.join(FIXTURE_REFERENCES).as_path()) {
+            if header {
+                bad.push(format!(
+                    "{rel} T8 a header among the fixtures' TK references"
+                ));
+            }
+        } else if !top {
             bad.push(format!(
                 "{rel} T8 a CUDA source outside kernels/ (or below it)"
             ));
