@@ -5,7 +5,8 @@
 
 use cuda_device::ptx_asm;
 
-use crate::dtype::{Bf16x2, Fp8e4m3, Fp8e4m3x2, Fp8e4m3x4};
+use crate::dtype::{Bf16, Bf16x2, Fp8e4m3, Fp8e4m3x2, Fp8e4m3x4};
+use crate::fmath::{from_bf16, to_bf16};
 
 /// `__nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3)`: `lo` in the low byte, `hi` in the high.
 #[inline(always)]
@@ -135,4 +136,59 @@ pub fn bf16x2_from_e4m3x4(u: Fp8e4m3x4) -> Bf16x2 {
 pub fn e4m3x4_from_bf16x2(u: Bf16x2) -> Fp8e4m3x4 {
     let f2 = f32x2_from_bf16x2(u);
     e4m3x4_from_f32x4([f2[0], f2[1], 0.0, 0.0])
+}
+
+/// `base_types::convertor<T, U>` on unpacked elements: `U` to `Self`. TK's primary template is
+/// `(T)u`, the identity for one type; its specializations are the bf16 and e4m3 conversions above.
+pub trait Convertor<U>: Sized {
+    fn convert(u: U) -> Self;
+}
+
+impl Convertor<f32> for f32 {
+    #[inline(always)]
+    fn convert(u: f32) -> f32 {
+        u
+    }
+}
+impl Convertor<Bf16> for Bf16 {
+    #[inline(always)]
+    fn convert(u: Bf16) -> Bf16 {
+        u
+    }
+}
+impl Convertor<i32> for i32 {
+    #[inline(always)]
+    fn convert(u: i32) -> i32 {
+        u
+    }
+}
+/// `convertor<float, bf16>`: `__bfloat162float`, exact.
+impl Convertor<Bf16> for f32 {
+    #[inline(always)]
+    fn convert(u: Bf16) -> f32 {
+        from_bf16(u.0)
+    }
+}
+/// `convertor<bf16, float>`: `__float2bfloat16_rn`.
+impl Convertor<f32> for Bf16 {
+    #[inline(always)]
+    fn convert(u: f32) -> Bf16 {
+        Bf16(to_bf16(u))
+    }
+}
+/// `convertor<fp8e4m3, float>`: `__nv_fp8_e4m3(float)`.
+impl Convertor<f32> for Fp8e4m3 {
+    #[inline(always)]
+    fn convert(u: f32) -> Fp8e4m3 {
+        e4m3_from_f32(u)
+    }
+}
+/// The primary `convertor<fp8e4m3, bf16>`, `(fp8e4m3)u`: `__nv_fp8_e4m3(__nv_bfloat16)`, which is
+/// `__nv_cvt_bfloat16raw_to_fp8`: the bf16 widened to f32 (exact), then `__nv_cvt_float_to_fp8`
+/// at satfinite, `__nv_fp8_e4m3(float)`'s conversion.
+impl Convertor<Bf16> for Fp8e4m3 {
+    #[inline(always)]
+    fn convert(u: Bf16) -> Fp8e4m3 {
+        e4m3_from_f32(from_bf16(u.0))
+    }
 }
