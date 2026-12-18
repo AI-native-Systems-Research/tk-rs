@@ -33,6 +33,25 @@ impl<T: Dtype, const L: u32> Sv<T, L> {
     pub const TILES: u32 = Self::LENGTH / tile_row_dim::<T>();
     /// `num_alloc_elements`: the length rounded up to whole 128-byte lines.
     pub const NUM_ALLOC_ELEMENTS: u32 = (Self::LENGTH * T::BYTES).div_ceil(128) * (128 / T::BYTES);
+    /// `sv_tma_dim1<SV>` (`find_vector_divider`): the largest multiple of 16 up to 256 that divides
+    /// the length, and, for a vector of 256 or more elements, spans whole 128-byte lines; a TMA
+    /// box's inner dimension holds at most 256 elements, so a longer vector moves in pieces of it.
+    pub const TMA_DIM1: u32 = {
+        let mut d = 16;
+        let mut found = 16;
+        while d > 1 {
+            if Self::LENGTH % (16 * d) == 0
+                && (Self::LENGTH < 256 || (16 * d * T::BYTES) % 128 == 0)
+            {
+                found = 16 * d;
+                break;
+            }
+            d -= 1;
+        }
+        found
+    };
+    /// `sv_tma_dim2<SV>`: the pieces.
+    pub const TMA_DIM2: u32 = Self::LENGTH / Self::TMA_DIM1;
     /// `sizeof(sv)`: `data[num_alloc_elements]`, 128-byte aligned.
     pub const BYTES: u32 = aligned_size(Self::NUM_ALLOC_ELEMENTS * T::BYTES);
 

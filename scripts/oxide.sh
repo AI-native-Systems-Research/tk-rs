@@ -3,11 +3,11 @@
 # through drive.sh, README.md):
 #   REPO_URL=… SHA=… ./drive.sh scratchy-cuda-oxide oxide.sh -
 # 1. oxide-build.sh: `oxide/` built for sm_90a, every kernel 0 bytes of stack and spills;
-# 2. the reference: the tier's own `gemv_fp8_tc.o` (build.rs's flags and header, under `nvcc`),
-#    linked as a shared library;
+# 2. the reference: the tier's own objects of every kernel a fixture or the spike ports
+#    (`TIER_OBJS`; build.rs's flags and header, under `nvcc`), linked as one shared library;
 # 3. the fixtures (`oxide/crates/fixtures`): each primitive's cases against TK's own
-#    (`target/libtkfix.so`, from oxide-build.sh), byte for byte. FIXTURES_PASS when every case is
-#    IDENTICAL;
+#    (`target/libtkfix.so`, from oxide-build.sh) and each ported live kernel against the tier's,
+#    byte for byte. FIXTURES_PASS when every case is IDENTICAL;
 # 4. the spike (`oxide/crates/spike-b8`): every case's output against TK's, bit for bit, and one
 #    timed case. SPIKE_PASS when every case is IDENTICAL.
 set -o pipefail
@@ -29,16 +29,22 @@ run oxide-build timeout 3600 scripts/oxide-build.sh || stop "oxide build"
 grep -E 'registers|spill' /logs/oxide-build.log | sort | uniq -c > /results/ptxas.txt
 cp oxide/*.ptx /results/
 
-run fixtures timeout 600 oxide/target/release/scratchy-target-cuda-fixtures --tk oxide/target/libtkfix.so
+run tier timeout 5400 cargo build --release --locked -p scratchy-target-cuda --features nvcc || stop "tier build"
+# cargo writes build-script output under build/<crate>-<hash>/out (older) or build/<crate>/<hash>/out (newer).
+TIER_OBJS="gemv_fp8_tc gather_last_row_bf16 gate_split_bf16"
+objs=()
+for k in $TIER_OBJS; do
+  o=$(find target/release/build -path "*scratchy-target-cuda*" -name "$k.o" -print | xargs -r ls -t | head -1)
+  [ -n "$o" ] || stop "no $k.o in the tier build"
+  objs+=("$o")
+done
+run tklib nvcc -shared -o /work/libtktier.so "${objs[@]}" -lcuda || stop "libtktier"
+
+run fixtures timeout 600 oxide/target/release/scratchy-target-cuda-fixtures --tk oxide/target/libtkfix.so --tier /work/libtktier.so
 grep -E "^(FIXTURE|FIXTURES_)" /logs/fixtures.log | tee /results/fixtures.txt >> /logs/exits.txt
 grep -q '^FIXTURES_PASS' /logs/fixtures.log || stop "fixtures: a case differs from TK"
 
-run tier timeout 5400 cargo build --release --locked -p scratchy-target-cuda --features nvcc || stop "tier build"
-# cargo writes build-script output under build/<crate>-<hash>/out (older) or build/<crate>/<hash>/out (newer).
-O=$(find target/release/build -path "*scratchy-target-cuda*" -name gemv_fp8_tc.o -print | xargs -r ls -t | head -1)
-[ -n "$O" ] || stop "no gemv_fp8_tc.o in the tier build"
-run tklib nvcc -shared -o /work/libtkb8.so "$O" -lcuda || stop "libtkb8"
-run spike timeout 900 oxide/target/release/scratchy-target-cuda-spike-b8 --tk /work/libtkb8.so
+run spike timeout 900 oxide/target/release/scratchy-target-cuda-spike-b8 --tk /work/libtktier.so
 grep -E "^(CASE|TIME|SPIKE_)" /logs/spike.log | tee /results/spike.txt >> /logs/exits.txt
 grep -q '^SPIKE_PASS' /logs/spike.log || stop "spike: a case differs from TK"
 echo $DONE >> /logs/exits.txt; exit 0

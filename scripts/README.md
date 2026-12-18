@@ -74,9 +74,10 @@ NAMESPACE=… REPO_URL=… SHA=… MODEL=27b ./drive.sh scratchy-cuda-smoke-27b 
    `oxide.sh`, the kernel tier over cuda-oxide (`oxide/`, #15 phase 1) at `SHA`: `oxide-build.sh`
    (the toolchain, `cargo oxide build --arch sm_90a`, ptxas with 0 bytes of stack and spills, the
    fixtures' TK references into `oxide/target/libtkfix.so`; CI's `oxide` job runs the same script,
-   without a GPU), then the fixtures, each primitive's cases against TK's byte for byte
-   (`FIXTURES_PASS`), then the spike against the tier's own `gemv_fp8_tc.o`: every case
-   bit-identical (`SPIKE_PASS`), and one timed case.
+   without a GPU), then the tier's build, whose objects of every ported kernel (`TIER_OBJS`)
+   link into one library, then the fixtures, each primitive's cases against TK's and each ported
+   live kernel against the tier's, byte for byte (`FIXTURES_PASS`), then the spike against the
+   tier's `gemv_fp8_tc.o`: every case bit-identical (`SPIKE_PASS`), and one timed case.
 2. `chain.sh`, the end-to-end A/B: `e2e.sh` once per model (`MODEL=27b|35b|gemma`, the checkpoint
    pinned to `pins/`), one pod each, one after another. Both SHAs build in one pod and serve on the
    same GPU, A1, B1, A2, B2; vLLM serves the same checkpoint in the same pod as the reference, twice,

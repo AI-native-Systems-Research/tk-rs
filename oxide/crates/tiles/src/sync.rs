@@ -17,15 +17,6 @@ pub unsafe fn init_semaphore<const THREADS: u32, const TRANSACTIONS: u32>(bar: u
     };
 }
 
-/// `tma::expect_bytes(bar, BYTES)` (one thread: the caller gates on its lane).
-#[inline(always)]
-pub unsafe fn expect_bytes<const BYTES: u32>(bar: u32) {
-    let bytes = BYTES;
-    unsafe {
-        ptx_asm!("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;", in("r") bar, in("r") bytes, clobber("memory"))
-    };
-}
-
 /// `arrive(bar, COUNT)`.
 #[inline(always)]
 pub unsafe fn arrive<const COUNT: u32>(bar: u32) {
