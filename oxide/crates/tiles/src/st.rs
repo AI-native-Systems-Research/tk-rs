@@ -300,6 +300,18 @@ impl<T: Dtype, const R: u32, const C: u32, const SB: u32, const MN_MAJOR: bool>
     }
 }
 
+impl<T: Dtype, const R: u32, const C: u32, const SB: u32> StDescriptor<T, R, C, SB, false> {
+    /// Not TK's: K chunk `chunk_idx` of the K-major tile's rows from `row` on, the operand of an
+    /// N-split WGMMA ([`crate::mma`]). An atom stores row `r` at `r · swizzle_bytes`, so the band
+    /// is `chunk_descriptor(chunk_idx)` moved by `row · swizzle_bytes`. The caller's `row` is a
+    /// multiple of 8 (a core matrix, its 8-row stride; the swizzle repeats every 8 rows too), so
+    /// the band keeps the tile's swizzle phase and descriptor fields.
+    #[inline(always)]
+    pub fn band_chunk_descriptor(self, chunk_idx: u32, row: u32) -> u64 {
+        self.chunk_descriptor(chunk_idx) + encode(u64::from(row * Self::SWIZZLE_BYTES))
+    }
+}
+
 /// `ducks::st::all`: a shared tile or a subtile view of one, as the group memory operations read
 /// it. `DATA` is `&data[0]`'s shared offset; `idx` is the tile's `idx(shared_addr, {r, c})`; a
 /// view adds its block offset, which `offsets` gives for the paths that address the parent
