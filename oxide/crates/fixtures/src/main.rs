@@ -8,7 +8,9 @@
 
 mod clusters;
 mod live;
+mod live_maps;
 mod live_rv;
+mod maps;
 mod rt;
 mod rv;
 mod tma;
@@ -42,8 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + clusters::run(&ctx, &stream, &tk)?
         + wgmma_fp8::run(&ctx, &stream, &tk)?
         + wgmma_bf16::run(&ctx, &stream, &tk)?
+        + maps::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
-        + live_rv::run(&ctx, &stream, &tier)?;
+        + live_rv::run(&ctx, &stream, &tier)?
+        + live_maps::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");
         std::process::exit(1);

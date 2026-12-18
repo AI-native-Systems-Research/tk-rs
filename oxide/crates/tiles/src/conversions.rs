@@ -3,14 +3,16 @@
 //! base tile's packed registers through `convertor` (lanes own the same elements); to and from
 //! e4m3, whose base tile is 32 columns wide, each lane trades halves with its quad over shuffles.
 //! The pairs live kernels copy are the impls of [`RtCopy`]: f32 ↔ bf16, f32 → e4m3 (quant_rows'
-//! FP8 convert) and e4m3 → bf16 (attention's widen).
+//! FP8 convert) and e4m3 → bf16 (attention's widen). A naive vector's `copy` (vec/conversions.cuh,
+//! same layout) converts each element.
 
 use cuda_device::{thread, warp};
 
 use crate::convert::{Convertor, e4m3x4_from_f32x4, f32x4_from_e4m3x4};
-use crate::dtype::{Bf16, Bf16x2, F32x2, Fp8e4m3};
+use crate::dtype::{Bf16, Bf16x2, Dtype, F32x2, Fp8e4m3};
 use crate::group::Warp;
 use crate::rt::{Rt, RtDtype};
+use crate::rv::Rv;
 use crate::sync::WARP;
 use crate::unroll;
 
@@ -201,22 +203,19 @@ impl RtCopy<Fp8e4m3> for Bf16 {
     }
 }
 
-impl Warp {
-    /// `copy(rt<T2, rows, cols> &dst, const rt<U2, rows, cols> &src)`: TK's signature pins one
-    /// shape, which is `rows` and `cols`, not the base-tile counts (an e4m3 base tile is twice as
-    /// wide).
+/// A register type `copy` fills from `S` (TK's `copy` overloads): a tile from a tile of the same
+/// rows and columns, a vector from a vector of the same length and layout.
+pub trait CopyFrom<S> {
+    fn copy_from(dst: &mut Self, src: &S);
+}
+
+/// `copy(rt<T2, rows, cols> &dst, const rt<U2, rows, cols> &src)`: TK's signature pins one shape,
+/// which is `rows` and `cols`, not the base-tile counts (an e4m3 base tile is twice as wide).
+impl<T: RtCopy<U>, U: RtDtype, const H: usize, const W: usize, const SH: usize, const SW: usize>
+    CopyFrom<Rt<U, SH, SW>> for Rt<T, H, W>
+{
     #[inline(always)]
-    pub fn copy<
-        T: RtCopy<U>,
-        U: RtDtype,
-        const H: usize,
-        const W: usize,
-        const SH: usize,
-        const SW: usize,
-    >(
-        dst: &mut Rt<T, H, W>,
-        src: &Rt<U, SH, SW>,
-    ) {
+    fn copy_from(dst: &mut Self, src: &Rt<U, SH, SW>) {
         const {
             assert!(
                 Rt::<T, H, W>::ROWS == Rt::<U, SH, SW>::ROWS
@@ -225,5 +224,26 @@ impl Warp {
             )
         };
         T::copy(dst, src);
+    }
+}
+
+/// `copy(rv<T, L, naive> &dst, const rv<U, L, naive> &src)` (TK/ops/group/register/vec/
+/// conversions.cuh, same layout): each element through `convertor`.
+impl<T: Dtype + Convertor<U>, U: Dtype, const L: u32, const OUTER: usize> CopyFrom<Rv<U, L, OUTER>>
+    for Rv<T, L, OUTER>
+{
+    #[inline(always)]
+    fn copy_from(dst: &mut Self, src: &Rv<U, L, OUTER>) {
+        unroll!(OUTER, |i| {
+            dst.data[i] = T::convert(src.data[i]);
+        });
+    }
+}
+
+impl Warp {
+    /// `copy(dst, src)`.
+    #[inline(always)]
+    pub fn copy<D: CopyFrom<S>, S>(dst: &mut D, src: &S) {
+        D::copy_from(dst, src);
     }
 }
