@@ -298,17 +298,31 @@ impl<T: Dtype, const R: u32, const C: u32, const SB: u32, const MN_MAJOR: bool>
                 ))
         }
     }
-}
 
-impl<T: Dtype, const R: u32, const C: u32, const SB: u32> StDescriptor<T, R, C, SB, false> {
-    /// Not TK's: K chunk `chunk_idx` of the K-major tile's rows from `row` on, the operand of an
-    /// N-split WGMMA ([`crate::mma`]). An atom stores row `r` at `r · swizzle_bytes`, so the band
-    /// is `chunk_descriptor(chunk_idx)` moved by `row · swizzle_bytes`. The caller's `row` is a
-    /// multiple of 8 (a core matrix, its 8-row stride; the swizzle repeats every 8 rows too), so
-    /// the band keeps the tile's swizzle phase and descriptor fields.
+    /// Not TK's: the granularity, in N (or M) elements, a band of the tile starts at. K-major, a
+    /// core matrix's 8 rows (the swizzle repeats every 8 rows too); MN-major, one swizzle atom's
+    /// columns (`swizzle_bytes / sizeof(T)`), the leading-dimension stride's unit.
+    pub const BAND: u32 = if MN_MAJOR {
+        Self::SWIZZLE_BYTES / T::BYTES
+    } else {
+        8
+    };
+
+    /// Not TK's: K chunk `chunk_idx` of the tile's N (or M) elements from `n` on, the operand of an
+    /// N-split WGMMA ([`crate::mma`], [`crate::mma_bf16`]). K-major, element row `n` is at
+    /// `n · swizzle_bytes` within its atom; MN-major, column `n` starts atom `n / BAND`, whose
+    /// columns are `rows · swizzle_bytes` apart (the descriptor's leading-dimension offset,
+    /// `st::idx`'s outer stride).
+    /// `n` is a multiple of [`Self::BAND`] (the caller asserts it), so the band keeps the tile's
+    /// swizzle phase and descriptor fields.
     #[inline(always)]
-    pub fn band_chunk_descriptor(self, chunk_idx: u32, row: u32) -> u64 {
-        self.chunk_descriptor(chunk_idx) + encode(u64::from(row * Self::SWIZZLE_BYTES))
+    pub fn band_chunk_descriptor(self, chunk_idx: u32, n: u32) -> u64 {
+        let offset = if MN_MAJOR {
+            (n / Self::BAND) * St::<T, R, C, true, SB>::ROWS * Self::SWIZZLE_BYTES
+        } else {
+            n * Self::SWIZZLE_BYTES
+        };
+        self.chunk_descriptor(chunk_idx) + encode(u64::from(offset))
     }
 }
 

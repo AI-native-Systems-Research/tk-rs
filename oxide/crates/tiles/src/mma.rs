@@ -35,6 +35,14 @@ pub unsafe fn mma_fence<const H: usize, const W: usize>(dst: &mut RtFl<H, W>) {
     unsafe { ptx_asm!("fence.proxy.async.shared::cta;\n", clobber("memory")) };
 }
 
+/// `mma_fence()`, TK's overload with no tile: `wgmma.fence` and the async-proxy fence alone (the
+/// attention and GDN kernels' fence over a shared operand they wrote, before the barrier).
+#[inline(always)]
+pub unsafe fn mma_fence_no_tile() {
+    unsafe { ptx_asm!("wgmma.fence.sync.aligned;\n", clobber("memory")) };
+    unsafe { ptx_asm!("fence.proxy.async.shared::cta;\n", clobber("memory")) };
+}
+
 /// `mma_commit_group()`.
 #[inline(always)]
 pub unsafe fn mma_commit_group() {
