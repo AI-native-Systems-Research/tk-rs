@@ -3,8 +3,13 @@
 
 use core::marker::PhantomData;
 
+use cuda_device::shared::{DynamicSharedArray, cvta_generic_to_shared_u32};
+use cuda_device::thread;
+
+use crate::convert::Convertor;
 use crate::dtype::{Dtype, aligned_size, tile_row_dim};
 use crate::st::Shared;
+use crate::sync::WARP;
 
 /// `sv<T, L>`.
 #[derive(Clone, Copy)]
@@ -61,6 +66,18 @@ impl<T: Dtype, const L: u32> Sv<T, L> {
         self.base + T::BYTES * i
     }
 
+    /// `&data[i]` as a generic pointer, for TK's plain element accesses (`dst[i] = …`). The shared
+    /// window is one contiguous generic range, so an offset's generic address is the dynamic
+    /// window's generic base plus the two offsets' difference.
+    #[inline(always)]
+    pub fn ptr(self, i: u32) -> *mut T {
+        let anchor = DynamicSharedArray::<u8, 16>::get_raw();
+        let start = unsafe { cvta_generic_to_shared_u32(anchor) };
+        anchor
+            .wrapping_offset(self.idx(i).wrapping_sub(start) as i32 as isize)
+            .cast()
+    }
+
     /// `subvec<SL>(idx)`: the `idx`-th `SL`-element piece, as its own vector.
     #[inline(always)]
     pub fn subvec<const SL: u32>(self, idx: u32) -> Sv<T, SL> {
@@ -78,6 +95,26 @@ impl<T: Dtype, const L: u32> Shared for Sv<T, L> {
         Self {
             base,
             _t: PhantomData,
+        }
+    }
+}
+
+/// `warp::` on shared vectors.
+pub mod warp {
+    use super::*;
+
+    /// `warp::copy(dst, src)` (TK/ops/group/shared/vec/conversions.cuh): lane `l` converts
+    /// elements `l`, `l + 32`, … through `convertor<SV1::dtype, SV2::dtype>`. One `L`: TK's
+    /// `static_assert` on the lengths.
+    #[inline(always)]
+    pub unsafe fn copy<T: Dtype + Convertor<U>, U: Dtype, const L: u32>(
+        dst: Sv<T, L>,
+        src: Sv<U, L>,
+    ) {
+        let mut i = thread::threadIdx_x() % WARP;
+        while i < Sv::<T, L>::LENGTH {
+            unsafe { *dst.ptr(i) = T::convert(*src.ptr(i)) };
+            i += WARP;
         }
     }
 }

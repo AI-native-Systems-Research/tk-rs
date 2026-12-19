@@ -31,7 +31,7 @@ cp oxide/*.ptx /results/
 
 run tier timeout 5400 cargo build --release --locked -p scratchy-target-cuda --features nvcc || stop "tier build"
 # cargo writes build-script output under build/<crate>-<hash>/out (older) or build/<crate>/<hash>/out (newer).
-TIER_OBJS="gemv_fp8_tc gather_last_row_bf16 gate_split_bf16"
+TIER_OBJS="gemv_fp8_tc gather_last_row_bf16 gate_split_bf16 kv_append_fp8"
 objs=()
 for k in $TIER_OBJS; do
   o=$(find target/release/build -path "*scratchy-target-cuda*" -name "$k.o" -print | xargs -r ls -t | head -1)
