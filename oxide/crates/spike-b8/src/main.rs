@@ -174,7 +174,7 @@ mod kernels {
                         sync::warpgroup_sync::<1>();
                     }
                     mma_abt(&mut acc, w_s(st), x_s(st));
-                    mma_async_wait();
+                    mma_async_wait::<0>();
                     if tid == 0 {
                         sync::arrive::<1>(done(st));
                     }
