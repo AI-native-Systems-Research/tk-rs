@@ -88,3 +88,9 @@ pub const DEFAULT_ALIGN: u32 = 128;
 pub const fn aligned_size(x: u32) -> u32 {
     x.div_ceil(DEFAULT_ALIGN) * DEFAULT_ALIGN
 }
+
+/// `float2`: two f32, `.x` first, 8-byte aligned (so a global or shared access of one is a
+/// `.v2.f32`, as nvcc emits for TK's `*(float2 *)` and `move<float2>`).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[repr(C, align(8))]
+pub struct F32x2(pub [f32; 2]);

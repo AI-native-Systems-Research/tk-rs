@@ -7,6 +7,7 @@
 //! identical; exits non-zero otherwise.
 
 mod live;
+mod rt;
 mod tma;
 mod types;
 
@@ -31,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tier = unsafe { libloading::Library::new(&tier_lib)? };
     let failed = types::run(&ctx, &stream, &tk)?
         + tma::run(&ctx, &stream, &tk)?
+        + rt::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");

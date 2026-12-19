@@ -299,3 +299,65 @@ impl<T: Dtype, const R: u32, const C: u32, const SB: u32, const MN_MAJOR: bool>
         }
     }
 }
+
+/// `ducks::st::all`: a shared tile or a subtile view of one, as the group memory operations read
+/// it. `DATA` is `&data[0]`'s shared offset; `idx` is the tile's `idx(shared_addr, {r, c})`; a
+/// view adds its block offset, which `offsets` gives for the paths that address the parent
+/// directly (`row_offset`, `col_offset`; 0 for a tile).
+pub trait StView: Copy {
+    type T: Dtype;
+    const ROWS: u32;
+    const COLS: u32;
+    const UNDERLYING_ROWS: u32;
+    const UNDERLYING_COLS: u32;
+    const SWIZZLE_BYTES: u32;
+    fn data(self) -> u32;
+    fn idx(self, r: u32, c: u32) -> u32;
+    fn offsets(self) -> (u32, u32);
+}
+
+impl<T: Dtype, const R: u32, const C: u32, const SWIZZLE: bool, const SB: u32> StView
+    for St<T, R, C, SWIZZLE, SB>
+{
+    type T = T;
+    const ROWS: u32 = St::<T, R, C, SWIZZLE, SB>::ROWS;
+    const COLS: u32 = St::<T, R, C, SWIZZLE, SB>::COLS;
+    const UNDERLYING_ROWS: u32 = St::<T, R, C, SWIZZLE, SB>::ROWS;
+    const UNDERLYING_COLS: u32 = St::<T, R, C, SWIZZLE, SB>::COLS;
+    const SWIZZLE_BYTES: u32 = St::<T, R, C, SWIZZLE, SB>::SWIZZLE_BYTES;
+    #[inline(always)]
+    fn data(self) -> u32 {
+        self.base
+    }
+    #[inline(always)]
+    fn idx(self, r: u32, c: u32) -> u32 {
+        St::idx(self, r, c)
+    }
+    #[inline(always)]
+    fn offsets(self) -> (u32, u32) {
+        (0, 0)
+    }
+}
+
+impl<T: Dtype, const R: u32, const C: u32, const SR: u32, const SC: u32> StView
+    for StSubtile<T, R, C, SR, SC>
+{
+    type T = T;
+    const ROWS: u32 = StSubtile::<T, R, C, SR, SC>::ROWS;
+    const COLS: u32 = StSubtile::<T, R, C, SR, SC>::COLS;
+    const UNDERLYING_ROWS: u32 = St::<T, R, C>::ROWS;
+    const UNDERLYING_COLS: u32 = St::<T, R, C>::COLS;
+    const SWIZZLE_BYTES: u32 = St::<T, R, C>::SWIZZLE_BYTES;
+    #[inline(always)]
+    fn data(self) -> u32 {
+        self.data
+    }
+    #[inline(always)]
+    fn idx(self, r: u32, c: u32) -> u32 {
+        StSubtile::idx(self, r, c)
+    }
+    #[inline(always)]
+    fn offsets(self) -> (u32, u32) {
+        (self.row_offset, self.col_offset)
+    }
+}
