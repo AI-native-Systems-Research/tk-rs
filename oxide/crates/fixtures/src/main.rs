@@ -6,6 +6,7 @@
 //! Prints `FIXTURE <set>/<case> IDENTICAL|DIFFER`, then `FIXTURES_PASS` when every case is
 //! identical; exits non-zero otherwise.
 
+mod clusters;
 mod live;
 mod live_rv;
 mod rv;
@@ -34,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let failed = types::run(&ctx, &stream, &tk)?
         + tma::run(&ctx, &stream, &tk)?
         + rv::run(&ctx, &stream, &tk)?
+        + clusters::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?;
     if failed > 0 {
