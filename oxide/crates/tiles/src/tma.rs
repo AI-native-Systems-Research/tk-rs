@@ -6,7 +6,7 @@
 //!
 //! The vertical slice: the `NORMAL` cache policy only (no live kernel names another), the thread
 //! scope (`tma::`) and the warp scope (`warp::tma::`, [`warp`]); no prefetch, no reduce-stores,
-//! no cluster forms (#38).
+//! no cluster forms (no live kernel names one; #38 ports the cluster rank and barrier).
 //!
 //! A map's box is one shared type `S` along one axis, both in its type: [`TensorMap<S, AXIS>`] is
 //! TK's `get_tma<S, AXIS>()`, so a load through a map built for another tile, vector or axis does
