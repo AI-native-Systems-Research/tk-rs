@@ -13,6 +13,7 @@ mod rt;
 mod rv;
 mod tma;
 mod types;
+mod wgmma_bf16;
 mod wgmma_fp8;
 
 use cuda_core::CudaContext;
@@ -40,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + rv::run(&ctx, &stream, &tk)?
         + clusters::run(&ctx, &stream, &tk)?
         + wgmma_fp8::run(&ctx, &stream, &tk)?
+        + wgmma_bf16::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?;
     if failed > 0 {
