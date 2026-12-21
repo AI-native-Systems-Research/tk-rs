@@ -7,14 +7,13 @@
 //! The shape's const generics are the height and width in base tiles (TK's `tiles[height][width]`
 //! storage): stable Rust cannot size an array by `rows / 16`, so `ROWS` and `COLS` are derived
 //! (`RtFl<1, 4>` is TK's `rt_fl<16, 64>`, `RtFp8e4m3<1, 2>` its `rt_fp8e4m3<16, 64>`).
+//! A tile's maps are [`crate::maps`]'s, its row reductions [`crate::reductions`]'.
 
 use core::marker::PhantomData;
 
 use crate::dtype::{Bf16, Bf16x2, Dtype, F32x2, Fp8e4m3, Fp8e4m3x4, tile_col_dim, tile_row_dim};
-use crate::fmath::add;
 use crate::gl::{CoordBase, Kind};
-use crate::rv::{ColVec, RvAlign, RvOrtho};
-use cuda_device::warp;
+use crate::rv::{RvAlign, RvOrtho};
 
 /// An element a register tile holds: `packing<T>::packed_type`, how many elements it packs
 /// (`packing<T2>::num()`), and its all-zero bits (a declared tile's initial value; TK leaves it
@@ -169,40 +168,4 @@ impl<T: RtDtype, const H: usize, const W: usize, const GROUP_WARPS: u32> CoordBa
     const KIND: Kind = Kind::Tile;
     const ROWS: u32 = GROUP_WARPS * Rt::<T, H, W>::ROWS;
     const COLS: u32 = Rt::<T, H, W>::COLS;
-}
-
-impl RtFl16x32 {
-    /// `warp::zero`.
-    #[inline(always)]
-    pub fn zero() -> Self {
-        let mut t = Self::new();
-        t.fill(0.0);
-        t
-    }
-
-    /// `warp::row_sum(v, acc)` (TK/ops/group/register/tile/reductions.cuh, reset): the even and odd
-    /// columns of each row in tile order, their sum, then the quad's shuffles xor 2 and xor 1, own
-    /// operand first. Every add `.ftz`.
-    #[inline(always)]
-    pub fn row_sum(&self) -> ColVec {
-        let t = &self.tiles[0];
-        // Top row (`g`): data[0] and data[2] of each 16-column tile; bottom (`g + 8`): data[1], data[3].
-        let row = |top: usize| {
-            let (a, b) = (t[0].data[top].0, t[0].data[top + 2].0);
-            let (c, d) = (t[1].data[top].0, t[1].data[top + 2].0);
-            let mut t0 = add(a[0], b[0]);
-            let mut t1 = add(a[1], b[1]);
-            t0 = add(t0, c[0]);
-            t1 = add(t1, c[1]);
-            t0 = add(t0, d[0]);
-            t1 = add(t1, d[1]);
-            let mut s = add(t0, t1);
-            s = add(s, warp::shuffle_xor_f32_sync(0xffff_ffff, s, 2));
-            add(s, warp::shuffle_xor_f32_sync(0xffff_ffff, s, 1))
-        };
-        ColVec {
-            x: row(0),
-            y: row(1),
-        }
-    }
 }

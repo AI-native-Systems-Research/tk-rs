@@ -14,9 +14,9 @@ use cuda_device::{cuda_module, kernel, launch_contract, thread, warp};
 
 use scratchy_target_cuda_tiles::alloc::TmaSwizzleAllocator;
 use scratchy_target_cuda_tiles::convert::Convertor;
-use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, Fp8e4m3};
+use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, F32x2, Fp8e4m3};
 use scratchy_target_cuda_tiles::gl::{Coord, Gl};
-use scratchy_target_cuda_tiles::rv::{ColVec, Rv};
+use scratchy_target_cuda_tiles::rv::{Rv, RvOrtho};
 use scratchy_target_cuda_tiles::st::Shared;
 use scratchy_target_cuda_tiles::sv::{self, Sv};
 use scratchy_target_cuda_tiles::sync::WARP;
@@ -291,21 +291,24 @@ pub mod kernels {
     }
 
     #[inline(always)]
-    fn prefill_cv() -> ColVec {
+    fn prefill_cv() -> RvOrtho<f32, 1> {
         let tid = thread::threadIdx_x();
-        ColVec {
-            x: f32::of(sentinel::<f32>(tid, 0)),
-            y: f32::of(sentinel::<f32>(tid, 1)),
-        }
+        let mut v = RvOrtho::<f32, 1>::new();
+        v.data[0][0] = F32x2([
+            f32::of(sentinel::<f32>(tid, 0)),
+            f32::of(sentinel::<f32>(tid, 1)),
+        ]);
+        v
     }
 
     #[inline(always)]
-    unsafe fn dump_cv(v: ColVec, out: *mut u8) {
+    unsafe fn dump_cv(v: RvOrtho<f32, 1>, out: *mut u8) {
         let o = out as *mut u32;
         let tid = thread::threadIdx_x() as usize;
+        let [x, y] = v.data[0][0].0;
         unsafe {
-            *o.add(tid * 2) = v.x.to_bits();
-            *o.add(tid * 2 + 1) = v.y.to_bits();
+            *o.add(tid * 2) = x.to_bits();
+            *o.add(tid * 2 + 1) = y.to_bits();
         }
     }
 

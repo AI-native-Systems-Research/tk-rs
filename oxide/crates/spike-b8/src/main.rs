@@ -45,10 +45,11 @@ const _: () = assert!(
 #[cuda_module]
 mod kernels {
     use super::*;
+    use scratchy_target_cuda_tiles::dtype::F32x2;
     use scratchy_target_cuda_tiles::gl::Coord;
+    use scratchy_target_cuda_tiles::group::Warp;
     use scratchy_target_cuda_tiles::mma::{mma_abt, mma_async_wait, mma_fence};
-    use scratchy_target_cuda_tiles::rt::RtFl16x32;
-    use scratchy_target_cuda_tiles::rv::ColVec;
+    use scratchy_target_cuda_tiles::rt::{ColVecOf, RtFl16x32};
     use scratchy_target_cuda_tiles::sync::WARP;
     use scratchy_target_cuda_tiles::{fmath, sync, tma};
 
@@ -151,7 +152,8 @@ mod kernels {
                     }
                 }
             } else {
-                let mut acc = RtFl16x32::zero();
+                let mut acc = RtFl16x32::new();
+                Warp::zero(&mut acc);
                 for j in 0..k_steps {
                     let st = B8Ring::stage(j);
                     sync::wait(arrived(st), B8Ring::phase(j));
@@ -194,22 +196,21 @@ mod kernels {
                         }
                     };
                 }
-                let mut v = acc.row_sum();
-                let mut side = ColVec { x: 0.0, y: 0.0 };
+                let mut v = ColVecOf::<RtFl16x32>::new();
+                Warp::row_sum(&mut v, acc);
+                let mut side = ColVecOf::<RtFl16x32>::new();
                 side.load_ptr(member!(s).add((depth * member!(rows) + row) as usize));
-                v = v.mul(side);
-                v = v.mul_scalar(*a_scale.add(xrow as usize));
+                let t = v;
+                Warp::mul(&mut v, t, side);
+                let t = v;
+                Warp::mul(&mut v, t, *a_scale.add(xrow as usize));
                 let out = (p * member!(n) + row) as usize;
                 if add != 0 {
-                    v = ColVec {
-                        x: fmath::round_bf16(v.x),
-                        y: fmath::round_bf16(v.y),
-                    };
+                    let [x, y] = v.data[0][0].0;
+                    v.data[0][0] = F32x2([fmath::round_bf16(x), fmath::round_bf16(y)]);
                     side.load_ptr(member!(r).add(out) as *const Bf16);
-                    v = ColVec {
-                        x: fmath::add(v.x, side.x),
-                        y: fmath::add(v.y, side.y),
-                    };
+                    let t = v;
+                    Warp::add(&mut v, t, side);
                 }
                 if F32 {
                     v.store_ptr((member!(c) as *mut f32).add(out));

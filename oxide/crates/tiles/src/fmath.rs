@@ -44,3 +44,93 @@ pub fn from_bf16(b: u16) -> f32 {
 pub fn round_bf16(x: f32) -> f32 {
     from_bf16(to_bf16(x))
 }
+
+/// `a - b`, `sub.ftz.f32` (TK/common/base_ops.cuh `sub::op`).
+#[inline(always)]
+pub fn sub(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("sub.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `a / b`, `div.approx.ftz.f32` (TK/common/base_ops.cuh `div::op`; `--use_fast_math` makes `/`
+/// the approximate division).
+#[inline(always)]
+pub fn div(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("div.approx.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `::max(a, b)`, `max.ftz.f32` (TK/common/base_ops.cuh `max::op`): a NaN operand yields the other.
+#[inline(always)]
+pub fn max(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("max.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `::min(a, b)`, `min.ftz.f32` (TK/common/base_ops.cuh `min::op`).
+#[inline(always)]
+pub fn min(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("min.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `fabsf(x)`, `abs.ftz.f32` (TK/common/base_ops.cuh `abs::op`).
+#[inline(always)]
+pub fn abs(x: f32) -> f32 {
+    let r: f32;
+    unsafe { ptx_asm!("abs.ftz.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)) };
+    r
+}
+
+/// `exp2f(x)`, `ex2.approx.ftz.f32` (TK/common/base_ops.cuh `exp2::op`).
+#[inline(always)]
+pub fn exp2(x: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("ex2.approx.ftz.f32 %0, %1;", out("=f") r, in("f") x, options(register_only))
+    };
+    r
+}
+
+/// `log2(e)` as `__expf` rounds it, `0f3FB8AA3B`.
+const LOG2_E: f32 = f32::from_bits(0x3FB8_AA3B);
+
+/// `__expf(x)` (TK/common/base_ops.cuh `exp::op`): `x · log2(e)`, then `ex2.approx.ftz.f32`, as
+/// CUDA's fast intrinsic expands it.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    exp2(mul(x, LOG2_E))
+}
+
+/// `a * b + c` as one rounding, `fma.rn.ftz.f32`: nvcc contracts TK's `float2`
+/// `a.x*c.x+b.x` (TK/common/base_ops.cuh `fma_AxCtB::op<float2>`) to it.
+#[inline(always)]
+pub fn fma(a: f32, b: f32, c: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("fma.rn.ftz.f32 %0, %1, %2, %3;", out("=f") r, in("f") a, in("f") b, in("f") c, options(register_only))
+    };
+    r
+}
+
+/// `a == b` on floats, `setp.eq.ftz.f32`: under `-ftz=true` a subnormal compares as zero.
+#[inline(always)]
+pub fn eq(a: f32, b: f32) -> bool {
+    let r: u32;
+    unsafe {
+        ptx_asm!("{\n.reg .pred p;\nsetp.eq.ftz.f32 p, %1, %2;\nselp.u32 %0, 1, 0, p;\n}", out("=r") r, in("f") a, in("f") b, options(register_only))
+    };
+    r != 0
+}

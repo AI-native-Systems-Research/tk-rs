@@ -3,7 +3,8 @@
 //! A vertical slice: only what the tapes' opcodes lower to: the types core (#28: `gl` and
 //! `coord`, `st` and `sv`, the allocators, the e4m3 element type), what `gemv_fp8_tc.cu`'s B8
 //! (the spike) uses, the register vectors with their moves (#30), the register tiles with their
-//! dtype copy and moves (#32), and clusters (#38). Each item ports the vendored header it names
+//! dtype copy and moves (#32), the elementwise maps and reductions on both (#31), and clusters
+//! (#38). Each item ports the vendored header it names
 //! (`kernels/thunderkittens/include/`, `TK/` below) statement for statement; every PTX string is
 //! TK's, so the port issues the same instructions in the same order (the spike's bit-identity
 //! rule), except that a WGMMA wider than `ptx_asm!`'s 64 outputs is issued as N-split parts
@@ -13,6 +14,7 @@
 #![no_std]
 
 pub mod alloc;
+pub mod base_ops;
 pub mod cluster;
 pub mod conversions;
 pub mod convert;
@@ -20,9 +22,11 @@ pub mod dtype;
 pub mod fmath;
 pub mod gl;
 pub mod group;
+pub mod maps;
 pub mod memory;
 pub mod mma;
 pub mod mma_bf16;
+pub mod reductions;
 pub mod ring;
 pub mod rt;
 pub mod rv;
