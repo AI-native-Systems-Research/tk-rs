@@ -285,7 +285,7 @@ fn op1<Op: UnaryOp<f32>>(a: F32x2) -> F32x2 {
 
 /// `op::template op<float2>(a, b)`: `float2{op(a.x, b.x), op(a.y, b.y)}`.
 #[inline(always)]
-fn op2<Op: BinaryOp<f32>>(a: F32x2, b: F32x2) -> F32x2 {
+pub(crate) fn op2<Op: BinaryOp<f32>>(a: F32x2, b: F32x2) -> F32x2 {
     F32x2([Op::op(a.0[0], b.0[0]), Op::op(a.0[1], b.0[1])])
 }
 
