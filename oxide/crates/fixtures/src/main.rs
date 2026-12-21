@@ -9,9 +9,12 @@
 mod clusters;
 mod live;
 mod live_rv;
+mod rt;
 mod rv;
 mod tma;
 mod types;
+mod wgmma_bf16;
+mod wgmma_fp8;
 
 use cuda_core::CudaContext;
 
@@ -34,8 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tier = unsafe { libloading::Library::new(&tier_lib)? };
     let failed = types::run(&ctx, &stream, &tk)?
         + tma::run(&ctx, &stream, &tk)?
+        + rt::run(&ctx, &stream, &tk)?
         + rv::run(&ctx, &stream, &tk)?
         + clusters::run(&ctx, &stream, &tk)?
+        + wgmma_fp8::run(&ctx, &stream, &tk)?
+        + wgmma_bf16::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?;
     if failed > 0 {

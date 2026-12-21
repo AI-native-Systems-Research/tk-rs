@@ -4,8 +4,9 @@
 //! - [`Rv`], the naive layout (`rv<T, L, naive>`): a warp-wide vector, lane `l` holding elements
 //!   `l`, `l + 32`, … (`data[outer_dim][1]`);
 //! - [`ColVec`], `rt_fl<16, 32>::col_vec` (`rv<float, 16, ortho>`): lane `l` holds row `g = l / 4`
-//!   in `x` and row `g + 8` in `y`, replicated over the quad. Its tile, and the align layout
-//!   (`row_vec`), are the register tiles' (#32).
+//!   in `x` and row `g + 8` in `y`, replicated over the quad;
+//! - [`RvAlign`] and [`RvOrtho`], a row-layout [`Rt`](crate::rt::Rt)'s `row_vec` and `col_vec`
+//!   (`rv<T, L, align>`, `rv<T, L, ortho>`) for any shape, in f32 and bf16.
 //!
 //! The element a register holds is `T`; a move from or to memory of `U` converts each element
 //! through `convertor` ([`Convertor`]). `GROUP_WARPS` is a scope's warps: `warp::` is 1,
@@ -19,6 +20,7 @@ use crate::convert::Convertor;
 use crate::dtype::{Dtype, tile_row_dim};
 use crate::fmath::mul;
 use crate::gl::{Coord, CoordBase, Gl, Kind};
+use crate::rt::{Pack, RtDtype};
 use crate::sv::Sv;
 use crate::sync::{WARP, WARPGROUP};
 use crate::util::Move;
@@ -331,3 +333,56 @@ impl ColVec {
         }
     }
 }
+
+/// `rv<T, 16·TILES, align>` (TK/types/register/rv.cuh): a row-layout tile's `row_vec`, its packed
+/// pairs `data[TILES][2]` (8× replicated). TK refuses an e4m3 vector.
+#[derive(Clone, Copy)]
+pub struct RvAlign<T: RtDtype, const TILES: usize> {
+    pub data: [[T::Packed; 2]; TILES],
+}
+
+/// `rv<T, 16·TILES, ortho>`: a row-layout tile's `col_vec`, `data[TILES][1]` (4× replicated).
+#[derive(Clone, Copy)]
+pub struct RvOrtho<T: RtDtype, const TILES: usize> {
+    pub data: [[T::Packed; 1]; TILES],
+}
+
+macro_rules! tile_rv {
+    ($rv:ident, $inner:literal) => {
+        impl<T: RtDtype, const TILES: usize> $rv<T, TILES> {
+            /// `rv`'s `static_assert`s: no e4m3 vector, and a length in whole 16-element tiles.
+            const SHAPE: bool = {
+                assert!(TILES > 0, "Length must be divisible by the tile dimension");
+                assert!(T::BYTES != 1, "Unsupported type for fp8");
+                true
+            };
+            pub const LENGTH: u32 = if Self::SHAPE {
+                TILES as u32 * tile_row_dim::<T>()
+            } else {
+                0
+            };
+            pub const TILES: u32 = TILES as u32;
+            pub const INNER_DIM: u32 = $inner;
+            pub const OUTER_DIM: u32 = Self::TILES;
+
+            /// `rv<…> v;` (all-zero bits, as [`Rt::new`](crate::rt::Rt::new)).
+            #[inline(always)]
+            pub const fn new() -> Self {
+                let _ = Self::SHAPE;
+                Self {
+                    data: [[T::PACKED_ZERO; $inner]; TILES],
+                }
+            }
+        }
+
+        impl<T: Pack, const TILES: usize> $rv<T, TILES> {
+            /// `operator=(const T &value)`: `pack(value)` into every register.
+            #[inline(always)]
+            pub fn fill(&mut self, value: T) {
+                self.data = [[T::pack(value); $inner]; TILES];
+            }
+        }
+    };
+}
+tile_rv!(RvAlign, 2);
+tile_rv!(RvOrtho, 1);
