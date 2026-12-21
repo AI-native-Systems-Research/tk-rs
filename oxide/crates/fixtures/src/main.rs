@@ -12,6 +12,7 @@ mod live;
 mod live_maps;
 mod live_rv;
 mod maps;
+mod masks;
 mod rt;
 mod rv;
 mod tma;
@@ -47,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + wgmma_bf16::run(&ctx, &stream, &tk)?
         + maps::run(&ctx, &stream, &tk)?
         + broadcasts::run(&ctx, &stream, &tk)?
+        + masks::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?
         + live_maps::run(&ctx, &stream, &tier)?;
