@@ -1,6 +1,8 @@
 //! TK's `semaphore` (an mbarrier) and the named barrier, from TK/ops/thread/util/sync.cuh,
 //! TK/ops/thread/util/tma.cuh and TK/ops/group/group.cuh. Addresses are shared-window offsets; every
-//! count is a const generic, so only the address and the phase are data.
+//! count is a const generic, so only the address and the phase are data, except
+//! `init_semaphore_count`'s, a count a type's associated const carries (stable Rust cannot pass
+//! one as a const argument); it still folds to an immediate.
 
 use cuda_device::ptx_asm;
 
@@ -11,7 +13,12 @@ pub const WARPGROUP: u32 = 4 * WARP;
 /// `init_semaphore(bar, THREADS, TRANSACTIONS)`: `mbarrier.init` with their sum.
 #[inline(always)]
 pub unsafe fn init_semaphore<const THREADS: u32, const TRANSACTIONS: u32>(bar: u32) {
-    let count = THREADS + TRANSACTIONS;
+    unsafe { init_semaphore_count(bar, THREADS + TRANSACTIONS) };
+}
+
+/// `init_semaphore`'s `mbarrier.init` at `count`.
+#[inline(always)]
+pub unsafe fn init_semaphore_count(bar: u32, count: u32) {
     unsafe {
         ptx_asm!("mbarrier.init.shared::cta.b64 [%0], %1;", in("r") bar, in("r") count, clobber("memory"))
     };

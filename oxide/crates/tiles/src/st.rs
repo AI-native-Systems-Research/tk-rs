@@ -29,6 +29,13 @@ impl<A: Shared, const N: usize> Shared for [A; N] {
     }
 }
 
+/// `arr[i]` of an array of `A` at offset `base`, at a run-time `i`, by address: an array value
+/// indexed at run time would sit in local memory.
+#[inline(always)]
+pub fn nth<A: Shared>(base: u32, i: u32) -> A {
+    A::at(base + A::BYTES * i)
+}
+
 /// `st<T, R, C, SWIZZLE, SB>`; `SB` 0 is TK's default, the swizzle the row width allows.
 #[derive(Clone, Copy)]
 pub struct St<T: Dtype, const R: u32, const C: u32, const SWIZZLE: bool = true, const SB: u32 = 0> {
