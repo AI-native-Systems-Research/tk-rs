@@ -2,9 +2,10 @@
 //!
 //! A vertical slice: only what the tapes' opcodes lower to: the types core (#28: `gl` and
 //! `coord`, `st` and `sv`, the allocators, the e4m3 element type), and what `gemv_fp8_tc.cu`'s B8
-//! (the spike) uses. Each item ports the vendored header it names (`kernels/thunderkittens/include/`,
-//! `TK/` below) statement for statement; every PTX string is TK's, so the port issues the same
-//! instructions in the same order (the spike's bit-identity rule). The nvcc build compiles TK with
+//! (the spike) uses, and the register vectors with their moves (#30). Each item ports the vendored
+//! header it names (`kernels/thunderkittens/include/`, `TK/` below) statement for statement; every
+//! PTX string is TK's, so the port issues the same instructions in the same order (the spike's
+//! bit-identity rule). The nvcc build compiles TK with
 //! `--use_fast_math` (`crates/cuda/build.rs`), so f32 arithmetic here is `.ftz`, spelled out
 //! (`fmath`), never Rust's `+` or `*`.
 #![no_std]
@@ -22,3 +23,4 @@ pub mod st;
 pub mod sv;
 pub mod sync;
 pub mod tma;
+pub mod util;

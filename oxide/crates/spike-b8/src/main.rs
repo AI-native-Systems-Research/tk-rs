@@ -15,7 +15,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
 use cuda_device::{cuda_module, kernel, launch_bounds, launch_contract, thread};
 
-use scratchy_target_cuda_tiles::dtype::Fp8e4m3;
+use scratchy_target_cuda_tiles::dtype::{Bf16, Fp8e4m3};
 use scratchy_target_cuda_tiles::gl::Gl;
 use scratchy_target_cuda_tiles::ring::Ring;
 use scratchy_target_cuda_tiles::st::StFp8e4m3;
@@ -195,9 +195,9 @@ mod kernels {
                     };
                 }
                 let mut v = acc.row_sum();
-                v = v.mul(ColVec::load_f32(
-                    member!(s).add((depth * member!(rows) + row) as usize),
-                ));
+                let mut side = ColVec { x: 0.0, y: 0.0 };
+                side.load_ptr(member!(s).add((depth * member!(rows) + row) as usize));
+                v = v.mul(side);
                 v = v.mul_scalar(*a_scale.add(xrow as usize));
                 let out = (p * member!(n) + row) as usize;
                 if add != 0 {
@@ -205,16 +205,16 @@ mod kernels {
                         x: fmath::round_bf16(v.x),
                         y: fmath::round_bf16(v.y),
                     };
-                    let side = ColVec::load_bf16(member!(r).add(out));
+                    side.load_ptr(member!(r).add(out) as *const Bf16);
                     v = ColVec {
                         x: fmath::add(v.x, side.x),
                         y: fmath::add(v.y, side.y),
                     };
                 }
                 if F32 {
-                    v.store_f32((member!(c) as *mut f32).add(out));
+                    v.store_ptr((member!(c) as *mut f32).add(out));
                 } else {
-                    v.store_bf16((member!(c) as *mut u16).add(out));
+                    v.store_ptr((member!(c) as *mut Bf16).add(out));
                 }
             }
         }
