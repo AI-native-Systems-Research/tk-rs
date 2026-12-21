@@ -4,7 +4,8 @@
 //! `coord`, `st` and `sv`, the allocators, the e4m3 element type), what `gemv_fp8_tc.cu`'s B8
 //! (the spike) uses, the register vectors with their moves (#30), the register tiles with their
 //! dtype copy and moves (#32), the elementwise maps and reductions on both (#31), the row and
-//! column broadcasts (#33), the attention masks (#37), and clusters (#38). Each item ports the
+//! column broadcasts (#33), the attention masks (#37), clusters (#38), and the shared vectors'
+//! descriptor-free moves to and from global memory (#49). Each item ports the
 //! vendored header it names (`kernels/thunderkittens/include/`, `TK/` below) statement for
 //! statement; every PTX string is TK's, so the port issues the same instructions in the same
 //! order (the spike's bit-identity rule), except that a WGMMA wider than `ptx_asm!`'s 64 outputs
