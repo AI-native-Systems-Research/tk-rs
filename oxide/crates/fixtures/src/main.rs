@@ -15,6 +15,7 @@ mod maps;
 mod masks;
 mod rt;
 mod rv;
+mod sv_gl;
 mod tma;
 mod types;
 mod wgmma_bf16;
@@ -43,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + tma::run(&ctx, &stream, &tk)?
         + rt::run(&ctx, &stream, &tk)?
         + rv::run(&ctx, &stream, &tk)?
+        + sv_gl::run(&ctx, &stream, &tk)?
         + clusters::run(&ctx, &stream, &tk)?
         + wgmma_fp8::run(&ctx, &stream, &tk)?
         + wgmma_bf16::run(&ctx, &stream, &tk)?

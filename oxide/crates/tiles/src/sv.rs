@@ -1,5 +1,7 @@
 //! `sv<T, length>`: a shared vector (TK/types/shared/sv.cuh), its shared-window offset. Its storage
-//! rounds up to 128 bytes (sm_90's `num_alloc_elements`), and it is 128-byte aligned.
+//! rounds up to 128 bytes (sm_90's `num_alloc_elements`), and it is 128-byte aligned. A group moves
+//! one to and from a `gl` without a descriptor (TK/ops/group/memory/vec/global_to_shared.cuh's
+//! `load` and `store`, [`Group::load_sv`], [`Group::store_sv`]), 16 bytes at a time.
 
 use core::marker::PhantomData;
 
@@ -8,8 +10,12 @@ use cuda_device::thread;
 
 use crate::convert::Convertor;
 use crate::dtype::{Dtype, aligned_size, tile_row_dim};
+use crate::gl::{Coord, Gl};
+use crate::group::Group;
 use crate::st::Shared;
 use crate::sync::WARP;
+use crate::unroll;
+use crate::util::float4;
 
 /// `sv<T, L>`.
 #[derive(Clone, Copy)]
@@ -96,6 +102,78 @@ impl<T: Dtype, const L: u32> Shared for Sv<T, L> {
             base,
             _t: PhantomData,
         }
+    }
+}
+
+impl<const GROUP_WARPS: u32> Group<GROUP_WARPS> {
+    /// `load(SV &dst, const GL &src, const COORD &idx)`: the group's lanes in turn move `src`'s
+    /// vector at `idx` into `dst`, a `float4` each (`move<float4>::ldg`, then `sts`). The bytes move
+    /// as they are, whatever the element type.
+    #[inline(always)]
+    pub unsafe fn load_sv<
+        T: Dtype,
+        U: Dtype,
+        const L: u32,
+        const B: i32,
+        const D: i32,
+        const R: i32,
+        const C: i32,
+    >(
+        dst: Sv<T, L>,
+        src: Gl<U, B, D, R, C>,
+        idx: Coord<Sv<T, L>>,
+    ) {
+        let elem_per_transfer = 16 / T::BYTES;
+        let total_calls = Sv::<T, L>::LENGTH / elem_per_transfer; // guaranteed to divide
+        let src_ptr = src.ptr(idx.unit_coord::<-1, 3>());
+        let dst_ptr = dst.idx(0);
+        // `#pragma unroll` over `for (i = laneid; i < total_calls; i += GROUP_THREADS)`: the
+        // constant upper bound of passes, each guarded by the loop's own condition.
+        unroll!(
+            const { (Sv::<T, L>::LENGTH / (16 / T::BYTES)).div_ceil(Self::GROUP_THREADS) },
+            |pass| {
+                let i = Self::laneid() + pass * Self::GROUP_THREADS;
+                if i < total_calls && i * elem_per_transfer < Sv::<T, L>::LENGTH {
+                    let at = src_ptr.wrapping_add((i * elem_per_transfer) as usize);
+                    let tmp = unsafe { float4::ldg(at as *const [f32; 4]) };
+                    unsafe { float4::sts(dst_ptr + T::BYTES * i * elem_per_transfer, tmp) };
+                }
+            }
+        );
+    }
+
+    /// `store(GL &dst, const SV &src, const COORD &idx)`: `load_sv`'s mirror, `move<float4>::lds`
+    /// then `stg`.
+    #[inline(always)]
+    pub unsafe fn store_sv<
+        T: Dtype,
+        U: Dtype,
+        const L: u32,
+        const B: i32,
+        const D: i32,
+        const R: i32,
+        const C: i32,
+    >(
+        dst: Gl<U, B, D, R, C>,
+        src: Sv<T, L>,
+        idx: Coord<Sv<T, L>>,
+    ) {
+        let elem_per_transfer = 16 / T::BYTES;
+        let total_calls = Sv::<T, L>::LENGTH / elem_per_transfer; // guaranteed to divide
+        let dst_ptr = dst.ptr(idx.unit_coord::<-1, 3>());
+        let src_ptr = src.idx(0);
+        // `#pragma unroll`, as in `load_sv`.
+        unroll!(
+            const { (Sv::<T, L>::LENGTH / (16 / T::BYTES)).div_ceil(Self::GROUP_THREADS) },
+            |pass| {
+                let i = Self::laneid() + pass * Self::GROUP_THREADS;
+                if i < total_calls && i * elem_per_transfer < Sv::<T, L>::LENGTH {
+                    let tmp = unsafe { float4::lds(src_ptr + T::BYTES * i * elem_per_transfer) };
+                    let at = dst_ptr.wrapping_add((i * elem_per_transfer) as usize);
+                    unsafe { float4::stg(at as *mut [f32; 4], tmp) };
+                }
+            }
+        );
     }
 }
 
