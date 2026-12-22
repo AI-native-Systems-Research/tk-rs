@@ -39,6 +39,8 @@ pub mod kernel_consts;
 /// The kernels' `extern "C"` launchers, linked from `libscratchy_cuda_kernels.a`.
 #[cfg(feature = "nvcc")]
 pub mod kernels;
+/// The device facts the megakernel's passes take as input, and the boot check against them.
+pub mod machine;
 /// CUDA's per-opcode ABI as declared data: the colour rule, fusions and sampled rows.
 pub mod op_abi;
 /// Every model compiled for CUDA in this binary: its stem, tapes and weight table.

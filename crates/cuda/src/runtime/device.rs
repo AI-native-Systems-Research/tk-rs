@@ -10,6 +10,7 @@ use cuda_core::{CudaContext, IntoResult, sys};
 
 use super::{CudaError, check};
 use crate::kernels::{self, KernelError};
+use crate::machine::{DeviceAttrs, DeviceMismatch, H100_SXM};
 
 /// Why the GPU could not be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum DeviceError {
     Cuda(CudaError),
     /// The driver reports zero devices.
     NoDevice,
+    /// Device 0 is not the machine the tapes are built for ([`H100_SXM`]).
+    Mismatch(DeviceMismatch),
     /// A kernel's one-time setup failed. On a device other than an H100 this is the first
     /// kernel's: its `sm_90a` image does not load there (cudart's `cudaErrorNoKernelImageForDevice`).
     Prepare {
@@ -32,6 +35,7 @@ impl fmt::Display for DeviceError {
         match self {
             Self::Cuda(e) => write!(f, "cannot open the CUDA device: {e}"),
             Self::NoDevice => write!(f, "cannot open the CUDA device: the driver sees no GPU"),
+            Self::Mismatch(m) => write!(f, "cannot open the CUDA device: {m}"),
             Self::Prepare { kernel, error } => {
                 write!(f, "the {kernel} kernel's one-time setup failed: {error}")
             }
@@ -52,9 +56,10 @@ pub struct CudaDevice {
 }
 
 impl CudaDevice {
-    /// Open device 0: refuse no GPU, retain its primary context and make it current, then run
-    /// every kernel's one-time setup ([`kernels::prepare_all`]), which is where a device the
-    /// kernels were not built for fails.
+    /// Open device 0: refuse no GPU, retain its primary context and make it current, refuse a
+    /// device that is not [`H100_SXM`] (the boot check, the one run-time check over a target
+    /// fact: the device is not known at expansion), then run every kernel's one-time setup
+    /// ([`kernels::prepare_all`]).
     pub fn open() -> Result<Self, DeviceError> {
         let count =
             check(CudaContext::device_count(), "cuDeviceGetCount").map_err(DeviceError::Cuda)?;
@@ -63,6 +68,8 @@ impl CudaDevice {
         }
         let context =
             check(CudaContext::new(0), "cuDevicePrimaryCtxRetain").map_err(DeviceError::Cuda)?;
+        let attrs = device_attrs(&context).map_err(DeviceError::Cuda)?;
+        H100_SXM.admits(&attrs).map_err(DeviceError::Mismatch)?;
         kernels::prepare_all().map_err(|(kernel, error)| DeviceError::Prepare { kernel, error })?;
         Ok(Self {
             context,
@@ -103,6 +110,52 @@ impl CudaDevice {
         self.allocations.set(self.allocations.get() + 1);
         Ok(ptr as *mut c_void)
     }
+}
+
+/// Device 0's attributes, as [`H100_SXM`]'s boot check reads them. cuda-core has no query for
+/// the register file, so that one is `cuDeviceGetAttribute` through `cuda_core::sys`.
+fn device_attrs(context: &CudaContext) -> Result<DeviceAttrs, CudaError> {
+    let (major, minor) = check(
+        context.compute_capability(),
+        "cuDeviceGetAttribute(capability)",
+    )?;
+    let mut device = 0;
+    // SAFETY: the out-pointer is valid for one `CUdevice`.
+    check(
+        unsafe { sys::cuDeviceGet(&mut device, 0) }.result(),
+        "cuDeviceGet",
+    )?;
+    let mut regs = 0;
+    // SAFETY: the out-pointer is valid for one i32 and `device` is the driver's handle for device 0.
+    check(
+        unsafe {
+            sys::cuDeviceGetAttribute(
+                &mut regs,
+                sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+                device,
+            )
+        }
+        .result(),
+        "cuDeviceGetAttribute(registers)",
+    )?;
+    let count = |v: i32| u32::try_from(v).unwrap_or(0);
+    Ok(DeviceAttrs {
+        compute_capability: (count(major), count(minor)),
+        sms: check(context.multiprocessor_count(), "cuDeviceGetAttribute(SMs)")?,
+        max_threads_per_sm: check(
+            context.max_threads_per_multiprocessor(),
+            "cuDeviceGetAttribute(threads per SM)",
+        )?,
+        regs_per_sm: count(regs),
+        smem_per_block: check(
+            context.max_opt_in_shared_memory_per_block(),
+            "cuDeviceGetAttribute(shared memory)",
+        )?,
+        cooperative_launch: check(
+            context.supports_cooperative_launch(),
+            "cuDeviceGetAttribute(cooperative launch)",
+        )?,
+    })
 }
 
 /// Make `context` current on this thread, as every driver call needs: cudart made device 0's
