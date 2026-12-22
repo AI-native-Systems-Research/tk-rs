@@ -55,6 +55,11 @@ scratchy-tensors = { git = "https://github.com/AI-native-Systems-Research/scratc
 model = { package = "scratchy-models", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
 quant = { package = "scratchy-quantizations", git = "https://github.com/AI-native-Systems-Research/scratchy", rev = "8cc8bce1c0c6269abbc0e3e3f9d777ccd3bbc827", default-features = false }
 
+# The runtime's driver API (`crates/cuda`'s `runtime`, under `nvcc` only), from cuda-rust at
+# `oxide/`'s pinned commit; a re-pin moves both. Its `cuda-bindings` runs bindgen over a CUDA 13+
+# `cuda.h` at build time and loads `libcuda` at run time.
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+
 scratchy-target-cuda-worker = { path = "crates/worker" }
 
 # Profiles apply only from a workspace root, so these repeat the root workspace's (its comments

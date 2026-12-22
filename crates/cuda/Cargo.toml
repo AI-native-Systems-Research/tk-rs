@@ -18,8 +18,10 @@ description = "NVIDIA CUDA backend for scratchy: the per-opcode ABI as declared 
 #            needs, not for a GPU: it compiles on any Linux host with nvcc. Its tests (`gemm_bf16`,
 #            `tape_player`) need an sm_90 GPU and fail without one. Never built in CI; the GKE
 #            H100 run is its only gate.
+#            The runtime is on `cuda-core`, whose bindings need a CUDA 13+ toolkit's `cuda.h` and
+#            libclang at build time, and load `libcuda` at run time.
 [features]
-nvcc = []
+nvcc = ["dep:cuda-core"]
 
 [dependencies]
 # The SHARED front end and passes. CUDA lowers the same `SubtileTape` metal and spyre lower; the
@@ -46,6 +48,10 @@ anyhow = { workspace = true }
 # The model registry (`registry`): each model's emitted tapes and weight table, submitted at link
 # time and walked by the serving worker. Plain Rust: no toolchain.
 inventory = { workspace = true }
+
+# The runtime on the driver API (`runtime`): its context, stream, graph capture, allocations and
+# copies. Under `nvcc` only: its bindings need a CUDA 13+ toolkit's headers to build.
+cuda-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tape tests build their fixtures with the shared lowering types and lower them with CUDA's

@@ -27,10 +27,13 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
+
+use cuda_core::sys::{self, CUdeviceptr};
+use cuda_core::{CudaStream, DriverError, IntoResult, memory};
 
 use super::buffer::DeviceBuffer;
-use super::device::CudaDevice;
-use super::ffi;
+use super::device::{CudaDevice, bind};
 use super::{CudaError, check};
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
@@ -498,51 +501,73 @@ impl fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-/// A non-blocking stream, destroyed on drop.
-struct Stream(ffi::CudaStreamT);
+/// A non-blocking stream of the device's primary context. `.0` is its handle as the launchers take
+/// it, their `cudaStream_t` (a `CUstream` is the same handle): every launch on it, cudart's
+/// included, captures into the same graph.
+struct Stream(*mut c_void, Arc<CudaStream>);
 
 impl Stream {
-    fn new() -> Result<Self, CudaError> {
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: `stream` is a valid out-pointer.
-        check(
-            unsafe { ffi::cudaStreamCreateWithFlags(&mut stream, ffi::STREAM_NON_BLOCKING) },
-            "cudaStreamCreateWithFlags",
-        )?;
-        Ok(Self(stream))
+    fn new(device: &CudaDevice) -> Result<Self, CudaError> {
+        let stream = check(device.context().new_stream(), "cuStreamCreate")?;
+        Ok(Self(stream.cu_stream().cast(), stream))
+    }
+
+    /// Make the stream's context current on this thread: the first call of every entry point
+    /// that enqueues work, since a driver call needs it and cudart's launchers find it there.
+    fn bind(&self) -> Result<(), CudaError> {
+        bind(self.1.context())
     }
 
     /// Wait for everything enqueued on the stream.
     fn synchronize(&self) -> Result<(), CudaError> {
-        // SAFETY: the stream is live until drop.
-        check(
-            unsafe { ffi::cudaStreamSynchronize(self.0) },
-            "cudaStreamSynchronize",
-        )
+        check(self.1.synchronize(), "cuStreamSynchronize")
     }
-}
 
-impl Drop for Stream {
-    fn drop(&mut self) {
-        // SAFETY: the stream came from cudaStreamCreateWithFlags and is destroyed once; every
-        // forward drained it before returning. A failure cannot be reported from a destructor.
-        let _ = unsafe { ffi::cudaStreamDestroy(self.0) };
+    /// Enqueue a copy of `bytes` host bytes at `src` to the device at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must hold `bytes` device bytes and `src` `bytes` host bytes until the stream has
+    /// drained, and the stream's context must be current ([`Self::bind`]).
+    unsafe fn to_device(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+    ) -> Result<(), DriverError> {
+        // SAFETY: the caller's.
+        unsafe { memory::memcpy_htod_async(dst as CUdeviceptr, src, bytes, self.1.cu_stream()) }
+    }
+
+    /// Enqueue a copy of `bytes` device bytes at `src` to the host at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::to_device`], with the two sides swapped.
+    unsafe fn to_host(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+    ) -> Result<(), DriverError> {
+        // SAFETY: the caller's.
+        unsafe { memory::memcpy_dtoh_async(dst, src as CUdeviceptr, bytes, self.1.cu_stream()) }
     }
 }
 
 /// One bucket's tape as a CUDA Graph: the play loop's launches, recorded once at construction
-/// ([`CudaWorker::capture`]) and replayed by every forward with one `cudaGraphLaunch`. Each
+/// ([`CudaWorker::capture`]) and replayed by every forward with one `cuGraphLaunch`. Each
 /// recorded launch holds its argument struct by value, its TMA tensor maps included, so a replay
 /// encodes nothing and calls no launcher.
-struct Graph(ffi::CudaGraphExecT);
+struct Graph(sys::CUgraphExec);
 
 impl Drop for Graph {
     fn drop(&mut self) {
-        // SAFETY: the exec came from cudaGraphInstantiateWithFlags and is destroyed once; no
+        // SAFETY: the exec came from cuGraphInstantiateWithFlags and is destroyed once; no
         // replay is in flight, since every forward ends in its own stream sync (`forward_as`),
         // not because the stream's drop (which runs after this one) syncs. A failure cannot be
         // reported from a destructor.
-        let _ = unsafe { ffi::cudaGraphExecDestroy(self.0) };
+        let _ = unsafe { sys::cuGraphExecDestroy(self.0) };
     }
 }
 
@@ -805,7 +830,7 @@ impl<'a> CudaWorker<'a> {
     /// be `None`.
     ///
     /// The graph capture assumes worker build is single-threaded per process: its `ThreadLocal`
-    /// capture does not see another thread's `cudaMalloc` or legacy-stream sync.
+    /// capture does not see another thread's `cuMemAlloc` or legacy-stream sync.
     pub fn new(
         device: &CudaDevice,
         tapes: &'static [CudaTape],
@@ -929,7 +954,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 (key, rows)
             })
             .collect();
-        let stream = Stream::new().map_err(WorkerError::Cuda)?;
+        let stream = Stream::new(device).map_err(WorkerError::Cuda)?;
         let arena = DeviceBuffer::alloc(device, arena_bytes).map_err(WorkerError::Cuda)?;
         let kv = match pool {
             Some((kv, layout, per_layer, bytes)) => {
@@ -1045,6 +1070,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 std::mem::size_of_val(ssm),
             ),
         ];
+        self.stream.bind().map_err(ForwardError::Cuda)?;
         let mut copied = Ok(());
         for (dst, src, bytes) in copies {
             // SAFETY: the layer and slot lie inside the pool, `dst` holds exactly one slot's
@@ -1052,16 +1078,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // below has returned.
             copied = copied.and_then(|()| {
                 check(
-                    unsafe {
-                        ffi::cudaMemcpyAsync(
-                            dst,
-                            src,
-                            bytes,
-                            ffi::MEMCPY_DEVICE_TO_HOST,
-                            self.stream.0,
-                        )
-                    },
-                    "cudaMemcpyAsync(GDN state, device to host)",
+                    unsafe { self.stream.to_host(dst, src, bytes) },
+                    "cuMemcpyDtoHAsync(GDN state)",
                 )
                 .map_err(ForwardError::Cuda)
             });
@@ -1352,6 +1370,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             (Some(span), Some(pool)) => Some((span, &pool.sequence_host)),
             _ => None,
         };
+        self.stream.bind().map_err(ForwardError::Cuda)?;
         let enqueued = Self::enqueue(
             &self.stream,
             &self.arena,
@@ -1393,17 +1412,16 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         }
         // SAFETY: the span lies inside the arena, `out` holds exactly its bytes, and `out` stays
         // borrowed until the stream wait below has returned.
+        self.stream.bind().map_err(ForwardError::Cuda)?;
         let copied = check(
             unsafe {
-                ffi::cudaMemcpyAsync(
+                self.stream.to_host(
                     out.as_mut_ptr().cast(),
                     self.slot(span.offset),
                     std::mem::size_of_val(out),
-                    ffi::MEMCPY_DEVICE_TO_HOST,
-                    self.stream.0,
                 )
             },
-            "cudaMemcpyAsync(device to host)",
+            "cuMemcpyDtoHAsync",
         )
         .map_err(ForwardError::Cuda);
         let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
@@ -1444,17 +1462,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             .wrapping_byte_add(at * KV_ELEM_BYTES as usize);
         // SAFETY: the layer and block lie inside the pool, `out` holds exactly one block's bytes,
         // and `out` stays borrowed until the stream wait below has returned.
+        self.stream.bind().map_err(ForwardError::Cuda)?;
         let copied = check(
             unsafe {
-                ffi::cudaMemcpyAsync(
-                    out.as_mut_ptr().cast(),
-                    src,
-                    std::mem::size_of_val(out),
-                    ffi::MEMCPY_DEVICE_TO_HOST,
-                    self.stream.0,
-                )
+                self.stream
+                    .to_host(out.as_mut_ptr().cast(), src, std::mem::size_of_val(out))
             },
-            "cudaMemcpyAsync(KV block, device to host)",
+            "cuMemcpyDtoHAsync(KV block)",
         )
         .map_err(ForwardError::Cuda);
         let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
@@ -1467,7 +1481,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// kernel's module) ends it with an error, which is returned, never ignored: every kernel was
     /// loaded when the device opened (`kernels::prepare_all`), so none loads here. A launcher that
     /// refuses its step's shape ends the capture and is [`WorkerError::Launch`]; that error is the
-    /// one returned, and `cudaStreamEndCapture`'s (the capture it invalidated) is dropped.
+    /// one returned, and `cuStreamEndCapture`'s (the capture it invalidated) is dropped.
     fn capture(
         stream: &Stream,
         arena: &DeviceBuffer,
@@ -1475,20 +1489,22 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         (kv, gdn, greedy): (Option<&KvPool>, Option<&GdnPool>, Option<&Greedy>),
         (bucket, tape): (usize, &CudaTape),
     ) -> Result<Graph, WorkerError> {
-        // SAFETY: the stream is live and idle (nothing was enqueued on it yet).
+        // SAFETY: the stream is live and idle (nothing was enqueued on it yet), and its context is
+        // current (`build` bound it).
         check(
-            unsafe { ffi::cudaStreamBeginCapture(stream.0, ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL) },
-            "cudaStreamBeginCapture",
+            unsafe {
+                (stream.1).begin_capture(
+                    sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )
+            },
+            "cuStreamBeginCapture",
         )
         .map_err(WorkerError::Cuda)?;
         let played = Self::play_greedy(stream, arena, weights, (kv, gdn), tape, greedy);
-        let mut graph: ffi::CudaGraphT = std::ptr::null_mut();
         // SAFETY: the stream is capturing; the capture ends here, whether `play` succeeded or not,
         // so the stream is never left capturing.
-        let ended = check(
-            unsafe { ffi::cudaStreamEndCapture(stream.0, &mut graph) },
-            "cudaStreamEndCapture",
-        );
+        let ended = check(unsafe { stream.1.end_capture() }, "cuStreamEndCapture");
+        let graph = ended.as_ref().ok().copied();
         let instantiated = played
             .map_err(|(step, error)| WorkerError::Launch {
                 bucket,
@@ -1496,19 +1512,19 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 error,
             })
             .and(ended.map_err(WorkerError::Cuda))
-            .and_then(|()| {
-                let mut exec: ffi::CudaGraphExecT = std::ptr::null_mut();
+            .and_then(|graph| {
+                let mut exec: sys::CUgraphExec = std::ptr::null_mut();
                 // SAFETY: `graph` is the capture's graph; `exec` is a valid out-pointer.
                 check(
-                    unsafe { ffi::cudaGraphInstantiateWithFlags(&mut exec, graph, 0) },
-                    "cudaGraphInstantiateWithFlags",
+                    unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) }.result(),
+                    "cuGraphInstantiateWithFlags",
                 )
                 .map(|()| Graph(exec))
                 .map_err(WorkerError::Cuda)
             });
-        if !graph.is_null() {
+        if let Some(graph) = graph {
             // SAFETY: the instantiated exec copies the graph; the graph itself is not used again.
-            let _ = unsafe { ffi::cudaGraphDestroy(graph) };
+            let _ = unsafe { sys::cuGraphDestroy(graph) };
         }
         instantiated
     }
@@ -1564,7 +1580,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // aligned and inside the tape's arena, which is at most this worker's; each span it
         // writes overlaps none it reads, nor its other write; each weight it reads has an index
         // the tape declares, declared at least as large as the step reads, and `new` checked every
-        // declared size against its buffer. cudaMalloc pointers are 256-byte aligned. The stream
+        // declared size against its buffer. cuMemAlloc pointers are 256-byte aligned. The stream
         // is live. A KV step's layer is one of the tape's (`validate`), so of the pool's (`new`
         // checked every KV tape has the pool's geometry), and every block a kernel touches is one
         // `forward` checked is inside the pool.
@@ -2668,15 +2684,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // stays borrowed until the caller's stream wait has returned.
         check(
             unsafe {
-                ffi::cudaMemcpyAsync(
+                stream.to_device(
                     slot(tape.input.span().offset),
                     input.ptr(),
                     input.bytes() as usize,
-                    ffi::MEMCPY_HOST_TO_DEVICE,
-                    stream.0,
                 )
             },
-            "cudaMemcpyAsync(host to device)",
+            "cuMemcpyHtoDAsync",
         )
         .map_err(ForwardError::Cuda)?;
         for (span, rows) in tables.into_iter().flatten() {
@@ -2688,15 +2702,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // forward touches until the caller's stream wait has returned).
             check(
                 unsafe {
-                    ffi::cudaMemcpyAsync(
+                    stream.to_device(
                         slot(span.offset),
                         rows.as_ptr().cast(),
                         std::mem::size_of_val(rows),
-                        ffi::MEMCPY_HOST_TO_DEVICE,
-                        stream.0,
                     )
                 },
-                "cudaMemcpyAsync(rotary table, host to device)",
+                "cuMemcpyHtoDAsync(rotary table)",
             )
             .map_err(ForwardError::Cuda)?;
         }
@@ -2705,17 +2717,17 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 (
                     up.tape.block_table,
                     up.block_table,
-                    "cudaMemcpyAsync(block table, host to device)",
+                    "cuMemcpyHtoDAsync(block table)",
                 ),
                 (
                     up.tape.slot_mapping,
                     up.slot_mapping,
-                    "cudaMemcpyAsync(slot mapping, host to device)",
+                    "cuMemcpyHtoDAsync(slot mapping)",
                 ),
                 (
                     up.tape.sequence,
                     &up.sequence[..],
-                    "cudaMemcpyAsync(sequence, host to device)",
+                    "cuMemcpyHtoDAsync(sequence)",
                 ),
             ] {
                 debug_assert_eq!(std::mem::size_of_val(data) as u64, span.bytes);
@@ -2726,12 +2738,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 // wait has returned.
                 check(
                     unsafe {
-                        ffi::cudaMemcpyAsync(
+                        stream.to_device(
                             slot(span.offset),
                             data.as_ptr().cast(),
                             std::mem::size_of_val(data),
-                            ffi::MEMCPY_HOST_TO_DEVICE,
-                            stream.0,
                         )
                     },
                     call,
@@ -2747,15 +2757,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // caller's stream wait has returned.
             check(
                 unsafe {
-                    ffi::cudaMemcpyAsync(
+                    stream.to_device(
                         slot(span.offset),
                         data.as_ptr().cast(),
                         std::mem::size_of_val(data),
-                        ffi::MEMCPY_HOST_TO_DEVICE,
-                        stream.0,
                     )
                 },
-                "cudaMemcpyAsync(GDN sequence, host to device)",
+                "cuMemcpyHtoDAsync(GDN sequence)",
             )
             .map_err(ForwardError::Cuda)?;
         }
@@ -2767,8 +2775,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // arena, weights and pools, which live as long as the worker; the uploads it reads are
             // enqueued before it on the same stream.
             Steps::Graph(graph) => check(
-                unsafe { ffi::cudaGraphLaunch(graph.0, stream.0) },
-                "cudaGraphLaunch",
+                unsafe { sys::cuGraphLaunch(graph.0, stream.1.cu_stream()) }.result(),
+                "cuGraphLaunch",
             )
             .map_err(ForwardError::Cuda)?,
             Steps::Launches => Self::play_greedy(stream, arena, weights, (kv, gdn), tape, greedy)
@@ -2807,8 +2815,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // SAFETY: as the input copy, for the result span and `result`, or the token buffer (at
         // least 4 bytes) and `token`; either stays borrowed until the caller's stream wait.
         check(
-            unsafe { ffi::cudaMemcpyAsync(dst, src, bytes, ffi::MEMCPY_DEVICE_TO_HOST, stream.0) },
-            "cudaMemcpyAsync(device to host)",
+            unsafe { stream.to_host(dst, src, bytes) },
+            "cuMemcpyDtoHAsync",
         )
         .map_err(ForwardError::Cuda)
     }
