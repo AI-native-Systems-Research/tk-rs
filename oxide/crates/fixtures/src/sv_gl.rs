@@ -3,8 +3,9 @@
 //! ThunderKittens. Every case is one block of 4 warps: a shared vector of 0xA5 bytes is loaded from
 //! a `[ROWS, COLS]` view of the input, its every byte written to the output's head, then stored to
 //! a view of the output past `HEAD`; a warp case per warp (row `w`), a warpgroup case with one
-//! vector. The harness compares the outputs byte for byte. The case list (order and names) is
-//! `sv_gl.cu`'s `NAMES`.
+//! vector; a zero case (#53) zeroes the warp's vector between the load and the dump
+//! (`Group::zero_sv`). The harness compares the outputs byte for byte. The case list (order and
+//! names) is `sv_gl.cu`'s `NAMES`.
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -13,6 +14,7 @@ use cuda_device::shared::DynamicSharedArray;
 use cuda_device::{cuda_module, kernel, launch_contract, thread, warp};
 
 use scratchy_target_cuda_tiles::alloc::TmaSwizzleAllocator;
+use scratchy_target_cuda_tiles::base_ops::{ConstOp, Zero};
 use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, Fp8e4m3};
 use scratchy_target_cuda_tiles::gl::{Coord, Gl};
 use scratchy_target_cuda_tiles::group::{Warp, Warpgroup};
@@ -82,7 +84,12 @@ pub mod kernels {
 
     /// `sv_gl.cu`'s `sv_gl<U, L, WG>`.
     #[inline(always)]
-    unsafe fn sv_gl<U: Dtype, const L: u32, const WG: bool>(inp: *const u8, out: *mut u8) {
+    unsafe fn sv_gl<U: Dtype, const L: u32, const WG: bool, const Z: bool>(
+        inp: *const u8,
+        out: *mut u8,
+    ) where
+        Zero: ConstOp<U>,
+    {
         let src = view::<U>(inp as *mut u8);
         let dst = view::<U>(out.wrapping_add(HEAD as usize));
         let smem = DynamicSharedArray::<u8, 16>::get_raw();
@@ -107,6 +114,10 @@ pub mod kernels {
                 warp::sync_mask(0xffff_ffff);
                 Warp::load_sv(a, src, Coord::new(0, 0, w as i32, 1));
                 warp::sync_mask(0xffff_ffff);
+                if Z {
+                    Warp::zero_sv(a);
+                    warp::sync_mask(0xffff_ffff);
+                }
                 dump(a, out, w, tid % WARP, WARP);
                 Warp::store_sv(dst, a, Coord::new(0, 0, w as i32, 2));
             }
@@ -115,26 +126,38 @@ pub mod kernels {
 
     #[kernel]
     #[launch_contract(domain = 1, block = (128, 1, 1), dynamic_shared = 32768, dynamic_shared_alignment = 16, min_compute_capability = (9, 0))]
-    pub unsafe fn sv_gl_int<const L: u32, const WG: bool>(inp: *const u8, out: *mut u8) {
-        unsafe { sv_gl::<i32, L, WG>(inp, out) }
+    pub unsafe fn sv_gl_int<const L: u32, const WG: bool, const Z: bool>(
+        inp: *const u8,
+        out: *mut u8,
+    ) {
+        unsafe { sv_gl::<i32, L, WG, Z>(inp, out) }
     }
 
     #[kernel]
     #[launch_contract(domain = 1, block = (128, 1, 1), dynamic_shared = 32768, dynamic_shared_alignment = 16, min_compute_capability = (9, 0))]
-    pub unsafe fn sv_gl_fl<const L: u32, const WG: bool>(inp: *const u8, out: *mut u8) {
-        unsafe { sv_gl::<f32, L, WG>(inp, out) }
+    pub unsafe fn sv_gl_fl<const L: u32, const WG: bool, const Z: bool>(
+        inp: *const u8,
+        out: *mut u8,
+    ) {
+        unsafe { sv_gl::<f32, L, WG, Z>(inp, out) }
     }
 
     #[kernel]
     #[launch_contract(domain = 1, block = (128, 1, 1), dynamic_shared = 32768, dynamic_shared_alignment = 16, min_compute_capability = (9, 0))]
-    pub unsafe fn sv_gl_bf<const L: u32, const WG: bool>(inp: *const u8, out: *mut u8) {
-        unsafe { sv_gl::<Bf16, L, WG>(inp, out) }
+    pub unsafe fn sv_gl_bf<const L: u32, const WG: bool, const Z: bool>(
+        inp: *const u8,
+        out: *mut u8,
+    ) {
+        unsafe { sv_gl::<Bf16, L, WG, Z>(inp, out) }
     }
 
     #[kernel]
     #[launch_contract(domain = 1, block = (128, 1, 1), dynamic_shared = 32768, dynamic_shared_alignment = 16, min_compute_capability = (9, 0))]
-    pub unsafe fn sv_gl_fp8<const L: u32, const WG: bool>(inp: *const u8, out: *mut u8) {
-        unsafe { sv_gl::<Fp8e4m3, L, WG>(inp, out) }
+    pub unsafe fn sv_gl_fp8<const L: u32, const WG: bool, const Z: bool>(
+        inp: *const u8,
+        out: *mut u8,
+    ) {
+        unsafe { sv_gl::<Fp8e4m3, L, WG, Z>(inp, out) }
     }
 }
 
@@ -168,19 +191,47 @@ macro_rules! case {
 
 /// `sv_gl.cu`'s `NAMES`, in order: `moe_sort`'s `sv_int<256>` and `sv_int<128>`, then lanes left
 /// idle (20, 4, 6 and 3 transfers), two transfers a lane (`bf_512`), four (`fl_512`), and the
-/// warpgroup with every thread busy and with three warps idle.
+/// warpgroup with every thread busy and with three warps idle; then `Warp::zero_sv` (#53) on
+/// `moe_sort`'s counters (`int_256`), lanes left idle with untouched padding (`int_80`, `fl_16`), and
+/// the scatter's 4 KiB buffers (`bf_2048`, `fp8_4096`).
 const CASES: &[Case] = &[
-    case!("int_256", sv_gl_int, prepare_sv_gl_int, 256, false),
-    case!("int_128", sv_gl_int, prepare_sv_gl_int, 128, false),
-    case!("int_80", sv_gl_int, prepare_sv_gl_int, 80, false),
-    case!("fl_16", sv_gl_fl, prepare_sv_gl_fl, 16, false),
-    case!("fl_512", sv_gl_fl, prepare_sv_gl_fl, 512, false),
-    case!("bf_48", sv_gl_bf, prepare_sv_gl_bf, 48, false),
-    case!("bf_512", sv_gl_bf, prepare_sv_gl_bf, 512, false),
-    case!("fp8_512", sv_gl_fp8, prepare_sv_gl_fp8, 512, false),
-    case!("fp8_48", sv_gl_fp8, prepare_sv_gl_fp8, 48, false),
-    case!("wg_fl_512", sv_gl_fl, prepare_sv_gl_fl, 512, true),
-    case!("wg_int_128", sv_gl_int, prepare_sv_gl_int, 128, true),
+    case!("int_256", sv_gl_int, prepare_sv_gl_int, 256, false, false),
+    case!("int_128", sv_gl_int, prepare_sv_gl_int, 128, false, false),
+    case!("int_80", sv_gl_int, prepare_sv_gl_int, 80, false, false),
+    case!("fl_16", sv_gl_fl, prepare_sv_gl_fl, 16, false, false),
+    case!("fl_512", sv_gl_fl, prepare_sv_gl_fl, 512, false, false),
+    case!("bf_48", sv_gl_bf, prepare_sv_gl_bf, 48, false, false),
+    case!("bf_512", sv_gl_bf, prepare_sv_gl_bf, 512, false, false),
+    case!("fp8_512", sv_gl_fp8, prepare_sv_gl_fp8, 512, false, false),
+    case!("fp8_48", sv_gl_fp8, prepare_sv_gl_fp8, 48, false, false),
+    case!("wg_fl_512", sv_gl_fl, prepare_sv_gl_fl, 512, true, false),
+    case!("wg_int_128", sv_gl_int, prepare_sv_gl_int, 128, true, false),
+    case!(
+        "zero_int_256",
+        sv_gl_int,
+        prepare_sv_gl_int,
+        256,
+        false,
+        true
+    ),
+    case!("zero_int_80", sv_gl_int, prepare_sv_gl_int, 80, false, true),
+    case!("zero_fl_16", sv_gl_fl, prepare_sv_gl_fl, 16, false, true),
+    case!(
+        "zero_bf_2048",
+        sv_gl_bf,
+        prepare_sv_gl_bf,
+        2048,
+        false,
+        true
+    ),
+    case!(
+        "zero_fp8_4096",
+        sv_gl_fp8,
+        prepare_sv_gl_fp8,
+        4096,
+        false,
+        true
+    ),
 ];
 
 /// The input view: each word a hash of its index, so a misplaced transfer shows.
