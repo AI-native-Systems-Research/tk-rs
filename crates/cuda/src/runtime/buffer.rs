@@ -2,12 +2,14 @@
 //! One device allocation: a weight, or a worker's arena.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
-use super::device::CudaDevice;
-use super::ffi;
+use cuda_core::{CudaContext, CudaStream, memory};
+
+use super::device::{CudaDevice, bind};
 use super::{CudaError, check};
 
-/// One `cudaMalloc` allocation, freed on drop; or [`DeviceBuffer::empty`], which holds nothing.
+/// One `cuMemAlloc` allocation, freed on drop; or [`DeviceBuffer::empty`], which holds nothing.
 ///
 /// Copies through [`DeviceBuffer::upload`] and [`DeviceBuffer::download`] run on the legacy
 /// default stream and wait for it, so they are synchronous. A worker's stream is non-blocking and
@@ -15,17 +17,21 @@ use super::{CudaError, check};
 pub struct DeviceBuffer {
     ptr: *mut c_void,
     bytes: u64,
+    /// The context the allocation lives in, made current for each copy and the free; `None` for
+    /// [`DeviceBuffer::empty`].
+    context: Option<Arc<CudaContext>>,
 }
-
-/// The legacy default stream.
-const DEFAULT_STREAM: ffi::CudaStreamT = std::ptr::null_mut();
 
 impl DeviceBuffer {
     /// `bytes` of uninitialized device memory, allocated through `device`.
     pub(crate) fn alloc(device: &CudaDevice, bytes: u64) -> Result<Self, CudaError> {
         let len = usize::try_from(bytes).expect("a device allocation's bytes fit the host's usize");
         let ptr = device.malloc(len)?;
-        Ok(Self { ptr, bytes })
+        Ok(Self {
+            ptr,
+            bytes,
+            context: Some(device.context().clone()),
+        })
     }
 
     /// A buffer of no bytes and no allocation: the entry a worker's weight table holds for a
@@ -34,6 +40,7 @@ impl DeviceBuffer {
         Self {
             ptr: std::ptr::null_mut(),
             bytes: 0,
+            context: None,
         }
     }
 
@@ -43,7 +50,7 @@ impl DeviceBuffer {
         unsafe { Self::upload_raw(device, host.as_ptr().cast(), std::mem::size_of_val(host)) }
     }
 
-    /// A device copy of `host`'s bytes, allocated through `device` (one `cudaMalloc` and one
+    /// A device copy of `host`'s bytes, allocated through `device` (one `cuMemAlloc` and one
     /// copy, as [`Self::upload`]); returns once it landed. The weight loader's upload: a weight's
     /// staged bytes, whatever its element type.
     pub fn upload_bytes(device: &CudaDevice, host: &[u8]) -> Result<Self, CudaError> {
@@ -62,25 +69,14 @@ impl DeviceBuffer {
         bytes: usize,
     ) -> Result<Self, CudaError> {
         let buf = Self::alloc(device, bytes as u64)?;
-        // SAFETY: `buf` holds exactly `bytes` bytes, and the caller keeps `host`'s `bytes` bytes
-        // readable until the stream wait below has returned.
+        // SAFETY: `buf` holds exactly `bytes` bytes, the context is current (`alloc` made it so),
+        // and the caller keeps `host`'s `bytes` bytes readable until the stream wait below has
+        // returned.
         check(
-            unsafe {
-                ffi::cudaMemcpyAsync(
-                    buf.ptr,
-                    host,
-                    bytes,
-                    ffi::MEMCPY_HOST_TO_DEVICE,
-                    DEFAULT_STREAM,
-                )
-            },
-            "cudaMemcpyAsync(host to device)",
+            unsafe { memory::memcpy_htod_async(buf.ptr as u64, host, bytes, DEFAULT_STREAM) },
+            "cuMemcpyHtoDAsync",
         )?;
-        // SAFETY: the legacy default stream always exists.
-        check(
-            unsafe { ffi::cudaStreamSynchronize(DEFAULT_STREAM) },
-            "cudaStreamSynchronize",
-        )?;
+        default_stream_wait(device.context())?;
         Ok(buf)
     }
 
@@ -89,25 +85,24 @@ impl DeviceBuffer {
     pub fn download(&self) -> Result<Vec<u16>, CudaError> {
         let len = usize::try_from(self.bytes / 2).expect("the buffer was allocated on this host");
         let mut host = vec![0u16; len];
-        // SAFETY: `host` holds `len * 2 <= self.bytes` bytes, and it stays borrowed until the
-        // stream wait below has returned.
+        let Some(context) = &self.context else {
+            return Ok(host);
+        };
+        bind(context)?;
+        // SAFETY: `host` holds `len * 2 <= self.bytes` bytes, the context is current, and `host`
+        // stays borrowed until the stream wait below has returned.
         check(
             unsafe {
-                ffi::cudaMemcpyAsync(
-                    host.as_mut_ptr().cast(),
-                    self.ptr,
+                memory::memcpy_dtoh_async(
+                    host.as_mut_ptr(),
+                    self.ptr as u64,
                     len * 2,
-                    ffi::MEMCPY_DEVICE_TO_HOST,
                     DEFAULT_STREAM,
                 )
             },
-            "cudaMemcpyAsync(device to host)",
+            "cuMemcpyDtoHAsync",
         )?;
-        // SAFETY: the legacy default stream always exists.
-        check(
-            unsafe { ffi::cudaStreamSynchronize(DEFAULT_STREAM) },
-            "cudaStreamSynchronize",
-        )?;
+        default_stream_wait(context)?;
         Ok(host)
     }
 
@@ -122,13 +117,25 @@ impl DeviceBuffer {
     }
 }
 
+/// The legacy default stream.
+const DEFAULT_STREAM: cuda_core::sys::CUstream = std::ptr::null_mut();
+
+/// Wait for everything on `context`'s legacy default stream.
+fn default_stream_wait(context: &Arc<CudaContext>) -> Result<(), CudaError> {
+    let stream: Arc<CudaStream> = context.default_stream();
+    check(stream.synchronize(), "cuStreamSynchronize")
+}
+
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if self.ptr.is_null() {
+        let Some(context) = &self.context else {
             return;
-        }
-        // SAFETY: `ptr` came from cudaMalloc and is freed once. A failure here cannot be reported
-        // from a destructor; a sticky error shows up at the next checked call.
-        let _ = unsafe { ffi::cudaFree(self.ptr) };
+        };
+        // A destructor cannot report a failure: the context records it, and its next `bind` returns it.
+        let freed = context.bind_to_thread().and_then(|()| {
+            // SAFETY: `ptr` came from cuMemAlloc in `context`, now current, and is freed once.
+            unsafe { memory::free_sync(self.ptr as u64) }
+        });
+        context.record_err(freed);
     }
 }

@@ -18,7 +18,7 @@ use crate::weights::{CudaWeight, LoadError, check, open_checkpoint, stage};
 ///
 /// Every refusal but [`LoadError::Upload`] comes before any device allocation: the checkpoint is
 /// opened ([`open_checkpoint`]) and every entry checked against its header ([`check`]) first. Then each entry is staged
-/// on the host and uploaded into one new buffer of exactly its bytes (one `cudaMalloc` and one
+/// on the host and uploaded into one new buffer of exactly its bytes (one `cuMemAlloc` and one
 /// copy); an index with no entry gets [`DeviceBuffer::empty`], which allocates nothing. A failed
 /// upload drops the buffers already made.
 pub fn load_weights(

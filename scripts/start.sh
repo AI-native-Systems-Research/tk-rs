@@ -169,7 +169,7 @@ cat /ck/.phases >> /results/phases.txt 2>/dev/null' ;;
   s3:scratchy) BODY_SCRIPT='stamp container_start
 stamp install_start
 export DEBIAN_FRONTEND=noninteractive PATH=/root/.cargo/bin:$PATH
-{ apt-get update -qq && apt-get install -y -qq git curl ca-certificates build-essential pkg-config libssl-dev python3-venv &&
+{ apt-get update -qq && apt-get install -y -qq git curl ca-certificates build-essential pkg-config libssl-dev python3-venv libclang-dev &&
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
   git clone "$REPO_URL" /root/pr && git -C /root/pr checkout --detach "$SHA" && git -C /root/pr submodule update --init --recursive &&
   cd /root/pr && cargo build --release --locked --features "$FEATURES"; } > /results/install.log 2>&1 || fail install

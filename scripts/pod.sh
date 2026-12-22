@@ -55,8 +55,9 @@ server_start() {
 server_stop() { kill_server "$SP" "$1"; mem_stop; }
 
 # ── setup steps; each script runs them in its own order
-# apt: the packages every script needs, then its own ($@).
-apt_setup() { run apt sh -c "apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential $*" || stop apt; }
+# apt: the packages every script needs (libclang-dev: bindgen, for the nvcc tier's cuda-core bindings),
+# then its own ($@).
+apt_setup() { run apt sh -c "apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential libclang-dev $*" || stop apt; }
 # rustup's minimal profile, plus the components $1 names (comma-separated), if any.
 rustup_setup() { run rustup sh -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal${1:+ -c $1}" || stop rustup; }
 # vLLM installs in the background while scratchy builds and runs (pip only downloads);

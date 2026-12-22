@@ -6,16 +6,21 @@
 //! forward the input copy, every step's launch in tape order, the result copy and one wait. It
 //! makes no decision: the steps, the arena's size and every offset are constants of the tape.
 //!
-//! Only under `nvcc`: without the kernels nothing links `cudart`, so nothing here could run.
+//! It runs on NVIDIA's `cuda-core` (the driver API, `libcuda` loaded at run time), beside the
+//! kernels' launchers, which keep `cudart_static`: one context (device 0's primary context, which
+//! cudart uses too), one stream (the worker's, passed to each launcher as its `cudaStream_t`, so
+//! every launch captures into the same graph) and one arena (device pointers pass unchanged).
+//!
+//! Only under `nvcc`: without the kernels nothing here could run.
 
 mod buffer;
 mod device;
-mod ffi;
 mod loader;
 mod worker;
 
-use std::ffi::CStr;
 use std::fmt;
+
+use cuda_core::DriverError;
 
 pub use buffer::DeviceBuffer;
 pub use device::{CudaDevice, DeviceError};
@@ -25,11 +30,11 @@ pub use worker::{
     WorkerError,
 };
 
-/// A failed CUDA runtime call: which one, its `cudaError_t`, and `cudaGetErrorString`'s text.
+/// A failed CUDA driver call: which one, its `CUresult`, and `cuGetErrorString`'s text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaError {
     pub call: &'static str,
-    pub code: i32,
+    pub code: u32,
     pub message: String,
 }
 
@@ -45,16 +50,14 @@ impl fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
-/// `Ok` for `cudaSuccess`, else the call's error with its text.
-pub(crate) fn check(code: ffi::CudaErrorT, call: &'static str) -> Result<(), CudaError> {
-    if code == 0 {
-        return Ok(());
-    }
-    // SAFETY: cudaGetErrorString returns a static NUL-terminated string for any code.
-    let message = unsafe { CStr::from_ptr(ffi::cudaGetErrorString(code)) };
-    Err(CudaError {
+/// The call's result, its error named by the call and described by the driver (or, when
+/// `libcuda` did not load, by cuda-core's loader).
+pub(crate) fn check<T>(result: Result<T, DriverError>, call: &'static str) -> Result<T, CudaError> {
+    result.map_err(|e| CudaError {
         call,
-        code,
-        message: message.to_string_lossy().into_owned(),
+        code: e.0,
+        message: e
+            .error_string()
+            .map_or_else(|_| e.to_string(), |s| s.to_string_lossy().into_owned()),
     })
 }
