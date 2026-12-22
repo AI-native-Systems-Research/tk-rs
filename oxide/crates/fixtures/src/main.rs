@@ -8,7 +8,9 @@
 
 mod broadcasts;
 mod clusters;
+mod lcf;
 mod live;
+mod live_gemm;
 mod live_maps;
 mod live_rv;
 mod maps;
@@ -51,9 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + maps::run(&ctx, &stream, &tk)?
         + broadcasts::run(&ctx, &stream, &tk)?
         + masks::run(&ctx, &stream, &tk)?
+        + lcf::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?
-        + live_maps::run(&ctx, &stream, &tier)?;
+        + live_maps::run(&ctx, &stream, &tier)?
+        + live_gemm::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");
         std::process::exit(1);
