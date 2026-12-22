@@ -51,10 +51,10 @@ target/release/cuda serve /path/to/Qwen3.8-27B-FP8-dynamic --kv-cache-dtype fp8
 ```
 
 The `nvcc` feature compiles `kernels/*.cu` for `sm_90a` (WGMMA and TMA) with `-std=c++20` and
-links them. It needs CUDA 12.8+ `nvcc` on `PATH`, and the binary an H100. Without it the workspace
-builds on any host with no CUDA toolchain, and `cuda` refuses to start a worker, naming the
-feature. The worker samples greedily only, and refuses any other sampling request when it is
-submitted.
+links them. It needs CUDA 13+ `nvcc` on `PATH` and libclang (the runtime's `cuda-core` bindings),
+and the binary an H100. Without it the workspace builds on any host with no CUDA toolchain, and
+`cuda` refuses to start a worker, naming the feature. The worker samples greedily only, and refuses
+any other sampling request when it is submitted.
 
 ## Check
 

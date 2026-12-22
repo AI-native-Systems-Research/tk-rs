@@ -11,7 +11,7 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `NAMESPACE` | the namespace the pod runs in | required |
 | `KUBE_CONTEXT` | the kubectl context | kubectl's current one |
 | `WORKDIR` | where `logs/<pod>/` is written | the current directory |
-| `IMAGE` | the pod's image (CUDA 12.8+ devel) | `nvidia/cuda:13.0.3-devel-ubuntu24.04` |
+| `IMAGE` | the pod's image (CUDA 13+ devel) | `nvidia/cuda:13.0.3-devel-ubuntu24.04` |
 | `NODE_SELECTOR_KEY`, `NODE_SELECTOR_VALUE` | the H100 node pool | `cloud.google.com/gke-accelerator`, `nvidia-h100-80gb` (GKE) |
 | `TOLERATION_KEY`, `TOLERATION_VALUE` | the pool's `NoSchedule` taint | `nvidia.com/gpu`, `present` (GKE) |
 | `HF_SECRET` | a Kubernetes Secret holding a Hugging Face token under the key `token` (optional: the pinned checkpoints are public) | `hf-token` |
