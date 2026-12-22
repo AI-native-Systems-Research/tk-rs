@@ -5,9 +5,10 @@
 //! (the spike) uses, the register vectors with their moves (#30), the register tiles with their
 //! dtype copy and moves (#32), the elementwise maps and reductions on both (#31), the row and
 //! column broadcasts (#33), the attention masks (#37), clusters (#38), the shared vectors'
-//! descriptor-free moves to and from global memory (#49), and `setmaxnreg` with
-//! `prototype::lcf`'s producer/consumer ring, phase bits and shared-memory layout (#36). Each
-//! item ports the
+//! descriptor-free moves to and from global memory (#49) and their `zero` (#53), and
+//! `setmaxnreg` with `prototype::lcf`'s producer/consumer ring, phase bits and shared-memory
+//! layout (#36); `scratchy_ops` holds scratchy's own exclusive scan the MoE sort calls (not
+//! TK's). Each TK item ports the
 //! vendored header it names (`kernels/thunderkittens/include/`, `TK/` below) statement for
 //! statement; every PTX string is TK's, so the port issues the same instructions in the same
 //! order (the spike's bit-identity rule), except that a WGMMA wider than `ptx_asm!`'s 64 outputs
@@ -37,6 +38,7 @@ pub mod reductions;
 pub mod ring;
 pub mod rt;
 pub mod rv;
+pub mod scratchy_ops;
 pub mod st;
 pub mod sv;
 pub mod sync;

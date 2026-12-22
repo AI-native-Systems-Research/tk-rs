@@ -8,8 +8,10 @@
 // the input; its every byte (padding included) is written to `out`'s head at `w * sizeof(SV)`;
 // it is stored to row `w`, vector column 2, of a view of `out + HEAD` (prefilled by the harness).
 // A warpgroup case does the same with one vector and the four warps: row 1, column 1 in, row 2,
-// column 1 out. The case list (its order and names) is mirrored by `sv_gl.rs`'s, and the harness
-// checks the names match.
+// column 1 out. A zero case (`Z`, #53) zeroes the warp's vector (`ops/group/shared/vec/maps.cuh`'s
+// `zero`) between the load and the dump, so the dump shows the zeroed length and the untouched
+// padding. The case list (its order and names) is mirrored by `sv_gl.rs`'s, and the harness checks
+// the names match.
 
 #include "kittens.cuh"
 
@@ -35,7 +37,7 @@ template<typename SV> __device__ inline void dump(const SV &a, uint8_t *out, int
     for (int j = t; j < int(sizeof(SV) / 4); j += n) o[j] = raw[j];
 }
 
-template<typename U, int L, bool WG>
+template<typename U, int L, bool WG, bool Z = false>
 __global__ void sv_gl(const __grid_constant__ view<U> src, const __grid_constant__ view<U> dst,
                       uint8_t *out) {
     extern __shared__ int __shm[];
@@ -55,15 +57,20 @@ __global__ void sv_gl(const __grid_constant__ view<U> src, const __grid_constant
         __syncwarp();
         warp::load(a[w], src, {0, 0, w, 1});
         __syncwarp();
+        if constexpr (Z) {
+            warp::zero(a[w]);
+            __syncwarp();
+        }
         dump(a[w], out, w, laneid(), 32);
         warp::store(dst, a[w], {0, 0, w, 2});
     }
 }
 
-constexpr int CASES = 11;
+constexpr int CASES = 16;
 const char *NAMES[CASES] = {
     "int_256", "int_128", "int_80", "fl_16", "fl_512", "bf_48", "bf_512", "fp8_512", "fp8_48",
-    "wg_fl_512", "wg_int_128",
+    "wg_fl_512", "wg_int_128", "zero_int_256", "zero_int_80", "zero_fl_16", "zero_bf_2048",
+    "zero_fp8_4096",
 };
 
 }  // namespace
@@ -94,6 +101,11 @@ extern "C" int tkfix_sv_gl_run(int i, const void *in, void *out, cudaStream_t s)
     case 8: return launch<fp8e4m3>(sv_gl<fp8e4m3, 48, false>, in, out, s);
     case 9: return launch<float>(sv_gl<float, 512, true>, in, out, s);
     case 10: return launch<int>(sv_gl<int, 128, true>, in, out, s);
+    case 11: return launch<int>(sv_gl<int, 256, false, true>, in, out, s);
+    case 12: return launch<int>(sv_gl<int, 80, false, true>, in, out, s);
+    case 13: return launch<float>(sv_gl<float, 16, false, true>, in, out, s);
+    case 14: return launch<bf16>(sv_gl<bf16, 2048, false, true>, in, out, s);
+    case 15: return launch<fp8e4m3>(sv_gl<fp8e4m3, 4096, false, true>, in, out, s);
     default: return -1;
     }
 }
