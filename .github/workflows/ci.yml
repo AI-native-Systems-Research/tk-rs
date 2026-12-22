@@ -5,7 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # The canary, daily: this repository's checks against scratchy's main.
+  # The canaries, daily: this repository's checks against scratchy's main, and the kernel tier
+  # against cuda-rust's main.
   schedule:
     - cron: "17 6 * * *"
 
@@ -91,3 +92,25 @@ jobs:
           scripts/ci.sh --config "$RUNNER_TEMP/scratchy-patch.toml"
       - if: failure() && steps.checks.outcome == 'failure'
         run: echo "::error::scratchy main at ${{ steps.s.outputs.sha }} breaks tk-rs at its pinned rev's checks"
+
+  # The kernel tier against cuda-rust's main: every cuda-rust row of `oxide/Cargo.toml` re-pinned to
+  # main's head, then the `oxide` job's build and ptxas gate (scripts/oxide-build.sh). A failure
+  # names the cuda-rust commit that breaks the tier: the signal to move the pin (#23 §4), which is
+  # a reviewed PR, never a local escape hatch.
+  oxide-canary:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates git
+      - id: s
+        run: echo "sha=$(git ls-remote https://github.com/NVIDIA/cuda-rust refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+      # The one-rev check in oxide-build.sh still holds: every row moves to the same commit.
+      - run: sed -i -E 's/(cuda-rust", rev = ")[0-9a-f]+"/\1${{ steps.s.outputs.sha }}"/' oxide/Cargo.toml
+      - id: build
+        run: scripts/oxide-build.sh
+      - if: failure() && steps.build.outcome == 'failure'
+        run: echo "::error::cuda-rust main at ${{ steps.s.outputs.sha }} breaks the kernel tier at tk-rs's main"
