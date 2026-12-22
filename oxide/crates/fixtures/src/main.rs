@@ -11,6 +11,7 @@ mod clusters;
 mod live;
 mod live_maps;
 mod live_rv;
+mod live_sort;
 mod maps;
 mod masks;
 mod rt;
@@ -53,7 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + masks::run(&ctx, &stream, &tk)?
         + live::run(&ctx, &stream, &tier)?
         + live_rv::run(&ctx, &stream, &tier)?
-        + live_maps::run(&ctx, &stream, &tier)?;
+        + live_maps::run(&ctx, &stream, &tier)?
+        + live_sort::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");
         std::process::exit(1);

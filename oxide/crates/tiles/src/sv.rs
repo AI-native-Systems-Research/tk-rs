@@ -1,13 +1,15 @@
 //! `sv<T, length>`: a shared vector (TK/types/shared/sv.cuh), its shared-window offset. Its storage
 //! rounds up to 128 bytes (sm_90's `num_alloc_elements`), and it is 128-byte aligned. A group moves
 //! one to and from a `gl` without a descriptor (TK/ops/group/memory/vec/global_to_shared.cuh's
-//! `load` and `store`, [`Group::load_sv`], [`Group::store_sv`]), 16 bytes at a time.
+//! `load` and `store`, [`Group::load_sv`], [`Group::store_sv`]), 16 bytes at a time, and zeroes one
+//! (TK/ops/group/shared/vec/maps.cuh's `zero`, [`Group::zero_sv`]).
 
 use core::marker::PhantomData;
 
 use cuda_device::shared::{DynamicSharedArray, cvta_generic_to_shared_u32};
 use cuda_device::thread;
 
+use crate::base_ops::{ConstOp, Zero};
 use crate::convert::Convertor;
 use crate::dtype::{Dtype, aligned_size, tile_row_dim};
 use crate::gl::{Coord, Gl};
@@ -171,6 +173,25 @@ impl<const GROUP_WARPS: u32> Group<GROUP_WARPS> {
                     let tmp = unsafe { float4::lds(src_ptr + T::BYTES * i * elem_per_transfer) };
                     let at = dst_ptr.wrapping_add((i * elem_per_transfer) as usize);
                     unsafe { float4::stg(at as *mut [f32; 4], tmp) };
+                }
+            }
+        );
+    }
+
+    /// `zero(T &dst)` (TK/ops/group/shared/vec/maps.cuh): `unary_op<base_ops::zero>(dst, dst)`,
+    /// whose `#pragma unroll` loop gives lane `cur` the elements `cur`, `cur + GROUP_THREADS`, …
+    /// below `length` (the allocation's padding is not written). The const op reads no element.
+    #[inline(always)]
+    pub unsafe fn zero_sv<T: Dtype, const L: u32>(dst: Sv<T, L>)
+    where
+        Zero: ConstOp<T>,
+    {
+        unroll!(
+            const { Sv::<T, L>::LENGTH.div_ceil(Self::GROUP_THREADS) },
+            |pass| {
+                let cur = Self::laneid() + pass * Self::GROUP_THREADS;
+                if cur < Sv::<T, L>::LENGTH {
+                    unsafe { *dst.ptr(cur) = Zero::op() };
                 }
             }
         );

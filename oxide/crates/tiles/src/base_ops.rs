@@ -1,6 +1,7 @@
 //! TK's element operations (TK/common/base_ops.cuh `base_ops::*`) and the constants they return
 //! (TK/common/base_types.cuh `constants<T>`), for the element types the live maps reach: `float`
-//! for every op, `int` for the constants and `sum`, and `copy`/`copy2` for any element.
+//! for every op, `int` for the constants and `sum`, `bf16` and `fp8e4m3` for the constants (a shared
+//! vector's `zero`), and `copy`/`copy2` for any element.
 //!
 //! An op is a zero-sized type implementing [`ConstOp`], [`UnaryOp`], [`BinaryOp`] or
 //! [`TernaryOp`] for an element `T` (TK's `op::template op<T>`). TK's const ops take and ignore
@@ -8,6 +9,7 @@
 //! `.y` (sm_90 has no `f32x2` arithmetic), so the packed layouts apply the `f32` op per component.
 //! The `f32` arithmetic is nvcc's under `--use_fast_math` ([`crate::fmath`]).
 
+use crate::dtype::{Bf16, Fp8e4m3};
 use crate::fmath;
 
 /// `constants<T>::zero()` and `one()`.
@@ -37,6 +39,16 @@ impl Infinities for f32 {
 impl Constants for i32 {
     const ZERO: i32 = 0;
     const ONE: i32 = 1;
+}
+/// `constants<bf16>`: `0x0000` and `0x3F80`.
+impl Constants for Bf16 {
+    const ZERO: Bf16 = Bf16(0x0000);
+    const ONE: Bf16 = Bf16(0x3F80);
+}
+/// `constants<fp8e4m3>`: `0x00` and `0x38`.
+impl Constants for Fp8e4m3 {
+    const ZERO: Fp8e4m3 = Fp8e4m3(0x00);
+    const ONE: Fp8e4m3 = Fp8e4m3(0x38);
 }
 
 /// A const op: `op<T>(args...)`, which reads none of its arguments.
