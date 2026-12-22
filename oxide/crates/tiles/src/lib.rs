@@ -7,15 +7,15 @@
 //! column broadcasts (#33), the attention masks (#37), clusters (#38), the shared vectors'
 //! descriptor-free moves to and from global memory (#49) and their `zero` (#53), and
 //! `setmaxnreg` with `prototype::lcf`'s producer/consumer ring, phase bits and shared-memory
-//! layout (#36); `scratchy_ops` holds scratchy's own exclusive scan the MoE sort calls (not
-//! TK's). Each TK item ports the
-//! vendored header it names (`kernels/thunderkittens/include/`, `TK/` below) statement for
-//! statement; every PTX string is TK's, so the port issues the same instructions in the same
-//! order (the spike's bit-identity rule), except that a WGMMA wider than `ptx_asm!`'s 64 outputs
-//! is issued as N-split parts (`mma_bf16`), each output element's K order kept. The nvcc build
-//! compiles TK with
-//! `--use_fast_math` (`crates/cuda/build.rs`), so f32 arithmetic here is `.ftz`, spelled out
-//! (`fmath`), never Rust's `+` or `*`.
+//! layout (#36); `scratchy_ops` holds scratchy's own exclusive scan the MoE sort calls, and
+//! `grid_sync` the cross-SM grid counter and proxy fence the megakernel needs (#65); neither is
+//! TK's. Each TK item ports the vendored header it names (`kernels/thunderkittens/include/`,
+//! `TK/` below) statement for statement; every PTX string of it is TK's, so the port issues
+//! the same instructions in the same order (the spike's bit-identity rule), except that a WGMMA
+//! wider than `ptx_asm!`'s 64 outputs is issued as N-split parts (`mma_bf16`), each output
+//! element's K order kept. The nvcc build compiles TK with `--use_fast_math`
+//! (`crates/cuda/build.rs`), so f32 arithmetic here is `.ftz`, spelled out (`fmath`), never
+//! Rust's `+` or `*`.
 #![no_std]
 
 pub mod alloc;
@@ -27,6 +27,7 @@ pub mod convert;
 pub mod dtype;
 pub mod fmath;
 pub mod gl;
+pub mod grid_sync;
 pub mod group;
 pub mod lcf;
 pub mod maps;

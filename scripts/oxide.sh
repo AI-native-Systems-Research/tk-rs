@@ -7,7 +7,8 @@
 #    (`TIER_OBJS`; build.rs's flags and header, under `nvcc`), linked as one shared library;
 # 3. the fixtures (`oxide/crates/fixtures`): each primitive's cases against TK's own
 #    (`target/libtkfix.so`, from oxide-build.sh) and each ported live kernel against the tier's,
-#    byte for byte. FIXTURES_PASS when every case is IDENTICAL;
+#    byte for byte, and the grid-sync litmus cases (#65).
+#    FIXTURES_PASS when every gated case passes;
 # 4. the spike (`oxide/crates/spike-b8`): every case's output against TK's, bit for bit, and one
 #    timed case. SPIKE_PASS when every case is IDENTICAL.
 set -o pipefail
