@@ -46,6 +46,8 @@ pub use scratchy_target_cuda_facts::machine;
 pub use scratchy_target_cuda_facts::template;
 /// CUDA's per-opcode ABI as declared data: the colour rule, fusions and sampled rows.
 pub mod op_abi;
+/// One bucket's megakernel program: its segments and each SM's run-length stream (E2).
+pub mod program;
 /// Every model compiled for CUDA in this binary: its stem, tapes and weight table.
 pub mod registry;
 /// The rotary table's rows, built on the host from the forward's token positions.
