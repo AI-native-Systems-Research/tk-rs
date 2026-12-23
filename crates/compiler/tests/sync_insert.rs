@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Stage 6's fixtures (#65): the arrives and waits the inserter derives from a segment's edges,
+//! the barrier class each crossing takes, the ring parity it carries, and the law's near-misses:
+//! each visibility rule broken once, and refused. No toolchain and no GPU.
+
+use scratchy_target_cuda::machine::{BarrierClass, WarpRole};
+use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
+use scratchy_target_cuda::step::{CudaStep, GemmBf16};
+use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
+use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda_compiler::sm_assign::{BuiltMega, BuiltSegment, program};
+use scratchy_target_cuda_compiler::sync_insert::{
+    SyncError, check, check_with, counter_classes, insert_with,
+};
+
+/// A fixture's arena slots, by number: 64 KiB apart, wider than any operand here.
+const SLOT: u64 = 1 << 16;
+
+fn gemv(a: u64, c: u64, n: u32, k: u32) -> CudaStep {
+    CudaStep::GemvTcFp8(GemmBf16 {
+        a: ArenaOffset(a * SLOT),
+        b: WeightIx(0),
+        c: ArenaOffset(c * SLOT),
+        m: 1,
+        n,
+        k,
+        residual: None,
+    })
+}
+
+fn mega(steps: &[CudaStep]) -> BuiltMega {
+    let levels: Vec<u32> = (0..steps.len() as u32).collect();
+    match program(steps, &levels).unwrap().as_slice() {
+        [BuiltSegment::Mega(m)] => m.clone(),
+        other => panic!("one megakernel segment, got {other:?}"),
+    }
+}
+
+/// gate → down: the down reads every gate tile, which run on every SM.
+fn chain() -> BuiltMega {
+    mega(&[gemv(0, 1, 17_408, 5120), gemv(1, 2, 5120, 17_408)])
+}
+
+/// A template whose tile stores by TMA (rule 3's): B8's ops with the store on the async proxy.
+fn tma_stored(_: Template) -> TileOps {
+    TileOps {
+        per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
+        per_tile: &[DeviceOp::Epilogue, DeviceOp::TmaStore],
+    }
+}
+
+#[test]
+fn a_reader_of_another_sms_tiles_acquires_on_both_roles_and_fences_its_tma_loads() {
+    let m = chain();
+    assert_eq!(
+        counter_classes(&m, Template::tile_ops),
+        [BarrierClass::GridCounter; 2]
+    );
+    // SM 0 takes 3 gate tiles (2 on lane 0, 1 on lane 1) and the down's first tile, on lane 1,
+    // the lane that finishes its gate tiles first.
+    let ops = &m.lanes[0][1];
+    let down = m.steps[1].arrives;
+    let gate = m.steps[0].arrives;
+    let want = [
+        SyncOp::Play {
+            entry: 1,
+            ring_base: 0,
+        },
+        SyncOp::Arrive {
+            role: WarpRole::Consumer,
+            counter: gate,
+            count: 1,
+            class: BarrierClass::GridCounter,
+        },
+        SyncOp::Wait {
+            role: WarpRole::Producer,
+            counter: gate,
+            class: BarrierClass::GridCounter,
+        },
+        SyncOp::FenceProxyAsync {
+            role: WarpRole::Producer,
+        },
+        SyncOp::Wait {
+            role: WarpRole::Consumer,
+            counter: gate,
+            class: BarrierClass::GridCounter,
+        },
+        SyncOp::Play {
+            entry: 2,
+            ring_base: B8.k_steps(5120),
+        },
+        SyncOp::Arrive {
+            role: WarpRole::Consumer,
+            counter: down,
+            count: 1,
+            class: BarrierClass::GridCounter,
+        },
+    ];
+    assert_eq!(ops.as_slice(), want);
+}
+
+#[test]
+fn an_independent_step_takes_no_wait_and_every_counter_its_tiles_arrivals() {
+    // Near-miss of the chain: the second reads only the segment's input.
+    let m = mega(&[gemv(0, 1, 1024, 5120), gemv(0, 2, 1024, 5120)]);
+    let waits = (m.lanes.iter().flatten().flatten())
+        .filter(|op| matches!(op, SyncOp::Wait { .. }))
+        .count();
+    assert_eq!(waits, 0);
+    assert_eq!(check(&m, &m.lanes), Ok(()));
+}
+
+#[test]
+fn a_lane_acquires_a_counter_once_a_forward() {
+    // Two readers of the gate on one lane: the second needs no second acquire.
+    let m = mega(&[
+        gemv(0, 1, 17_408, 5120),
+        gemv(1, 2, 1024, 17_408),
+        gemv(1, 3, 1024, 17_408),
+    ]);
+    for lane in m.lanes.iter().flatten() {
+        let waits = (lane.iter())
+            .filter(|op| {
+                matches!(
+                    op,
+                    SyncOp::Wait {
+                        role: WarpRole::Producer,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(waits <= 1, "{lane:?}");
+    }
+}
+
+#[test]
+fn a_tma_store_drains_before_its_release() {
+    let m = chain();
+    let lanes = insert_with(&m, tma_stored).unwrap();
+    let ops = &lanes[0][1];
+    let drain = ops
+        .iter()
+        .position(|op| matches!(op, SyncOp::DrainStores { .. }));
+    let arrive = ops
+        .iter()
+        .position(|op| matches!(op, SyncOp::Arrive { .. }));
+    assert!(drain.unwrap() < arrive.unwrap(), "{ops:?}");
+    // B8's ordinary stores take no drain.
+    let plain =
+        (m.lanes.iter().flatten().flatten()).any(|op| matches!(op, SyncOp::DrainStores { .. }));
+    assert!(!plain);
+}
+
+/// The programs with the first op matching `hit` on SM 0's lane `lane` removed.
+fn without(
+    lanes: &[Vec<Vec<SyncOp>>],
+    lane: usize,
+    hit: fn(&SyncOp) -> bool,
+) -> Vec<Vec<Vec<SyncOp>>> {
+    let mut lanes = lanes.to_vec();
+    let at = lanes[0][lane]
+        .iter()
+        .position(hit)
+        .expect("the op is there");
+    lanes[0][lane].remove(at);
+    lanes
+}
+
+#[test]
+fn rule_1_a_read_with_no_acquire_is_refused() {
+    let m = chain();
+    let cut = without(&m.lanes, 1, |op| {
+        matches!(
+            op,
+            SyncOp::Wait {
+                role: WarpRole::Consumer,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        check(&m, &cut),
+        Err(SyncError::NoAcquire {
+            sm: 0,
+            lane: 1,
+            step: 1,
+            counter: m.steps[0].arrives
+        })
+    );
+}
+
+#[test]
+fn rule_2_a_tma_load_of_another_sms_stores_with_no_proxy_fence_is_refused() {
+    let m = chain();
+    let cut = without(&m.lanes, 1, |op| {
+        matches!(op, SyncOp::FenceProxyAsync { .. })
+    });
+    assert_eq!(
+        check(&m, &cut),
+        Err(SyncError::NoProxyFence {
+            sm: 0,
+            lane: 1,
+            step: 1
+        })
+    );
+    // The fence before the acquire is no fence: moved ahead of its wait, still refused.
+    let mut early = m.lanes.clone();
+    let ops = &mut early[0][1];
+    let fence = ops
+        .iter()
+        .position(|op| matches!(op, SyncOp::FenceProxyAsync { .. }))
+        .unwrap();
+    let f = ops.remove(fence);
+    ops.insert(fence - 1, f);
+    assert!(matches!(
+        check(&m, &early),
+        Err(SyncError::NoProxyFence { .. })
+    ));
+}
+
+#[test]
+fn rule_3_a_release_before_the_tma_stores_drain_is_refused() {
+    let m = chain();
+    let lanes = insert_with(&m, tma_stored).unwrap();
+    assert_eq!(check_with(&m, &lanes, tma_stored), Ok(()));
+    let cut = without(&lanes, 0, |op| matches!(op, SyncOp::DrainStores { .. }));
+    assert_eq!(
+        check_with(&m, &cut, tma_stored),
+        Err(SyncError::Undrained {
+            sm: 0,
+            lane: 0,
+            step: 0
+        })
+    );
+}
+
+#[test]
+fn an_unreleased_play_and_a_short_counter_are_refused() {
+    let m = chain();
+    let cut = without(&m.lanes, 0, |op| matches!(op, SyncOp::Arrive { .. }));
+    assert_eq!(
+        check(&m, &cut),
+        Err(SyncError::Unreleased {
+            sm: 0,
+            lane: 0,
+            step: 0
+        })
+    );
+    // A stray second release of a play: the counter's arrivals pass its target.
+    let mut over = m.lanes.clone();
+    let release = over[0][0][1];
+    over[0][0].push(release);
+    assert_eq!(
+        check(&m, &over),
+        Err(SyncError::Arrivals {
+            counter: m.steps[0].arrives,
+            arrivals: m.steps[0].tiles + 2,
+            target: m.steps[0].tiles
+        })
+    );
+}
+
+#[test]
+fn a_wrong_class_and_a_wrong_ring_index_are_refused() {
+    let m = chain();
+    let mut class = m.lanes.clone();
+    if let SyncOp::Arrive { class: c, .. } = &mut class[0][0][1] {
+        *c = BarrierClass::Mbarrier;
+    }
+    assert_eq!(
+        check(&m, &class),
+        Err(SyncError::Class {
+            counter: m.steps[0].arrives
+        })
+    );
+    let mut ring = m.lanes.clone();
+    let at = (ring[0][0].iter())
+        .rposition(|op| matches!(op, SyncOp::Play { .. }))
+        .unwrap();
+    if let SyncOp::Play { ring_base, .. } = &mut ring[0][0][at] {
+        *ring_base += 1;
+    }
+    assert!(matches!(check(&m, &ring), Err(SyncError::Ring { .. })));
+}
+
+#[test]
+fn a_play_dropped_or_out_of_order_is_refused() {
+    let m = chain();
+    let cut = without(&m.lanes, 0, |op| matches!(op, SyncOp::Play { .. }));
+    assert_eq!(check(&m, &cut), Err(SyncError::Plays { sm: 0, lane: 0 }));
+}

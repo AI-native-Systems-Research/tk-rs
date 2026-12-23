@@ -163,7 +163,13 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
                 "Template",
                 "Counter",
                 "Entry",
+                "SyncOp",
             ],
+        },
+        ModuleRow {
+            alias: "__cm",
+            path: "::scratchy_target_cuda::machine",
+            types: &["WarpRole", "BarrierClass"],
         },
     ],
     held_by_reference: &[],

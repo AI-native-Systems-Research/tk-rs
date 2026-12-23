@@ -17,6 +17,8 @@
 //!   step's tile count.
 //! - **Colouring.** Stage 5 ([`crate::warp_colour`]) then colours each SM's runs onto its lanes
 //!   in play order: the segment's [`Program`] streams.
+//! - **Sync.** Stage 6 ([`crate::sync_insert`]) derives each lane's arrives and waits from the
+//!   counters and the streams.
 //! - **Storage.** Every edge between two steps crosses SMs (a producer's tiles span SMs a
 //!   consumer's tiles read in full), so every value stays in the global arena scratchy's colourer
 //!   laid out; no value is placed in shared memory between steps. Shared memory is paged inside a
@@ -26,7 +28,8 @@
 //! ([`template_of`]), and every rule above is a function of the step's extents.
 
 use scratchy_target_cuda::program::{
-    Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, Program, Segment, Template,
+    Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, Program, Segment, SyncOp,
+    Template,
 };
 use scratchy_target_cuda::step::CudaStep;
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
@@ -87,6 +90,8 @@ pub enum ProgramError {
     Levels { steps: usize, levels: usize },
     /// Stage 5 refused the segment's colouring.
     Colour(crate::warp_colour::ColourError),
+    /// Stage 6 refused the segment's synced programs.
+    Sync(crate::sync_insert::SyncError),
 }
 
 impl std::fmt::Display for ProgramError {
@@ -101,6 +106,7 @@ impl std::fmt::Display for ProgramError {
                 write!(f, "{levels} wave levels for {steps} steps")
             }
             Self::Colour(e) => write!(f, "the warp colouring refused: {e}"),
+            Self::Sync(e) => write!(f, "the sync insertion refused: {e}"),
         }
     }
 }
@@ -144,6 +150,8 @@ pub struct BuiltMega {
     pub counters: Vec<Counter>,
     pub runs: Vec<Vec<Run>>,
     pub streams: Vec<Vec<Entry>>,
+    /// Stage 6: per SM, per lane, its synced program.
+    pub lanes: Vec<Vec<Vec<SyncOp>>>,
 }
 
 /// One segment, built.
@@ -164,6 +172,7 @@ fn mega(
         counters: Vec::new(),
         runs: vec![Vec::new(); PROGRAM_SMS],
         streams: Vec::new(),
+        lanes: Vec::new(),
     };
     let mut touched: Vec<(Vec<ArenaSpan>, Vec<ArenaSpan>)> = Vec::new();
     for i in run {
@@ -216,6 +225,7 @@ fn mega(
         }
     }
     mega.streams = crate::warp_colour::colour(&mega).map_err(ProgramError::Colour)?;
+    mega.lanes = crate::sync_insert::insert(&mega).map_err(ProgramError::Sync)?;
     Ok(mega)
 }
 
@@ -262,6 +272,9 @@ pub fn static_program(segments: &[BuiltSegment]) -> Program {
             },
             BuiltSegment::Mega(m) => {
                 let streams: Vec<&'static [Entry]> = m.streams.iter().map(|s| baked(s)).collect();
+                let lanes: Vec<&'static [&'static [SyncOp]]> = (m.lanes.iter())
+                    .map(|sm| baked(&sm.iter().map(|l| baked(l)).collect::<Vec<_>>()))
+                    .collect();
                 Segment::Mega(MegaSegment {
                     steps: baked(
                         &(m.steps.iter())
@@ -278,6 +291,7 @@ pub fn static_program(segments: &[BuiltSegment]) -> Program {
                     ),
                     counters: baked(&m.counters),
                     streams: baked(&streams),
+                    lanes: baked(&lanes),
                 })
             }
         })

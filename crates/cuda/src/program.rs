@@ -21,7 +21,7 @@
 
 use serde::Serialize;
 
-use crate::machine::{H100_SXM, WarpRole};
+use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::template::{B8, B8_LANES, Lanes};
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -74,8 +74,11 @@ pub enum DeviceOp {
     Wgmma,
     /// The register epilogue over a tile's accumulators.
     Epilogue,
-    /// The store of a tile's outputs to the global arena.
+    /// The store of a tile's outputs to the global arena, by ordinary (generic-proxy) stores.
     Store,
+    /// The store of a tile's outputs to the global arena by TMA (the async proxy), which drains
+    /// (`cp.async.bulk.wait_group 0`) before the tile's release (#62 §4 rule 3).
+    TmaStore,
 }
 
 impl DeviceOp {
@@ -84,7 +87,7 @@ impl DeviceOp {
     pub const fn role(self) -> WarpRole {
         match self {
             Self::TmaLoad => WarpRole::Producer,
-            Self::Wgmma | Self::Epilogue | Self::Store => WarpRole::Consumer,
+            Self::Wgmma | Self::Epilogue | Self::Store | Self::TmaStore => WarpRole::Consumer,
         }
     }
 }
@@ -97,6 +100,28 @@ pub struct TileOps {
 }
 
 impl TileOps {
+    /// Every op of the tile, once each.
+    pub fn ops(&self) -> impl Iterator<Item = DeviceOp> + '_ {
+        self.per_stage.iter().chain(self.per_tile).copied()
+    }
+
+    /// Whether the tile runs `op`.
+    pub fn runs(&self, op: DeviceOp) -> bool {
+        self.ops().any(|o| o == op)
+    }
+
+    /// The role that stores the tile's outputs: the role that releases them.
+    pub fn storer(&self) -> Option<WarpRole> {
+        (self.ops())
+            .find(|o| matches!(o, DeviceOp::Store | DeviceOp::TmaStore))
+            .map(DeviceOp::role)
+    }
+
+    /// Whether `role` runs an op of the tile.
+    pub fn on(&self, role: WarpRole) -> bool {
+        self.ops().any(|o| o.role() == role)
+    }
+
     /// The ops a tile of `stages` ring stages runs, coloured, per role in `WarpRole::ALL` order.
     pub fn per_role(&self, stages: u32) -> [u32; WarpRole::ALL.len()] {
         let mut ops = [0; WarpRole::ALL.len()];
@@ -162,6 +187,72 @@ pub struct MegaSegment {
     /// One stream per SM, [`PROGRAM_SMS`] of them, each its SM's entries in play order: a lane
     /// plays the entries naming it, in this order.
     pub streams: &'static [&'static [Entry]],
+    /// Per SM, per lane: the lane's synced program (#65), its [`SyncOp`]s in order.
+    pub lanes: &'static [&'static [&'static [SyncOp]]],
+}
+
+/// One op of a lane's synced program (#62 §4, stage 6): one-sided, its pairing derived from the
+/// program's edges (a [`Self::Wait`] on a counter pairs with every [`Self::Arrive`] on it), never
+/// stated. A TMA load's expected bytes are the load's attribute, not a sync op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum SyncOp {
+    /// The lane's `role` acquires counter `counter` (in [`MegaSegment::counters`]) at its
+    /// forward's target, `arrivals` past the forward's base: the role's elected thread spins with
+    /// an acquire (`GridCounter::wait` for a [`BarrierClass::GridCounter`]), then the role's named
+    /// barrier (`template::named_barrier`) passes its warps (#62 §4 rule 1).
+    Wait {
+        #[serde(serialize_with = "serialize_role")]
+        role: WarpRole,
+        counter: u32,
+        #[serde(serialize_with = "serialize_class")]
+        class: BarrierClass,
+    },
+    /// `fence.proxy.async.global` by the lane's `role`, after its acquire and before a TMA load
+    /// that reads another SM's ordinary stores (rule 2).
+    FenceProxyAsync {
+        #[serde(serialize_with = "serialize_role")]
+        role: WarpRole,
+    },
+    /// The lane plays the tiles of its SM's stream entry `entry`, its ring's first load of them
+    /// its `ring_base`-th: the ring's stage and phase parity are `Ring::stage`/`Ring::phase` of it.
+    Play { entry: u32, ring_base: u32 },
+    /// The lane's `role` drains its TMA stores (`cp.async.bulk.wait_group 0`) before its release
+    /// (rule 3).
+    DrainStores {
+        #[serde(serialize_with = "serialize_role")]
+        role: WarpRole,
+    },
+    /// The lane's `role` releases `count` arrivals on counter `counter`: the role's named barrier
+    /// first, so every warp's stores precede the elected thread's release add. Unconditional: no
+    /// data decides whether it runs.
+    Arrive {
+        #[serde(serialize_with = "serialize_role")]
+        role: WarpRole,
+        counter: u32,
+        count: u32,
+        #[serde(serialize_with = "serialize_class")]
+        class: BarrierClass,
+    },
+}
+
+/// A [`WarpRole`] as its variant, for the emitted statics (the facts crate holds no serde).
+fn serialize_role<S: serde::Serializer>(role: &WarpRole, s: S) -> Result<S::Ok, S::Error> {
+    let variant = match role {
+        WarpRole::Producer => "Producer",
+        WarpRole::Consumer => "Consumer",
+    };
+    s.serialize_unit_variant("WarpRole", role.index() as u32, variant)
+}
+
+/// A [`BarrierClass`] as its variant, for the emitted statics.
+fn serialize_class<S: serde::Serializer>(class: &BarrierClass, s: S) -> Result<S::Ok, S::Error> {
+    let (index, variant) = match class {
+        BarrierClass::Named => (0, "Named"),
+        BarrierClass::Mbarrier => (1, "Mbarrier"),
+        BarrierClass::GridCounter => (2, "GridCounter"),
+        BarrierClass::PeerFlag => (3, "PeerFlag"),
+    };
+    s.serialize_unit_variant("BarrierClass", index, variant)
 }
 
 /// One segment of a forward.

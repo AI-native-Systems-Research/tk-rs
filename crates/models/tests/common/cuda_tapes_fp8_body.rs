@@ -633,3 +633,44 @@ fn every_program_is_coloured_within_the_executors_lanes() {
         }
     }
 }
+
+/// Stage 6 (#65) on the emitted programs: every SM has one synced program per lane; each plays
+/// its stream's entries of that lane, once, in order; every play is released on its step's
+/// counter by its tile count; and every counter's arrivals over every lane are its target.
+#[test]
+fn every_program_is_synced_and_every_counter_reaches_its_target() {
+    use scratchy_target_cuda::program::{PROGRAM_SMS, Segment, SyncOp};
+    for (tape, program) in CUDA_TAPES.iter().zip(CUDA_PROGRAMS) {
+        let m = tape.bucket_m;
+        for segment in program.segments {
+            let Segment::Mega(mega) = segment else {
+                continue;
+            };
+            assert_eq!(mega.lanes.len(), PROGRAM_SMS, "m={m}: a program per SM");
+            let mut arrivals = vec![0u32; mega.counters.len()];
+            for (sm, (stream, lanes)) in mega.streams.iter().zip(mega.lanes).enumerate() {
+                for (lane, ops) in lanes.iter().enumerate() {
+                    let plays: Vec<u32> = (ops.iter())
+                        .filter_map(|op| match op {
+                            SyncOp::Play { entry, .. } => Some(*entry),
+                            _ => None,
+                        })
+                        .collect();
+                    let want: Vec<u32> = (stream.iter().enumerate())
+                        .filter(|(_, e)| e.lane as usize == lane)
+                        .map(|(n, _)| n as u32)
+                        .collect();
+                    assert_eq!(plays, want, "m={m}: SM {sm} lane {lane}'s plays");
+                    for op in ops.iter() {
+                        if let SyncOp::Arrive { counter, count, .. } = op {
+                            arrivals[*counter as usize] += count;
+                        }
+                    }
+                }
+            }
+            for (c, (counter, got)) in mega.counters.iter().zip(arrivals).enumerate() {
+                assert_eq!(got, counter.arrivals, "m={m}: counter {c}'s arrivals");
+            }
+        }
+    }
+}
