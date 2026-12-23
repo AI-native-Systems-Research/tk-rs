@@ -441,7 +441,10 @@ pub fn lower_model(input: &TargetModelInput) -> Result<CudaModel, ModelRefusal> 
     }
     model.weights = weight_table(input, &mut model.tapes)?;
     for tape in &mut model.tapes {
-        tape.steps = crate::canonical::fold_expert_gate_up(std::mem::take(&mut tape.steps));
+        (tape.steps, tape.levels) = crate::canonical::fold_expert_gate_up(
+            std::mem::take(&mut tape.steps),
+            std::mem::take(&mut tape.levels),
+        );
     }
     Ok(model)
 }
@@ -1003,6 +1006,8 @@ pub fn static_tape(c: &CudaCanonical) -> CudaTape {
         result,
         weight_bytes,
         steps,
+        // The program's, not the tape's: the warp colouring reads it (`CUDA_PROGRAMS`).
+        levels: _,
         rotary,
         rotary_local,
         kv,
@@ -1099,14 +1104,25 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
         .collect();
     let programs: Vec<TokenStream> = (model.tapes.iter())
         .map(|c| {
-            let built = crate::sm_assign::program(&c.steps)
+            let built = crate::sm_assign::program(&c.steps, &c.levels)
                 .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m));
             let program = crate::sm_assign::static_program(&built);
+            let reordered = (built.iter())
+                .filter(|s| match s {
+                    crate::sm_assign::BuiltSegment::Mega(m) => {
+                        let order = crate::warp_colour::play_order(&m.steps);
+                        order.iter().enumerate().any(|(i, &o)| i != o)
+                    }
+                    crate::sm_assign::BuiltSegment::Legacy { .. } => false,
+                })
+                .count();
             eprintln!(
-                "[cuda emit] {stem}: m={}: program of {} segments, {} stream entries",
+                "[cuda emit] {stem}: m={}: program of {} segments, {} stream entries, {} \
+                 segments in wave order not tape order",
                 c.bucket_m,
                 program.segments.len(),
-                program.entries()
+                program.entries(),
+                reordered
             );
             const_tokens(&CUDA_MODULES, &program)
                 .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m))
