@@ -559,9 +559,10 @@ fn every_program_covers_its_tape_and_balances_its_tiles() {
                     assert_eq!(mega.streams.len(), PROGRAM_SMS, "m={m}: a stream per SM");
                     for (i, s) in mega.steps.iter().enumerate() {
                         assert_eq!(s.step, next, "m={m}: the segment's steps in tape order");
-                        let (_, tiles) = template_of(&tape.steps[s.step as usize])
+                        let ported = template_of(&tape.steps[s.step as usize])
                             .unwrap_or_else(|| panic!("m={m}: step {} has no template", s.step));
-                        assert_eq!(s.tiles, tiles, "m={m}: step {}'s tiles", s.step);
+                        assert_eq!(s.tiles, ported.tiles, "m={m}: step {}'s tiles", s.step);
+                        assert_eq!(s.stages, ported.stages, "m={m}: step {}'s stages", s.step);
                         let c = mega.counters[s.arrives as usize];
                         assert_eq!((c.producer, c.arrivals), (s.step, s.tiles));
                         assert!(
@@ -581,5 +582,54 @@ fn every_program_covers_its_tape_and_balances_its_tiles() {
             }
         }
         assert_eq!(next as usize, tape.steps.len(), "m={m}: every step in a segment");
+    }
+}
+
+/// Stage 5 (#64) on the emitted programs: every SM plays its megakernel segments' tiles within
+/// their templates' lanes, no lane plays a step a step waits on after it, and an SM's lanes finish
+/// a step's run within one tile of each other.
+#[test]
+fn every_program_is_coloured_within_the_executors_lanes() {
+    use scratchy_target_cuda::program::Segment;
+    for (tape, program) in CUDA_TAPES.iter().zip(CUDA_PROGRAMS) {
+        let m = tape.bucket_m;
+        for segment in program.segments {
+            let Segment::Mega(mega) = segment else {
+                continue;
+            };
+            let step = |s: u32| (mega.steps.iter()).find(|x| x.step == s).expect("in segment");
+            for (sm, stream) in mega.streams.iter().enumerate() {
+                for (n, e) in stream.iter().enumerate() {
+                    let s = step(e.step);
+                    assert!(e.lane < s.template.lanes().get(), "m={m}: SM {sm} over capacity");
+                    let waited: Vec<u32> = (s.waits.iter())
+                        .map(|&w| mega.steps[w as usize].step)
+                        .collect();
+                    assert!(
+                        !(stream[n + 1..].iter())
+                            .any(|x| x.lane == e.lane && waited.contains(&x.step)),
+                        "m={m}: SM {sm} lane {} plays step {} before what it waits on",
+                        e.lane,
+                        e.step
+                    );
+                }
+                for s in mega.steps {
+                    let lanes: Vec<u32> = (0..s.template.lanes().get())
+                        .map(|l| {
+                            (stream.iter())
+                                .filter(|e| e.step == s.step && e.lane == l)
+                                .map(|e| e.count)
+                                .sum()
+                        })
+                        .collect();
+                    let (most, least) = (lanes.iter().max(), lanes.iter().min());
+                    assert!(
+                        most.unwrap() - least.unwrap() <= 1,
+                        "m={m}: SM {sm}'s lanes of step {}: {lanes:?}",
+                        s.step
+                    );
+                }
+            }
+        }
     }
 }

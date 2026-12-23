@@ -7,7 +7,7 @@ use scratchy_target_cuda::step::{CudaStep, GemmBf16, GemmGroupBf16, GroupMember,
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::B8;
 use scratchy_target_cuda_compiler::sm_assign::{
-    BuiltMega, BuiltSegment, ProgramError, program, sm_run, template_of,
+    BuiltMega, BuiltSegment, Ported, ProgramError, program, sm_run, template_of,
 };
 
 const SMS: u32 = PROGRAM_SMS as u32;
@@ -41,6 +41,11 @@ fn norm(x: u64, out: u64) -> CudaStep {
     })
 }
 
+/// Every step at its tape position's level: the levels a chain has.
+fn flat(steps: &[CudaStep]) -> Vec<u32> {
+    (0..steps.len() as u32).collect()
+}
+
 fn megas(segments: &[BuiltSegment]) -> Vec<&BuiltMega> {
     (segments.iter())
         .filter_map(|s| match s {
@@ -54,7 +59,11 @@ fn megas(segments: &[BuiltSegment]) -> Vec<&BuiltMega> {
 fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
     assert_eq!(
         template_of(&gemv(0, 1, 17_408, 5120)),
-        Some((Template::GemvTc, B8.tiles(17_408)))
+        Some(Ported {
+            template: Template::GemvTc,
+            tiles: B8.tiles(17_408),
+            stages: B8.k_steps(5120),
+        })
     );
     let group = CudaStep::GemvGroupTcFp8(GemmGroupBf16 {
         a: ArenaOffset(0),
@@ -76,7 +85,10 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
             n: 1024,
         }),
     });
-    assert_eq!(template_of(&group), Some((Template::GemvTc, 96 + 16 + 16)));
+    assert_eq!(
+        template_of(&group).map(|p| (p.template, p.tiles, p.stages)),
+        Some((Template::GemvTc, 96 + 16 + 16, 20))
+    );
 }
 
 #[test]
@@ -130,7 +142,7 @@ fn the_segment_rule_splits_at_every_legacy_step() {
         norm(4, 5),
         gemv(5, 6, 1024, 5120),
     ];
-    let segments = program(&steps).unwrap();
+    let segments = program(&steps, &flat(&steps)).unwrap();
     let shape: Vec<String> = (segments.iter())
         .map(|s| match s {
             BuiltSegment::Legacy { first, count } => format!("L{first}+{count}"),
@@ -148,7 +160,7 @@ fn a_reader_waits_on_its_producer_for_every_tile_and_an_unrelated_step_does_not(
         gemv(1, 2, 5120, 1024),
         gemv(0, 3, 1024, 5120),
     ];
-    let segments = program(&steps).unwrap();
+    let segments = program(&steps, &flat(&steps)).unwrap();
     let m = megas(&segments)[0];
     assert!(m.steps[0].waits.is_empty());
     assert_eq!(m.steps[1].waits, [0]);
@@ -169,7 +181,7 @@ fn a_step_that_overwrites_what_an_earlier_step_reads_or_writes_waits_on_it() {
         gemv(3, 0, 1024, 5120),
         gemv(4, 5, 1024, 5120),
     ];
-    let segments = program(&steps).unwrap();
+    let segments = program(&steps, &flat(&steps)).unwrap();
     let m = megas(&segments)[0];
     assert_eq!(m.steps[1].waits, [0], "write after read");
     assert_eq!(
@@ -182,17 +194,28 @@ fn a_step_that_overwrites_what_an_earlier_step_reads_or_writes_waits_on_it() {
 
 #[test]
 fn a_step_of_fewer_tiles_than_sms_touches_only_its_tiles_sms() {
-    let segments = program(&[gemv(0, 1, 1024, 5120)]).unwrap();
+    let segments = program(&[gemv(0, 1, 1024, 5120)], &[0]).unwrap();
     let m = megas(&segments)[0];
     let touched: Vec<&Vec<Entry>> = m.streams.iter().filter(|s| !s.is_empty()).collect();
     assert_eq!(touched.len(), 16);
-    assert!(touched.iter().all(|s| s[0].count == 1));
+    assert!(touched.iter().all(|s| s.len() == 1 && s[0].count == 1));
 }
 
 #[test]
 fn a_template_with_no_tiles_is_refused() {
     assert_eq!(
-        program(&[gemv(0, 1, 0, 5120)]),
+        program(&[gemv(0, 1, 0, 5120)], &[0]),
         Err(ProgramError::NoTiles { step: 0 })
+    );
+}
+
+#[test]
+fn the_levels_are_one_per_step() {
+    assert_eq!(
+        program(&[gemv(0, 1, 1024, 5120)], &[]),
+        Err(ProgramError::Levels {
+            steps: 1,
+            levels: 0
+        })
     );
 }

@@ -179,6 +179,7 @@ pub fn assert_tape_is(name: &str, tape: &CudaTape, lowered: &CudaCanonical) {
         result: lowered_result,
         weight_bytes: lowered_weights,
         steps: lowered_steps,
+        levels: lowered_levels,
         rotary: lowered_rotary,
         kv: lowered_kv,
         gdn: lowered_gdn,
@@ -195,6 +196,12 @@ pub fn assert_tape_is(name: &str, tape: &CudaTape, lowered: &CudaCanonical) {
     assert_eq!(result, *lowered_result, "{name}: result");
     assert_eq!(weight_bytes, lowered_weights, "{name}: weight_bytes");
     assert_eq!(steps, lowered_steps, "{name}: steps");
+    // The program's, not the tape's (`CUDA_PROGRAMS`): one per step.
+    assert_eq!(
+        lowered_levels.len(),
+        steps.len(),
+        "{name}: a level per step"
+    );
     assert_eq!(rotary, *lowered_rotary, "{name}: rotary");
     assert_eq!(rotary_local, *lowered_rotary_local, "{name}: rotary_local");
     assert_eq!(gemv_scratch, *lowered_gemv_scratch, "{name}: gemv_scratch");

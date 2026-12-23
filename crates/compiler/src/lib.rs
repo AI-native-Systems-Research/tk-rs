@@ -16,6 +16,8 @@ pub mod emit;
 pub mod sm_assign;
 /// CUDA's opcode lowering: one tape step to one [`scratchy_target_cuda::step::CudaStep`].
 pub mod steps_from_tape;
+/// Stage 5: each SM's tiles coloured onto its lanes of the executor's warp roles, in play order.
+pub mod warp_colour;
 
 use proc_macro2::TokenStream;
 use quote::quote;

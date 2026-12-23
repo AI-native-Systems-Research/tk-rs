@@ -15,6 +15,8 @@
 //!   every tile reads the whole input row (#15 B1), so a consumer tile depends on every producer
 //!   tile, and an SM must not overwrite a buffer another SM still reads. The target is the earlier
 //!   step's tile count.
+//! - **Colouring.** Stage 5 ([`crate::warp_colour`]) then colours each SM's runs onto its lanes
+//!   in play order: the segment's [`Program`] streams.
 //! - **Storage.** Every edge between two steps crosses SMs (a producer's tiles span SMs a
 //!   consumer's tiles read in full), so every value stays in the global arena scratchy's colourer
 //!   laid out; no value is placed in shared memory between steps. Shared memory is paged inside a
@@ -30,15 +32,32 @@ use scratchy_target_cuda::step::CudaStep;
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
 use scratchy_target_cuda::template::B8;
 
-/// The template a step plays in the megakernel, and its tile count; `None` for a step whose
-/// opcode is not ported (a legacy step). The one place an opcode joins the megakernel: one
-/// lowering per opcode (#15), so a step is ported or legacy by its opcode, never by its shape.
-pub fn template_of(step: &CudaStep) -> Option<(Template, u32)> {
+/// A ported step's template, its tiles and each tile's ring stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ported {
+    pub template: Template,
+    pub tiles: u32,
+    pub stages: u32,
+}
+
+/// The template a step plays in the megakernel, its tile count and a tile's stages; `None` for a
+/// step whose opcode is not ported (a legacy step). The one place an opcode joins the megakernel:
+/// one lowering per opcode (#15), so a step is ported or legacy by its opcode, never by its shape.
+pub fn template_of(step: &CudaStep) -> Option<Ported> {
+    let gemv = |tiles, k| {
+        let template = Template::GemvTc;
+        let stages = template.stages(k);
+        Ported {
+            template,
+            tiles,
+            stages,
+        }
+    };
     match *step {
-        CudaStep::GemvTcFp8(g) => Some((Template::GemvTc, B8.tiles(g.n))),
+        CudaStep::GemvTcFp8(g) => Some(gemv(B8.tiles(g.n), g.k)),
         CudaStep::GemvGroupTcFp8(g) => {
             let tiles = (g.members().iter().flatten()).map(|m| B8.tiles(m.n)).sum();
-            Some((Template::GemvTc, tiles))
+            Some(gemv(tiles, g.k))
         }
         _ => None,
     }
@@ -64,6 +83,10 @@ pub enum ProgramError {
     NoTiles { step: u32 },
     /// A step depends on more earlier steps of its segment than a step can wait for.
     TooManyWaits { step: u32, waits: usize },
+    /// The levels are not one per step.
+    Levels { steps: usize, levels: usize },
+    /// Stage 5 refused the segment's colouring.
+    Colour(crate::warp_colour::ColourError),
 }
 
 impl std::fmt::Display for ProgramError {
@@ -74,6 +97,10 @@ impl std::fmt::Display for ProgramError {
                 f,
                 "step {step} waits on {waits} producers of its segment, more than {MAX_WAITS}"
             ),
+            Self::Levels { steps, levels } => {
+                write!(f, "{levels} wave levels for {steps} steps")
+            }
+            Self::Colour(e) => write!(f, "the warp colouring refused: {e}"),
         }
     }
 }
@@ -94,15 +121,28 @@ pub struct BuiltStep {
     pub step: u32,
     pub template: Template,
     pub tiles: u32,
+    pub stages: u32,
+    pub level: u32,
     pub arrives: u32,
     pub waits: Vec<u32>,
 }
 
-/// One megakernel segment, built: its steps, counters and per-SM streams, owned.
+/// One SM's run of one step's tiles, as stage 4 assigns it: tiles `first .. first + count` of
+/// the segment's step `at` (its index in [`BuiltMega::steps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub at: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// One megakernel segment, built: its steps, counters, each SM's runs (stage 4, in tape order)
+/// and each SM's stream (stage 5, the runs coloured onto lanes in play order), owned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltMega {
     pub steps: Vec<BuiltStep>,
     pub counters: Vec<Counter>,
+    pub runs: Vec<Vec<Run>>,
     pub streams: Vec<Vec<Entry>>,
 }
 
@@ -114,17 +154,25 @@ pub enum BuiltSegment {
 }
 
 /// The megakernel segment over steps `run` of `steps` (each a ported step).
-fn mega(steps: &[CudaStep], run: std::ops::Range<usize>) -> Result<BuiltMega, ProgramError> {
+fn mega(
+    steps: &[CudaStep],
+    levels: &[u32],
+    run: std::ops::Range<usize>,
+) -> Result<BuiltMega, ProgramError> {
     let mut mega = BuiltMega {
         steps: Vec::new(),
         counters: Vec::new(),
-        streams: vec![Vec::new(); PROGRAM_SMS],
+        runs: vec![Vec::new(); PROGRAM_SMS],
+        streams: Vec::new(),
     };
     let mut touched: Vec<(Vec<ArenaSpan>, Vec<ArenaSpan>)> = Vec::new();
     for i in run {
         let step = i as u32;
-        let (template, tiles) =
-            template_of(&steps[i]).expect("a megakernel run's steps are ported");
+        let Ported {
+            template,
+            tiles,
+            stages,
+        } = template_of(&steps[i]).expect("a megakernel run's steps are ported");
         if tiles == 0 {
             return Err(ProgramError::NoTiles { step });
         }
@@ -150,26 +198,37 @@ fn mega(steps: &[CudaStep], run: std::ops::Range<usize>) -> Result<BuiltMega, Pr
             arrivals: tiles,
         });
         touched.push((reads, writes));
+        let at = mega.steps.len() as u32;
         mega.steps.push(BuiltStep {
             step,
             template,
             tiles,
+            stages,
+            level: levels[i],
             arrives,
             waits: producers,
         });
-        for (sm, stream) in mega.streams.iter_mut().enumerate() {
+        for (sm, runs) in mega.runs.iter_mut().enumerate() {
             let (first, count) = sm_run(tiles, sm as u32);
             if count > 0 {
-                stream.push(Entry { step, first, count });
+                runs.push(Run { at, first, count });
             }
         }
     }
+    mega.streams = crate::warp_colour::colour(&mega).map_err(ProgramError::Colour)?;
     Ok(mega)
 }
 
 /// A tape's steps as segments: each maximal run of ported steps one megakernel segment, each
-/// other step its own legacy segment, merged into runs.
-pub fn program(steps: &[CudaStep]) -> Result<Vec<BuiltSegment>, ProgramError> {
+/// other step its own legacy segment, merged into runs. `levels` is each step's wave level
+/// (`CudaCanonical::levels`), the warp colouring's priority.
+pub fn program(steps: &[CudaStep], levels: &[u32]) -> Result<Vec<BuiltSegment>, ProgramError> {
+    if steps.len() != levels.len() {
+        return Err(ProgramError::Levels {
+            steps: steps.len(),
+            levels: levels.len(),
+        });
+    }
     let mut segments = Vec::new();
     let mut i = 0;
     while i < steps.len() {
@@ -179,7 +238,7 @@ pub fn program(steps: &[CudaStep]) -> Result<Vec<BuiltSegment>, ProgramError> {
             i += 1;
         }
         segments.push(match ported {
-            true => BuiltSegment::Mega(mega(steps, start..i)?),
+            true => BuiltSegment::Mega(mega(steps, levels, start..i)?),
             false => BuiltSegment::Legacy {
                 first: start as u32,
                 count: (i - start) as u32,
@@ -210,6 +269,8 @@ pub fn static_program(segments: &[BuiltSegment]) -> Program {
                                 step: s.step,
                                 template: s.template,
                                 tiles: s.tiles,
+                                stages: s.stages,
+                                level: s.level,
                                 arrives: s.arrives,
                                 waits: baked(&s.waits),
                             })
