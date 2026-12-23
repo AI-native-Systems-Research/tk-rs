@@ -1,0 +1,14 @@
+[package]
+name = "scratchy-target-cuda-facts"
+# Stated here, not inherited: `oxide/`'s workspace depends on this crate by path, so its manifest
+# must not need the root workspace's.
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The CUDA target's declared facts: the machine, the warp roles, the barrier classes and each template's tile shape, read by the passes, the runtime and the device code"
+
+# One source for both sides of #15: the root workspace (`crates/cuda` re-exports it; the passes in
+# `crates/compiler` read it through that) and the kernel tier (`oxide/`'s `tiles`, the templates and
+# the fixtures write their const generics from it). `no_std` with no dependency, so cuda-oxide's
+# device build takes it as it is.
+[dependencies]

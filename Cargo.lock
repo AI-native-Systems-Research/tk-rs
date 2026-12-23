@@ -2407,6 +2407,7 @@ dependencies = [
  "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-target-cuda-compiler",
+ "scratchy-target-cuda-facts",
  "scratchy-tensors",
  "serde",
 ]
@@ -2438,6 +2439,10 @@ dependencies = [
  "scratchy-target-cuda",
  "scratchy-tensors",
 ]
+
+[[package]]
+name = "scratchy-target-cuda-facts"
+version = "0.1.0"
 
 [[package]]
 name = "scratchy-target-cuda-models"

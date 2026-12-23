@@ -42,8 +42,8 @@ type GemmRoles = Roles<CONSUMER_WARPS, 4, 232, 40>;
 /// lcf over `input_block { a[M_BLOCK], b[N] }` and `finish_block { c[M_BLOCK][N] }`.
 type GemmLcf<const N: usize> =
     Lcf<GemmRoles, STAGES, 1, [Base; M_BLOCK], [Base; N], [[Base; N]; M_BLOCK]>;
-/// `H100_SXM_SMS`: the persistent grid.
-const GRID: u32 = 132;
+/// `H100_SXM_SMS` (`machine::H100_SXM`'s): the persistent grid.
+const GRID: u32 = scratchy_target_cuda_facts::machine::H100_SXM.sms;
 
 // `#[launch_bounds]` and `#[launch_contract]` take literals: the types above must agree with them.
 const _: () = assert!(GemmRoles::NUM_THREADS == 384, "the block is lcf's");

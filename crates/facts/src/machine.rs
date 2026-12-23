@@ -14,9 +14,7 @@
 //! Every other relation between the facts is a compile-time check, at the `const` that builds
 //! them: a role split that overflows the register file does not compile.
 
-use std::fmt;
-
-use crate::kernel_consts::H100_SXM_SMS;
+use core::fmt;
 
 /// One device's resources, as the passes and the boot check read them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +40,7 @@ pub struct MachineFacts {
 /// The H100 SXM: what every tape is built for and the boot check admits.
 pub const H100_SXM: MachineFacts = MachineFacts {
     compute_capability: (9, 0),
-    sms: H100_SXM_SMS,
+    sms: 132,
     warp_threads: 32,
     max_threads_per_block: 1024,
     max_threads_per_sm: 2048,
@@ -90,7 +88,7 @@ pub struct RoleFacts {
 /// Two consumer warpgroups at 256 registers and a producer at 40 overflow the register file:
 ///
 /// ```compile_fail
-/// use scratchy_target_cuda::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
+/// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
 /// const OVER: WarpSpecFacts = WarpSpecFacts::new(
 ///     [RoleFacts { warps: 4, regs: 40 }, RoleFacts { warps: 8, regs: 256 }],
 ///     &H100_SXM,
@@ -100,7 +98,7 @@ pub struct RoleFacts {
 /// A role of 6 warps is not a whole number of warpgroups:
 ///
 /// ```compile_fail
-/// use scratchy_target_cuda::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
+/// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
 /// const HALF: WarpSpecFacts = WarpSpecFacts::new(
 ///     [RoleFacts { warps: 4, regs: 40 }, RoleFacts { warps: 6, regs: 232 }],
 ///     &H100_SXM,
@@ -110,7 +108,7 @@ pub struct RoleFacts {
 /// The H100's split compiles:
 ///
 /// ```
-/// use scratchy_target_cuda::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
+/// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
 /// const SPLIT: WarpSpecFacts = WarpSpecFacts::new(
 ///     [RoleFacts { warps: 4, regs: 40 }, RoleFacts { warps: 8, regs: 232 }],
 ///     &H100_SXM,
@@ -343,7 +341,7 @@ impl fmt::Display for DeviceMismatch {
     }
 }
 
-impl std::error::Error for DeviceMismatch {}
+impl core::error::Error for DeviceMismatch {}
 
 impl MachineFacts {
     /// Whether `device` is this machine. The SM count and the compute capability must match

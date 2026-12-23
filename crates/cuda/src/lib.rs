@@ -39,8 +39,11 @@ pub mod kernel_consts;
 /// The kernels' `extern "C"` launchers, linked from `libscratchy_cuda_kernels.a`.
 #[cfg(feature = "nvcc")]
 pub mod kernels;
-/// The device facts the megakernel's passes take as input, and the boot check against them.
-pub mod machine;
+/// The device facts the megakernel's passes take as input, and the boot check against them,
+/// declared in `scratchy-target-cuda-facts`, which the kernel tier reads too.
+pub use scratchy_target_cuda_facts::machine;
+/// Each template's tile shape, from the same crate.
+pub use scratchy_target_cuda_facts::template;
 /// CUDA's per-opcode ABI as declared data: the colour rule, fusions and sampled rows.
 pub mod op_abi;
 /// Every model compiled for CUDA in this binary: its stem, tapes and weight table.

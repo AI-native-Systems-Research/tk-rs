@@ -17,6 +17,9 @@ label.
 kernels/           every kernel (`*.cu`), the op header (`scratchy_ops.cuh`), and ThunderKittens
                    vendored at kernels/thunderkittens/ (its LICENSE and PROVENANCE.md: the pinned
                    commit)
+crates/facts/      scratchy-target-cuda-facts: the declared target facts (the machine, the warp roles,
+                   the barrier classes, each template's tile shape), `no_std`, read by the host
+                   crates and by `oxide/` alike
 crates/cuda/       scratchy-target-cuda: the ABI tables the shared passes take as input, the step
                    and tape types, the weight table, and under `nvcc` the kernels, their launchers
                    and the runtime that plays a tape

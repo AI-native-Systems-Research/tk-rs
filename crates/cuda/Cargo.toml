@@ -24,6 +24,9 @@ description = "NVIDIA CUDA backend for scratchy: the per-opcode ABI as declared 
 nvcc = ["dep:cuda-core"]
 
 [dependencies]
+# The declared facts (`machine`, the templates' tile shapes), shared with the kernel tier (`oxide/`):
+# re-exported as `machine` and read by `kernel_consts`. `no_std`, no dependency.
+scratchy-target-cuda-facts = { path = "../facts" }
 # The SHARED front end and passes. CUDA lowers the same `SubtileTape` metal and spyre lower; the
 # tables here are inputs to `tape_colouring`, `tape_folding` and `sample_rows`.
 scratchy-subtile = { workspace = true }
@@ -61,6 +64,10 @@ scratchy-subtile = { workspace = true }
 scratchy-target-cuda-compiler = { path = "../compiler" }
 # `weight_table` writes a tiny synthetic checkpoint with `safetensors::serialize`.
 safetensors = { workspace = true }
+
+[build-dependencies]
+# `kernel_consts`, `include!`d by `build.rs`, reads its device facts from it as the library does.
+scratchy-target-cuda-facts = { path = "../facts" }
 
 # The bf16 GEMM against a CPU reference, on the GPU. Not built without `nvcc`.
 [[test]]

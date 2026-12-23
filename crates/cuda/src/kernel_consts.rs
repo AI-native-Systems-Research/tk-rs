@@ -72,9 +72,10 @@ impl CudaConst for (u32, u32, u32) {
 }
 
 kernel_consts! {
-    /// The SMs of an H100 SXM: the persistent GEMMs' grid (`kernels/gemm_bf16.cu`,
-    /// `gemm_fp8.cu`, `expert_gemm_bf16.cu`), and [`GEMV_TARGET_CTAS`]'s two CTAs each.
-    H100_SXM_SMS: u32 = 132;
+    /// The SMs of an H100 SXM (`machine::H100_SXM`'s): the persistent GEMMs' grid
+    /// (`kernels/gemm_bf16.cu`, `gemm_fp8.cu`, `expert_gemm_bf16.cu`), and [`GEMV_TARGET_CTAS`]'s
+    /// two CTAs each.
+    H100_SXM_SMS: u32 = ::scratchy_target_cuda_facts::machine::H100_SXM.sms;
     /// The add's `cols` is a non-zero multiple of this (8 bf16 is 16 bytes, so every row stride is
     /// a multiple of 16 bytes, as the ThunderKittens 16-row tile's TMA tensor maps need,
     /// `kernels/add_bf16.cu`), `rows` non-zero, and `rows · cols` at most `i32::MAX`.
@@ -265,8 +266,8 @@ kernel_consts! {
     NORM_ROW_FORM_NORM: u32 = 0;
     NORM_ROW_FORM_ADD_NORM: u32 = 1;
     NORM_ROW_FORM_NORM_ADD: u32 = 2;
-    /// B8's row tile (`kernels/gemv_fp8_tc.cu`): every `n` and `k` a multiple of it.
-    GEMV_TC_N_MULTIPLE: u32 = 64;
+    /// B8's row tile (`template::B8`'s `rows`): every `n` and `k` a multiple of it.
+    GEMV_TC_N_MULTIPLE: u32 = ::scratchy_target_cuda_facts::template::B8.rows;
     /// B8's grid's pairs axis: CUDA's grid-z limit.
     GEMV_TC_MAX_PAIRS: u32 = 65535;
     /// The widest row the row kernels hold whole in shared memory, 68 chunks of 256 columns: the
