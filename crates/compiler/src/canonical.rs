@@ -30,6 +30,7 @@ use scratchy_subtile::subtile_ir::{SubOp, SubtileIR, TensorShape, ValidatedGraph
 use scratchy_subtile::subtile_tape::{Instr, SubtileTape, lower_dag_to_tape};
 use scratchy_subtile::tape_colouring::{Colour, ColourError, TapeColouring, colour_tape};
 use scratchy_subtile::tape_folding::{FoldError, ModelFoldFacts, StepRole, TapeFolds, fold_tape};
+use scratchy_subtile::wave_schedule::wave_levels;
 use scratchy_target_cuda::op_abi::{
     CUDA_COLOUR_FACTS, CUDA_COLUMN_BLOCK, CUDA_FOLD_PROJECTIONS, CUDA_FP8_EXPERT_TILE_ROWS,
     CUDA_SAMPLE_ROWS, CUDA_SORTED_PAIRS, CudaFusion, MOE_EXPERT_COUNTS, cuda_fusions,
@@ -228,6 +229,11 @@ pub struct CudaCanonical {
     /// One step per launch, in tape order: each kept `Compute` but a view, and each fold's
     /// driver; a view or a `Compute` a fold absorbed has none.
     pub steps: Vec<CudaStep>,
+    /// Parallel to `steps`: each step's wave level, scratchy's `wave_levels` of the source op it
+    /// computes (read through the graph's `op_output`, never re-derived). A step the lowering adds
+    /// takes its reader's level (a quant write) or the first wave (the embedding gather); a step
+    /// folding several takes its first's. The warp colouring's list-scheduling priority (#64).
+    pub levels: Vec<u32>,
     /// The rotary table, after every colour: `Some` exactly when the canonical binds a
     /// `Cos { local: false }` source.
     pub rotary: Option<RotaryTable>,
@@ -553,6 +559,11 @@ pub enum CanonicalRefusal {
     /// The quantized rows the lowering placed are not each read by the fp8 GEMM they were
     /// written for (`step::quant_chain`, the quant scratch's liveness).
     QuantChain(QuantChainError),
+    /// The `step`-th `Compute` writes a tensor no source op produces (`SubtileIR::op_output`), so
+    /// it has no wave level.
+    NoSourceOp {
+        step: usize,
+    },
 }
 
 /// Which rule a MoE op breaks.
@@ -805,6 +816,12 @@ impl std::fmt::Display for CanonicalRefusal {
         match self {
             Self::SampleRows(e) => write!(f, "the shared sample-rows pass refused: {e}"),
             Self::Graph(e) => write!(f, "the graph is not a valid DAG: {e}"),
+            Self::NoSourceOp { step } => {
+                write!(
+                    f,
+                    "step {step} writes a tensor no source op produces: it has no wave level"
+                )
+            }
             Self::Fold(e) => write!(f, "the shared fold pass refused: {e}"),
             Self::Colour(e) => write!(f, "tape colorer refused: {e}"),
             Self::NotLowered { step, op } => write!(
@@ -1556,15 +1573,21 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         moe,
     };
     let computes: Vec<TapeStep<'_>> = tape_steps(&plan).collect();
-    let mut steps = (computes.iter())
-        .filter_map(|s| match plan.folds.role(s.writes) {
-            StepRole::Kept => lower_step(&cx, s, &computes).transpose(),
-            StepRole::Drives(_) => {
-                lower_driver(&cx, s, plan.folds.driven(s.writes), &computes).transpose()
-            }
-            StepRole::Absorbed { .. } | StepRole::Epilogue { .. } => None,
+    let level = step_levels(&plan);
+    let (mut steps, mut levels): (Vec<CudaStep>, Vec<u32>) = (computes.iter())
+        .filter_map(|s| {
+            let step = match plan.folds.role(s.writes) {
+                StepRole::Kept => lower_step(&cx, s, &computes).transpose(),
+                StepRole::Drives(_) => {
+                    lower_driver(&cx, s, plan.folds.driven(s.writes), &computes).transpose()
+                }
+                StepRole::Absorbed { .. } | StepRole::Epilogue { .. } => None,
+            }?;
+            Some(step.and_then(|step| Ok((step, level(s)?))))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
     let arena = arena.map_err(CanonicalRefusal::Arena)?;
     // The head, as metal's: with an embedding table, the forward's input is token ids, and its
     // first step gathers them into colour 0, the embedded hidden, from the table at the embedded
@@ -1579,6 +1602,8 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
                 (hidden.rows.len(), hidden.cols.len(), vocab),
             )?;
             steps.insert(0, step);
+            // The gather reads only the forward's input: the first wave.
+            levels.insert(0, 0);
             Some((e, tokens, vocab, hidden))
         }
         _ => None,
@@ -1691,7 +1716,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
             (Some(span), end)
         }
     };
-    let (steps, total_bytes) = quantize_fp8_inputs(steps, total_bytes)?;
+    let (steps, levels, total_bytes) = quantize_fp8_inputs(steps, levels, total_bytes)?;
     Ok(CudaCanonical {
         bucket_m: arena.bucket_m,
         colour_bytes: arena.bytes,
@@ -1701,6 +1726,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         result,
         weight_bytes,
         steps,
+        levels,
         rotary: rotary_table(arena.rotary, plan.facts.table_class(false), &plan.facts)?,
         rotary_local: rotary_table(
             arena.rotary_local,
@@ -1796,8 +1822,9 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
 /// (S4), so it reads its bf16 row.
 fn quantize_fp8_inputs(
     steps: Vec<CudaStep>,
+    levels: Vec<u32>,
     total: u64,
-) -> Result<(Vec<CudaStep>, u64), CanonicalRefusal> {
+) -> Result<(Vec<CudaStep>, Vec<u32>, u64), CanonicalRefusal> {
     let steps = fp8_moe_prefill(steps);
     let too_large = || CanonicalRefusal::Arena(ArenaRefusal::TooLarge);
     let align = |b: u64| {
@@ -1826,7 +1853,8 @@ fn quantize_fp8_inputs(
     // Per slot, the input rows it holds the quantization of.
     let mut live: [Option<QuantRowsFp8>; 2] = [None, None];
     let mut out = Vec::with_capacity(steps.len());
-    for mut s in steps {
+    let mut out_levels = Vec::with_capacity(levels.len());
+    for (mut s, level) in steps.into_iter().zip(levels) {
         if let CudaStep::GateUpTcFp8(t) = &mut s {
             t.q_act = slots[1];
         }
@@ -1848,6 +1876,7 @@ fn quantize_fp8_inputs(
                         cols,
                     };
                     out.push(CudaStep::QuantRowsFp8(quant));
+                    out_levels.push(level);
                     live[0] = Some(quant);
                     slots[0]
                 }
@@ -1894,14 +1923,15 @@ fn quantize_fp8_inputs(
             live[1] = Some(q);
         }
         out.push(s);
+        out_levels.push(level);
     }
-    let out = fold_norm_quants(out);
+    let (out, out_levels) = fold_norm_quants(out, out_levels);
     quant_chain(&out).map_err(CanonicalRefusal::QuantChain)?;
     let end = match most {
         [0, 0] => total,
         [_, b] => (slots[1].0.checked_add(align(b)?)).ok_or_else(too_large)?,
     };
-    Ok((out, end))
+    Ok((out, out_levels, end))
 }
 
 /// FP8 S8 P1, an fp8 bank's MoE prefill: the sort its gate reads becomes the e4m3 sort (the token
@@ -1963,7 +1993,10 @@ fn fp8_moe_prefill(mut steps: Vec<CudaStep>) -> Vec<CudaStep> {
 /// the quant scratch holds what it held. Every other step is as it was. Run on a model's tapes
 /// after its weight table merged the indices naming one checkpoint tensor (`emit::lower_model`):
 /// the gate's and the up's bank are then one index exactly when they are one tensor.
-pub(crate) fn fold_expert_gate_up(steps: Vec<CudaStep>) -> Vec<CudaStep> {
+pub(crate) fn fold_expert_gate_up(
+    steps: Vec<CudaStep>,
+    levels: Vec<u32>,
+) -> (Vec<CudaStep>, Vec<u32>) {
     let fp8 = |g: &ExpertGemmBf16| matches!(g.weight, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own);
     let fuses = |gate: &ExpertGemmBf16, up: &ExpertGemmBf16, act: &ExpertActQuantFp8| {
         let shared = |g: &ExpertGemmBf16| {
@@ -1988,6 +2021,7 @@ pub(crate) fn fold_expert_gate_up(steps: Vec<CudaStep>) -> Vec<CudaStep> {
             && MOE_EXPERT_COUNTS.contains(&gate.experts)
     };
     let mut out = Vec::with_capacity(steps.len());
+    let mut out_levels = Vec::with_capacity(levels.len());
     let mut i = 0;
     while i < steps.len() {
         if let [
@@ -2003,24 +2037,27 @@ pub(crate) fn fold_expert_gate_up(steps: Vec<CudaStep>) -> Vec<CudaStep> {
                 up,
                 act,
             }));
+            out_levels.push(levels[i]);
             i += 3;
             continue;
         }
         out.push(steps[i]);
+        out_levels.push(levels[i]);
         i += 1;
     }
-    out
+    (out, out_levels)
 }
 
 /// A one-row norm or add-norm whose `y` the next step quantizes, with that quant write folded in
 /// (FP8 S8 N3, [`norm_row_takes`]): one launch writes the norm and its quantization, one step
 /// fewer. Every other step is as it was; the quant scratch holds what it held, at the same step.
-fn fold_norm_quants(steps: Vec<CudaStep>) -> Vec<CudaStep> {
+fn fold_norm_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>, Vec<u32>) {
     let folds = |n: RmsNormBf16, q: QuantRowsFp8| {
         (q.x, q.rows, q.cols) == (n.y, n.rows, n.cols) && norm_row_takes(n.rows, n.cols)
     };
     let mut out: Vec<CudaStep> = Vec::with_capacity(steps.len());
-    for s in steps {
+    let mut out_levels = Vec::with_capacity(levels.len());
+    for (s, level) in steps.into_iter().zip(levels) {
         let fused = match (out.last(), s) {
             (Some(&CudaStep::RmsNorm(norm)), CudaStep::QuantRowsFp8(q)) if folds(norm, q) => {
                 CudaStep::RmsNormQuantFp8(RmsNormQuantFp8 { norm, q: q.q })
@@ -2032,12 +2069,13 @@ fn fold_norm_quants(steps: Vec<CudaStep>) -> Vec<CudaStep> {
             }
             _ => {
                 out.push(s);
+                out_levels.push(level);
                 continue;
             }
         };
         *out.last_mut().expect("a fold follows its norm") = fused;
     }
-    out
+    (out, out_levels)
 }
 
 /// The KV pool of one canonical: its layers, ascending, its geometry (class 0's), and each
@@ -2394,6 +2432,22 @@ fn moe_scratch(
         down: experts[3],
         router_norm,
     })
+}
+
+/// Each `Compute`'s wave level: scratchy's `wave_levels` of the canonical's ops, at the op whose
+/// output tensor (`SubtileIR::op_output`) the step's node writes.
+fn step_levels(plan: &CudaPlan) -> impl Fn(&TapeStep<'_>) -> Result<u32, CanonicalRefusal> {
+    let levels = wave_levels(&plan.lowered.input);
+    let op_of: BTreeMap<usize, usize> = (plan.graph.op_output.iter().enumerate())
+        .map(|(j, t)| (t.index(), j))
+        .collect();
+    move |s| {
+        let op = op_of.get(&s.node.output.tensor.index());
+        let level = op.map(|&j| levels[j]);
+        level
+            .map(|l| l as u32)
+            .ok_or(CanonicalRefusal::NoSourceOp { step: s.step })
+    }
 }
 
 /// The canonical's `GatedDeltaNet` steps, in tape order.
