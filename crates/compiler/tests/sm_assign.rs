@@ -160,6 +160,27 @@ fn a_reader_waits_on_its_producer_for_every_tile_and_an_unrelated_step_does_not(
 }
 
 #[test]
+fn a_step_that_overwrites_what_an_earlier_step_reads_or_writes_waits_on_it() {
+    // Write after read: the second GEMV writes the first's input, which other SMs may still read.
+    // Write after write: the third writes the second's output. A fourth touches neither (near-miss).
+    let steps = [
+        gemv(0, 1, 1024, 5120),
+        gemv(2, 0, 1024, 5120),
+        gemv(3, 0, 1024, 5120),
+        gemv(4, 5, 1024, 5120),
+    ];
+    let segments = program(&steps).unwrap();
+    let m = megas(&segments)[0];
+    assert_eq!(m.steps[1].waits, [0], "write after read");
+    assert_eq!(
+        m.steps[2].waits,
+        [0, 1],
+        "write after read and write after write"
+    );
+    assert!(m.steps[3].waits.is_empty(), "disjoint");
+}
+
+#[test]
 fn a_step_of_fewer_tiles_than_sms_touches_only_its_tiles_sms() {
     let segments = program(&[gemv(0, 1, 1024, 5120)]).unwrap();
     let m = megas(&segments)[0];

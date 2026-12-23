@@ -10,10 +10,11 @@
 //! - **Assignment.** A step's tiles go to the 132 SMs as contiguous runs, the first `tiles % 132`
 //!   SMs one tile more, so every SM's weight bytes for the step differ by at most one tile's: a
 //!   decode GEMV's tiles are equal in bytes. Each SM's run is one run-length [`Entry`].
-//! - **Counters.** A step that reads a value an earlier step of the segment wrote waits on that
-//!   producer's counter for all of its tiles: a decode GEMV's every tile reads the whole input row
-//!   (#15 B1), so a consumer tile depends on every producer tile, and the target is the
-//!   producer's tile count.
+//! - **Counters.** A step waits on an earlier step of its segment's counter, for all of its tiles,
+//!   when it reads what that step wrote, or writes what that step read or wrote: a decode GEMV's
+//!   every tile reads the whole input row (#15 B1), so a consumer tile depends on every producer
+//!   tile, and an SM must not overwrite a buffer another SM still reads. The target is the earlier
+//!   step's tile count.
 //! - **Storage.** Every edge between two steps crosses SMs (a producer's tiles span SMs a
 //!   consumer's tiles read in full), so every value stays in the global arena scratchy's colourer
 //!   laid out; no value is placed in shared memory between steps. Shared memory is paged inside a
@@ -119,7 +120,7 @@ fn mega(steps: &[CudaStep], run: std::ops::Range<usize>) -> Result<BuiltMega, Pr
         counters: Vec::new(),
         streams: vec![Vec::new(); PROGRAM_SMS],
     };
-    let mut written: Vec<(u32, Vec<ArenaSpan>)> = Vec::new();
+    let mut touched: Vec<(Vec<ArenaSpan>, Vec<ArenaSpan>)> = Vec::new();
     for i in run {
         let step = i as u32;
         let (template, tiles) =
@@ -128,8 +129,13 @@ fn mega(steps: &[CudaStep], run: std::ops::Range<usize>) -> Result<BuiltMega, Pr
             return Err(ProgramError::NoTiles { step });
         }
         let (reads, writes) = spans(&steps[i]);
-        let producers: Vec<u32> = (written.iter().enumerate())
-            .filter(|(_, (_, w))| (w.iter()).any(|w| reads.iter().any(|r| overlap(*w, *r))))
+        // Every earlier step of the segment this one must follow on every SM: one whose write it
+        // reads (read after write), or whose reads or writes its own write overlaps (write after
+        // read, write after write: an SM must not overwrite a value another SM still reads).
+        let hits =
+            |a: &[ArenaSpan], b: &[ArenaSpan]| a.iter().any(|x| b.iter().any(|y| overlap(*x, *y)));
+        let producers: Vec<u32> = (touched.iter().enumerate())
+            .filter(|(_, (r, w))| hits(w, &reads) || hits(r, &writes) || hits(w, &writes))
             .map(|(c, _)| c as u32)
             .collect();
         if producers.len() > MAX_WAITS {
@@ -143,7 +149,7 @@ fn mega(steps: &[CudaStep], run: std::ops::Range<usize>) -> Result<BuiltMega, Pr
             producer: step,
             arrivals: tiles,
         });
-        written.push((step, writes));
+        touched.push((reads, writes));
         mega.steps.push(BuiltStep {
             step,
             template,
