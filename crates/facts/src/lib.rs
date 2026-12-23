@@ -9,6 +9,8 @@
 //! kernel tier's device build takes it as it is.
 #![no_std]
 
+/// The grid counter's target and its wrap law.
+pub mod counter;
 /// The device, its warp roles and barrier classes, and the boot check against them.
 pub mod machine;
 /// Each template's tile shape: what the partition pass counts tiles by and the template's const

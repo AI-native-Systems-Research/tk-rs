@@ -39,6 +39,8 @@ pub mod kernel_consts;
 /// The kernels' `extern "C"` launchers, linked from `libscratchy_cuda_kernels.a`.
 #[cfg(feature = "nvcc")]
 pub mod kernels;
+/// The grid counter's target and its wrap law, declared in the facts crate the device reads too.
+pub use scratchy_target_cuda_facts::counter;
 /// The device facts the megakernel's passes take as input, and the boot check against them,
 /// declared in `scratchy-target-cuda-facts`, which the kernel tier reads too.
 pub use scratchy_target_cuda_facts::machine;

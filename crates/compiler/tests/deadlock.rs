@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Stage 7's fixtures (#66): the deadlock check accepts the synced programs the passes build, and
+//! refuses one near-miss of each of its five properties, naming the property. No toolchain and no
+//! GPU.
+
+use scratchy_target_cuda::counter::Target;
+use scratchy_target_cuda::machine::{BarrierClass, WarpRole};
+use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
+use scratchy_target_cuda::step::{CudaStep, GemmBf16};
+use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
+use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda_compiler::deadlock::{
+    Blocked, Deadlock, check, check_with, template_stages,
+};
+use scratchy_target_cuda_compiler::sm_assign::{BuiltMega, BuiltSegment, program};
+
+/// A fixture's arena slots, by number: 64 KiB apart, wider than any operand here.
+const SLOT: u64 = 1 << 16;
+
+fn gemv(a: u64, c: u64, n: u32, k: u32) -> CudaStep {
+    CudaStep::GemvTcFp8(GemmBf16 {
+        a: ArenaOffset(a * SLOT),
+        b: WeightIx(0),
+        c: ArenaOffset(c * SLOT),
+        m: 1,
+        n,
+        k,
+        residual: None,
+    })
+}
+
+fn mega(steps: &[CudaStep]) -> BuiltMega {
+    let levels: Vec<u32> = (0..steps.len() as u32).collect();
+    match program(steps, &levels).unwrap().as_slice() {
+        [BuiltSegment::Mega(m)] => m.clone(),
+        other => panic!("one megakernel segment, got {other:?}"),
+    }
+}
+
+/// gate → down: every down tile waits on every gate tile, on every SM.
+fn chain() -> BuiltMega {
+    mega(&[gemv(0, 1, 17_408, 5120), gemv(1, 2, 5120, 17_408)])
+}
+
+fn under(m: &BuiltMega, lanes: &[Vec<Vec<SyncOp>>]) -> Result<(), Deadlock> {
+    check_with(m, lanes, Template::tile_ops, template_stages)
+}
+
+#[test]
+fn the_passes_programs_are_accepted() {
+    assert_eq!(check(&chain()), Ok(()));
+    let three = mega(&[
+        gemv(0, 1, 17_408, 5120),
+        gemv(1, 2, 5120, 17_408),
+        gemv(2, 3, 1024, 5120),
+    ]);
+    assert_eq!(check(&three), Ok(()));
+}
+
+#[test]
+fn property_1_a_wait_no_arrival_can_meet_is_refused() {
+    // A down tile's release dropped on one lane: the counter never reaches its target, and a later
+    // reader would wait forever. Here: a lane waits on the down's own counter before playing it.
+    let m = chain();
+    let mut lanes = m.lanes.clone();
+    let down = m.steps[1].arrives;
+    let ops = &mut lanes[0][1];
+    let play = (ops.iter())
+        .rposition(|op| matches!(op, SyncOp::Play { .. }))
+        .unwrap();
+    ops.insert(
+        play,
+        SyncOp::Wait {
+            role: WarpRole::Consumer,
+            counter: down,
+            class: BarrierClass::GridCounter,
+        },
+    );
+    let Err(Deadlock::ProgramOrder { blocked }) = under(&m, &lanes) else {
+        panic!("not refused by program order");
+    };
+    assert!(blocked.contains(&(
+        0,
+        1,
+        WarpRole::Consumer,
+        Blocked::Counter {
+            counter: down,
+            have: m.counters[down as usize].arrivals - 1,
+            need: m.counters[down as usize].arrivals
+        }
+    )));
+    let msg = Deadlock::ProgramOrder { blocked }.to_string();
+    assert!(msg.starts_with("property 1 (program order)"), "{msg}");
+}
+
+#[test]
+fn property_1_a_cycle_across_sms_is_refused() {
+    // SM 0's gate release moved after the down's wait: SM 0 waits for every gate tile, its own
+    // among them, before it releases them.
+    let m = chain();
+    let mut lanes = m.lanes.clone();
+    let ops = &mut lanes[0][1];
+    let arrive = ops
+        .iter()
+        .position(|op| matches!(op, SyncOp::Arrive { .. }))
+        .unwrap();
+    let a = ops.remove(arrive);
+    ops.push(a);
+    assert!(matches!(
+        under(&m, &lanes),
+        Err(Deadlock::ProgramOrder { .. })
+    ));
+}
+
+/// A tile that holds every stage's load until its last (a per-tile WGMMA over the whole ring):
+/// it fits only a ring of a tile's stages.
+fn holds_the_tile(_: Template) -> TileOps {
+    TileOps {
+        per_stage: &[DeviceOp::TmaLoad],
+        per_tile: &[DeviceOp::Wgmma, DeviceOp::Epilogue, DeviceOp::Store],
+    }
+}
+
+#[test]
+fn property_2_a_tile_deeper_than_its_ring_is_refused() {
+    // A gate tile's 20 stages, held at once, through B8's 4-stage ring: the producer stops at
+    // load 4 and the consumer at its tile's last load.
+    let m = chain();
+    let got = check_with(&m, &m.lanes, holds_the_tile, template_stages);
+    assert_eq!(
+        got,
+        Err(Deadlock::RingCapacity {
+            sm: 0,
+            lane: 0,
+            load: template_stages(Template::GemvTc)
+        })
+    );
+    assert!(
+        got.unwrap_err()
+            .to_string()
+            .starts_with("property 2 (ring capacity)")
+    );
+    // Accepted: the same tiles through a ring as deep as the deepest (the down's, k = 17,408).
+    assert_eq!(B8.k_steps(17_408), 68);
+    assert_eq!(check_with(&m, &m.lanes, holds_the_tile, |_| 68), Ok(()));
+    // Near-miss: one stage short of it, refused on the down's lane.
+    assert!(matches!(
+        check_with(&m, &m.lanes, holds_the_tile, |_| 67),
+        Err(Deadlock::RingCapacity { .. })
+    ));
+}
+
+#[test]
+fn property_3_a_program_not_one_cta_per_sm_is_refused() {
+    let m = chain();
+    let got = under(&m, &m.lanes[..131]);
+    assert_eq!(got, Err(Deadlock::CoResidency { sms: 131 }));
+    assert!(
+        got.unwrap_err()
+            .to_string()
+            .starts_with("property 3 (co-residency)")
+    );
+}
+
+#[test]
+fn property_4_a_ring_index_a_phase_off_is_refused() {
+    // SM 0 lane 1's down play starts its ring a full ring past its last load: its producer's first
+    // load of it would wait on a barrier two phases past the parity it reads.
+    let m = chain();
+    let mut lanes = m.lanes.clone();
+    let ops = &mut lanes[0][1];
+    let at = (ops.iter())
+        .rposition(|op| matches!(op, SyncOp::Play { .. }))
+        .unwrap();
+    let SyncOp::Play { ring_base, .. } = &mut ops[at] else {
+        unreachable!()
+    };
+    *ring_base += 2 * template_stages(Template::GemvTc);
+    let got = under(&m, &lanes);
+    assert!(
+        matches!(got, Err(Deadlock::PhaseAliasing { sm: 0, lane: 1, .. })),
+        "{got:?}"
+    );
+    assert!(
+        got.unwrap_err()
+            .to_string()
+            .starts_with("property 4 (phase aliasing)")
+    );
+}
+
+#[test]
+fn property_5_a_counter_past_its_compares_lead_is_refused() {
+    // One release of more arrivals than the modular compare tells apart.
+    let m = chain();
+    let mut lanes = m.lanes.clone();
+    let release = (lanes[0][0].iter_mut())
+        .find_map(|op| match op {
+            SyncOp::Arrive { count, .. } => Some(count),
+            _ => None,
+        })
+        .unwrap();
+    *release = Target::MAX_LEAD;
+    let got = under(&m, &lanes);
+    assert!(
+        matches!(got, Err(Deadlock::CounterWrap { counter: 0, .. })),
+        "{got:?}"
+    );
+    assert!(
+        got.unwrap_err()
+            .to_string()
+            .starts_with("property 5 (counter wrap)")
+    );
+}
