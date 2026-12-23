@@ -232,8 +232,9 @@ pub const H100_WARP_SPEC: WarpSpecFacts = WarpSpecFacts::new(
 );
 
 /// What a dependency between two instructions crosses: the input of [`BarrierClass::crossing`],
-/// the one law that picks a barrier (#15 stage 6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// the one law that picks a barrier (#15 stage 6). Ordered narrowest first, so a barrier shared by
+/// several dependencies takes the widest of their crossings (`max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Crossing {
     /// The same warp role on the same SM.
     SameRole,

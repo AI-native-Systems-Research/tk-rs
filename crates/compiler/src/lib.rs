@@ -16,6 +16,8 @@ pub mod emit;
 pub mod sm_assign;
 /// CUDA's opcode lowering: one tape step to one [`scratchy_target_cuda::step::CudaStep`].
 pub mod steps_from_tape;
+/// Stage 6: each lane's synced program, its one-sided arrives and waits derived from the edges.
+pub mod sync_insert;
 /// Stage 5: each SM's tiles coloured onto its lanes of the executor's warp roles, in play order.
 pub mod warp_colour;
 

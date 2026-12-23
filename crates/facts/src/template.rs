@@ -144,12 +144,24 @@ impl Lanes {
             lanes > 0,
             "a template lane exceeds the executor's warp roles or its shared memory"
         );
+        assert!(
+            named_barrier(lanes - 1, WarpRole::ALL[WarpRole::ALL.len() - 1])
+                < machine.named_barriers,
+            "the lanes' roles take more named barriers than a CTA has"
+        );
         Self(lanes)
     }
 
     pub const fn get(self) -> u32 {
         self.0
     }
+}
+
+/// The hardware named barrier (`bar.sync id, threads`) one role of one lane syncs its warps on:
+/// the drain before its release and the broadcast after its acquire (#65). One per lane and role,
+/// past id 0 (`__syncthreads`'); [`Lanes::new`] holds every lane's within the CTA's.
+pub const fn named_barrier(lane: u32, role: WarpRole) -> u32 {
+    1 + lane * WarpRole::ALL.len() as u32 + role.index() as u32
 }
 
 const fn min(a: u32, b: u32) -> u32 {
@@ -177,5 +189,17 @@ mod tests {
     fn b8_runs_two_lanes_to_an_sm_by_its_consumer_warpgroups_and_its_ring() {
         assert_eq!(B8.footprint().smem, 98_304);
         assert_eq!(B8_LANES.get(), 2);
+    }
+
+    #[test]
+    fn each_lane_and_role_takes_its_own_named_barrier_past_syncthreads() {
+        let ids: [u32; 4] = [
+            named_barrier(0, WarpRole::Producer),
+            named_barrier(0, WarpRole::Consumer),
+            named_barrier(1, WarpRole::Producer),
+            named_barrier(1, WarpRole::Consumer),
+        ];
+        assert_eq!(ids, [1, 2, 3, 4]);
+        assert!(ids.iter().all(|&id| id < H100_SXM.named_barriers));
     }
 }
