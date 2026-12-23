@@ -11,6 +11,9 @@
 pub mod canonical;
 /// One model's tapes, lowered per bucket and emitted as `static` tokens: the macro's entry.
 pub mod emit;
+/// Stage 4: a tape's steps as segments, each megakernel segment partitioned into tiles and
+/// assigned to the SMs as per-SM streams.
+pub mod sm_assign;
 /// CUDA's opcode lowering: one tape step to one [`scratchy_target_cuda::step::CudaStep`].
 pub mod steps_from_tape;
 

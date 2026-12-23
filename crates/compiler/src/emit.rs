@@ -152,6 +152,19 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
             path: "::scratchy_target_cuda::weights",
             types: &["CudaWeight"],
         },
+        ModuleRow {
+            alias: "__cp",
+            path: "::scratchy_target_cuda::program",
+            types: &[
+                "Program",
+                "Segment",
+                "MegaSegment",
+                "MegaStep",
+                "Template",
+                "Counter",
+                "Entry",
+            ],
+        },
     ],
     held_by_reference: &[],
 };
@@ -1084,6 +1097,21 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
                 .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m))
         })
         .collect();
+    let programs: Vec<TokenStream> = (model.tapes.iter())
+        .map(|c| {
+            let built = crate::sm_assign::program(&c.steps)
+                .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m));
+            let program = crate::sm_assign::static_program(&built);
+            eprintln!(
+                "[cuda emit] {stem}: m={}: program of {} segments, {} stream entries",
+                c.bucket_m,
+                program.segments.len(),
+                program.entries()
+            );
+            const_tokens(&CUDA_MODULES, &program)
+                .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m))
+        })
+        .collect();
     for c in &model.tapes {
         eprintln!(
             "[cuda emit] {stem}: m={}: {} steps, arena {} bytes",
@@ -1117,6 +1145,12 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
         pub static CUDA_TAPES: &[::scratchy_target_cuda::tape::CudaTape] = {
             #preamble
             &[ #(#tapes),* ]
+        };
+        /// Each tape's megakernel program (#62 §2): its segments and each SM's stream, parallel
+        /// to `CUDA_TAPES`. Every field a constant built at expansion.
+        pub static CUDA_PROGRAMS: &[::scratchy_target_cuda::program::Program] = {
+            #preamble
+            &[ #(#programs),* ]
         };
         /// How the checkpoint fills each weight index the tapes read, parallel to every tape's
         /// `weight_bytes`: what `runtime::load_weights` plays. `None` for an index no step reads.
