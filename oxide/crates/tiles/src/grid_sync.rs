@@ -10,27 +10,9 @@
 
 use cuda_device::ptx_asm;
 
-/// A count a [`GridCounter`] waits for. Counters are never reset, so a target is a position on the
-/// `u32` circle, and [`Target::reached`] is the one comparison of a counter with it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Target(pub u32);
-
-impl Target {
-    /// Whether a counter reading `current` has reached this target: the modular compare, so a
-    /// counter that wrapped past `u32::MAX` still compares right. Sound while no counter runs
-    /// 2^31 or more past a target still waited on. This is the one place the wrap law (#66, #62 §5
-    /// property 5) is stated; a second consumer calls it and never re-derives it.
-    #[inline(always)]
-    pub const fn reached(self, current: u32) -> bool {
-        current.wrapping_sub(self.0) as i32 >= 0
-    }
-
-    /// The target `n` arrivals past this one.
-    #[inline(always)]
-    pub const fn after(self, n: u32) -> Self {
-        Target(self.0.wrapping_add(n))
-    }
-}
+/// A count a [`GridCounter`] waits for, and its modular compare (`Target::reached`): the wrap law
+/// (#66, #62 §5 property 5), declared once in the facts crate the deadlock check reads too.
+pub use scratchy_target_cuda_facts::counter::Target;
 
 /// A grid counter: one `u32` in global memory, shared by every CTA of a co-resident grid.
 #[derive(Clone, Copy)]

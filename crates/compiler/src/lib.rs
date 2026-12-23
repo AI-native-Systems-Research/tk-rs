@@ -9,6 +9,8 @@
 
 /// One decode canonical, planned and lowered.
 pub mod canonical;
+/// Stage 7: the deadlock check, a hard gate: a segment that would hang does not compile.
+pub mod deadlock;
 /// One model's tapes, lowered per bucket and emitted as `static` tokens: the macro's entry.
 pub mod emit;
 /// Stage 4: a tape's steps as segments, each megakernel segment partitioned into tiles and

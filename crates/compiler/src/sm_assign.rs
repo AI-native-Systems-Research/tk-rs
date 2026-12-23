@@ -19,6 +19,8 @@
 //!   in play order: the segment's [`Program`] streams.
 //! - **Sync.** Stage 6 ([`crate::sync_insert`]) derives each lane's arrives and waits from the
 //!   counters and the streams.
+//! - **Deadlock.** Stage 7 ([`crate::deadlock`]) proves the synced segment cannot hang; a
+//!   segment that could is a [`ProgramError`], so the model does not compile.
 //! - **Storage.** Every edge between two steps crosses SMs (a producer's tiles span SMs a
 //!   consumer's tiles read in full), so every value stays in the global arena scratchy's colourer
 //!   laid out; no value is placed in shared memory between steps. Shared memory is paged inside a
@@ -92,6 +94,8 @@ pub enum ProgramError {
     Colour(crate::warp_colour::ColourError),
     /// Stage 6 refused the segment's synced programs.
     Sync(crate::sync_insert::SyncError),
+    /// Stage 7: the segment would deadlock.
+    Deadlock(crate::deadlock::Deadlock),
 }
 
 impl std::fmt::Display for ProgramError {
@@ -107,6 +111,7 @@ impl std::fmt::Display for ProgramError {
             }
             Self::Colour(e) => write!(f, "the warp colouring refused: {e}"),
             Self::Sync(e) => write!(f, "the sync insertion refused: {e}"),
+            Self::Deadlock(e) => write!(f, "the deadlock check refused: {e}"),
         }
     }
 }
@@ -226,6 +231,7 @@ fn mega(
     }
     mega.streams = crate::warp_colour::colour(&mega).map_err(ProgramError::Colour)?;
     mega.lanes = crate::sync_insert::insert(&mega).map_err(ProgramError::Sync)?;
+    crate::deadlock::check(&mega).map_err(ProgramError::Deadlock)?;
     Ok(mega)
 }
 
