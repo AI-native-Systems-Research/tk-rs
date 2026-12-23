@@ -185,9 +185,10 @@ pub(crate) struct CudaServingWorker {
 
 // SAFETY: the worker holds raw CUDA handles (the tape player's stream, its graphs and device
 // pointers), which are not tied to the thread that made them (a graph is captured in
-// `ThreadLocal` mode at construction, and launched on any thread after): the CUDA runtime's primary context is per process,
-// and device 0 is current by default on every thread. The engine uses a worker from one thread at
-// a time (`Worker: Send`, not `Sync`), the same reasoning as metal's `MetalWorker`.
+// `ThreadLocal` mode at construction, and launched on any thread after): device 0's primary
+// context is per process, and every runtime call binds it to the calling thread first (`Bound`).
+// The engine uses a worker from one thread at a time (`Worker: Send`, not `Sync`), the same
+// reasoning as metal's `MetalWorker`.
 unsafe impl Send for CudaServingWorker {}
 
 fn exec(e: impl std::fmt::Display) -> ExecutorError {
@@ -513,7 +514,9 @@ impl Worker for CudaServingWorker {
     }
 
     fn determine_available_memory(&mut self) -> ExecutorResult<usize> {
-        let (free, _total) = self.device()?.mem_info().map_err(init)?;
+        let device = self.device()?;
+        let bound = device.bind().map_err(init)?;
+        let (free, _total) = device.mem_info(&bound).map_err(init)?;
         Ok(free)
     }
 
