@@ -16,3 +16,5 @@ pub mod machine;
 /// Each template's tile shape: what the partition pass counts tiles by and the template's const
 /// generics are written from.
 pub mod template;
+/// A TMA tensor map's geometry: what the kernel tier's maps and the runtime's maps are encoded by.
+pub mod tma;
