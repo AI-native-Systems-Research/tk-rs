@@ -9,6 +9,7 @@ default-members = ["crates/cli"]
 # `oxide/` is the kernel tier over cuda-oxide: its own workspace, on cuda-oxide's toolchain.
 exclude = ["oxide"]
 members = [
+    "crates/facts",
     "crates/cuda",
     "crates/compiler",
     "crates/worker",

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 fp8=scratchy-quantizations/fp8-dynamic-per-channel
 # One model, the 27B under the one preset CUDA builds; the other two expand in the tape tests.
 cargo clippy "$@" --workspace --all-targets --features scratchy-models/qwen3.8-27b-text-only,$fp8 -- -D warnings
-cargo test "$@" -p scratchy-target-cuda -p scratchy-target-cuda-compiler
+cargo test "$@" -p scratchy-target-cuda-facts -p scratchy-target-cuda -p scratchy-target-cuda-compiler
 # The worker links the models crate, so its tests name a model, through the CLI's aliases.
 cargo test "$@" -p scratchy-target-cuda-worker -p scratchy-target-cuda-cli \
   --features model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel

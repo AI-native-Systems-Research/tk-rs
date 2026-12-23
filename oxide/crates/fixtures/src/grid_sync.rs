@@ -23,12 +23,13 @@ use cuda_device::{
     cooperative_launch, cuda_module, kernel, launch_bounds, launch_contract, ptx_asm, thread,
 };
 
+use scratchy_target_cuda_facts::machine::H100_SXM;
 use scratchy_target_cuda_tiles::grid_sync::{GridCounter, Target};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// The H100 SXM's SMs: one CTA each.
-const SMS: u32 = 132;
+/// The H100 SXM's SMs (`machine::H100_SXM`'s): one CTA each.
+const SMS: u32 = H100_SXM.sms;
 /// Threads per CTA.
 const BLOCK: u32 = 128;
 /// A slot's payload: 16 KiB of `u32`, `PER` words a thread.

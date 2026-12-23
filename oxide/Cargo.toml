@@ -17,3 +17,6 @@ cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a
 cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
 cuda-host = { git = "https://github.com/NVIDIA/cuda-rust", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
 scratchy-target-cuda-tiles = { path = "crates/tiles" }
+# The declared facts (the machine, each template's tile shape), in the root workspace's `crates/`:
+# the one source the host passes read too. `no_std`, no dependency.
+scratchy-target-cuda-facts = { path = "../crates/facts" }

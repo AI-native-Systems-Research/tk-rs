@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+scratchy-target-cuda-facts.workspace = true
 cuda-core.workspace = true
 cuda-device.workspace = true
 cuda-host.workspace = true

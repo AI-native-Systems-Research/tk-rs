@@ -11,16 +11,18 @@
 
 use core::marker::PhantomData;
 
+use scratchy_target_cuda_facts::machine::H100_SXM;
+
 use crate::group::{Warpgroup, warpid};
 use crate::ring::{BLOCK_ALIGN, PhaseBits, Ring};
 use crate::st::Shared;
 use crate::sync::{self, WARP};
 
 /// `kittens::MAX_SHARED_MEMORY` for sm_90 (TK/common/util.cuh): the shared memory a block may ask
-/// for, a declared target fact.
-pub const MAX_SHARED_MEMORY: u32 = 227 * 1024;
-/// The H100's register file: 64K 32-bit registers an SM, a declared target fact.
-pub const REGISTER_FILE: u32 = 64 * 1024;
+/// for, the declared machine's (`machine::H100_SXM`).
+pub const MAX_SHARED_MEMORY: u32 = H100_SXM.smem_per_block;
+/// The H100's register file: 64K 32-bit registers an SM, the declared machine's.
+pub const REGISTER_FILE: u32 = H100_SXM.regs_per_sm;
 
 /// A kernel's warps: `CONSUMER_WARPS` consumers (warps `0 ..`), then `PRODUCER_WARPS` producers,
 /// one block an SM; after setup the producers run at `PRODUCER_REGS` registers a thread

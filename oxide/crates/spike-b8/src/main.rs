@@ -15,6 +15,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig2D};
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
 use cuda_device::{cuda_module, kernel, launch_bounds, launch_contract, thread};
 
+use scratchy_target_cuda_facts::template::B8;
 use scratchy_target_cuda_tiles::dtype::{Bf16, Fp8e4m3};
 use scratchy_target_cuda_tiles::gl::Gl;
 use scratchy_target_cuda_tiles::ring::Ring;
@@ -24,10 +25,11 @@ use scratchy_target_cuda_tiles::tma::TensorMap;
 
 /// B8's instance (`tc_b8`), every constant a parameter of its types: a CTA's 64 weight rows by one
 /// 256-wide K step (`W`), the 32 activation rows WGMMA's n32 reads (`X`), a ring of 4 stages with
-/// TK's 1,024 bytes of slack, and two warpgroups (consumer, producer).
-type W = StFp8e4m3<64, 256>;
-type X = StFp8e4m3<32, 256>;
-type B8Ring = Ring<4, 1024, W, X>;
+/// TK's 1,024 bytes of slack, and two warpgroups (consumer, producer). The shape is
+/// `template::B8`'s, which the partition pass counts B8's tiles by.
+type W = StFp8e4m3<{ B8.rows }, { B8.k_step }>;
+type X = StFp8e4m3<{ B8.act_rows }, { B8.k_step }>;
+type B8Ring = Ring<{ B8.stages }, 1024, W, X>;
 /// B8's `gl`s: e4m3 `[1, depth, rows, k]`, their maps along axis 2 (TK's default for a tile).
 type Fp8Gl = Gl<Fp8e4m3, 1, -1, -1, -1>;
 const THREADS: u32 = 2 * WARPGROUP;
