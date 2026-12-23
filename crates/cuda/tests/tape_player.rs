@@ -224,7 +224,12 @@ fn the_worker_allocates_once_and_no_forward_allocates() {
             )
             .expect("forward");
         if i == 0 {
-            free_after_first = Some(device.mem_info().expect("cudaMemGetInfo").0);
+            free_after_first = Some(
+                device
+                    .mem_info(&device.bind().expect("bind"))
+                    .expect("cudaMemGetInfo")
+                    .0,
+            );
         }
         match &firsts[bucket] {
             Some(first) => identical &= *first == y2,
@@ -232,7 +237,10 @@ fn the_worker_allocates_once_and_no_forward_allocates() {
         }
     }
     let free_after_first = free_after_first.expect("forward 1 ran");
-    let free_after_last = device.mem_info().expect("cudaMemGetInfo").0;
+    let free_after_last = device
+        .mem_info(&device.bind().expect("bind"))
+        .expect("cudaMemGetInfo")
+        .0;
     let during = device.allocations() - at_forwards;
     eprintln!(
         "five forwards (256, 128, 256, 128, 256): allocations={during} (expect 0) \
@@ -246,6 +254,67 @@ fn the_worker_allocates_once_and_no_forward_allocates() {
         "device free memory moved"
     );
     assert!(identical, "a bucket's result changed between forwards");
+}
+
+/// A worker moved to another thread: what the serving worker's `Send` allows (one thread at a
+/// time), with its reasoning (`crates/worker/src/serving.rs`).
+struct Moved<T>(T);
+
+// SAFETY: the worker is used from one thread at a time: the scope below hands it to the second
+// thread and takes it back when that thread joins.
+unsafe impl<T> Send for Moved<T> {}
+
+/// The opening thread's worker, driven on a second thread that starts with no context current,
+/// and a worker built, driven and dropped there: both give the opening thread's bits, result and
+/// arena alike, and the first still plays after it comes back.
+#[test]
+fn a_worker_on_another_thread_gives_the_same_bits() {
+    let device = h100();
+    let w = weights();
+    let x = input(256);
+    let table = [
+        DeviceBuffer::empty(),
+        DeviceBuffer::upload(&device, &w.w1).expect("upload W1"),
+        DeviceBuffer::upload(&device, &w.w2).expect("upload W2"),
+    ];
+    let worker = CudaWorker::new(&device, &TWO_GEMM_BUCKETS, &table, None, None).expect("worker");
+    let play = |worker: &mut CudaWorker<'_>| {
+        let mut y2 = vec![0u16; 256 * H];
+        worker
+            .forward(1, Input::Hidden(&x), &[], None, None, &mut y2)
+            .expect("forward");
+        (y2, read(worker, colour(&TWO_GEMM_M256, 1)))
+    };
+    let mut moved = Moved(worker);
+    let first = play(&mut moved.0);
+    let (_device, mut moved, driven, built) = std::thread::scope(|s| {
+        s.spawn(|| {
+            let (device, mut moved) = (device, moved);
+            let driven = play(&mut moved.0);
+            let table = [
+                DeviceBuffer::empty(),
+                DeviceBuffer::upload(&device, &w.w1).expect("upload W1 on the second thread"),
+                DeviceBuffer::upload(&device, &w.w2).expect("upload W2 on the second thread"),
+            ];
+            let mut own = CudaWorker::new(&device, &TWO_GEMM_BUCKETS, &table, None, None)
+                .expect("a worker built on the second thread");
+            let built = play(&mut own);
+            (device.mem_info(&device.bind().expect("bind on the second thread")))
+                .expect("cudaMemGetInfo on the second thread");
+            drop(own);
+            (device, moved, driven, built)
+        })
+        .join()
+        .expect("the second thread")
+    });
+    let again = play(&mut moved.0);
+    let same = [&driven, &built, &again].iter().all(|&got| *got == first);
+    eprintln!(
+        "on a second thread: the opening thread's worker and one built there give its bits \
+         (result and y1), and it plays after: {same} {}",
+        verdict(same)
+    );
+    assert!(same, "a worker on another thread gave other bits");
 }
 
 /// `y3` is written over `y1`'s colour and is right; `y2` is the two-GEMM chain's result.
@@ -530,7 +599,12 @@ fn the_mlp_worker_allocates_once_and_no_forward_allocates() {
             )
             .expect("forward");
         if i == 0 {
-            free_after_first = Some(device.mem_info().expect("cudaMemGetInfo").0);
+            free_after_first = Some(
+                device
+                    .mem_info(&device.bind().expect("bind"))
+                    .expect("cudaMemGetInfo")
+                    .0,
+            );
         }
         match &firsts[bucket] {
             Some(first) => identical &= *first == y,
@@ -538,7 +612,10 @@ fn the_mlp_worker_allocates_once_and_no_forward_allocates() {
         }
     }
     let free_after_first = free_after_first.expect("forward 1 ran");
-    let free_after_last = device.mem_info().expect("cudaMemGetInfo").0;
+    let free_after_last = device
+        .mem_info(&device.bind().expect("bind"))
+        .expect("cudaMemGetInfo")
+        .0;
     let during = device.allocations() - at_forwards;
     eprintln!(
         "mlp five forwards (256, 128, 256, 128, 256): allocations={during} (expect 0) \
@@ -771,7 +848,12 @@ fn the_attention_gate_worker_allocates_once_and_no_forward_allocates() {
             )
             .expect("forward");
         if i == 0 {
-            free_after_first = Some(device.mem_info().expect("cudaMemGetInfo").0);
+            free_after_first = Some(
+                device
+                    .mem_info(&device.bind().expect("bind"))
+                    .expect("cudaMemGetInfo")
+                    .0,
+            );
         }
         match &firsts[bucket] {
             Some(first) => identical &= *first == y,
@@ -779,7 +861,10 @@ fn the_attention_gate_worker_allocates_once_and_no_forward_allocates() {
         }
     }
     let free_after_first = free_after_first.expect("forward 1 ran");
-    let free_after_last = device.mem_info().expect("cudaMemGetInfo").0;
+    let free_after_last = device
+        .mem_info(&device.bind().expect("bind"))
+        .expect("cudaMemGetInfo")
+        .0;
     let during = device.allocations() - at_forwards;
     eprintln!(
         "attention gate five forwards (256, 128, 256, 128, 256): allocations={during} (expect 0) \
@@ -1494,7 +1579,12 @@ fn the_attention_layer_worker_allocates_once_and_no_forward_allocates() {
             )
             .expect("forward");
         if i == 0 {
-            free_after_first = Some(device.mem_info().expect("cudaMemGetInfo").0);
+            free_after_first = Some(
+                device
+                    .mem_info(&device.bind().expect("bind"))
+                    .expect("cudaMemGetInfo")
+                    .0,
+            );
         }
         match &firsts[bucket] {
             Some(first) => identical &= *first == y,
@@ -1502,7 +1592,10 @@ fn the_attention_layer_worker_allocates_once_and_no_forward_allocates() {
         }
     }
     let free_after_first = free_after_first.expect("forward 1 ran");
-    let free_after_last = device.mem_info().expect("cudaMemGetInfo").0;
+    let free_after_last = device
+        .mem_info(&device.bind().expect("bind"))
+        .expect("cudaMemGetInfo")
+        .0;
     let during = device.allocations() - at_forwards;
     eprintln!(
         "attention layer five forwards (256, 128, 256, 128, 256): allocations={during} (expect 0) \
@@ -2397,7 +2490,12 @@ fn the_gdn_layer_worker_allocates_once_and_no_forward_allocates() {
             )
             .expect("forward");
         if i == 0 {
-            free_after_first = Some(device.mem_info().expect("cudaMemGetInfo").0);
+            free_after_first = Some(
+                device
+                    .mem_info(&device.bind().expect("bind"))
+                    .expect("cudaMemGetInfo")
+                    .0,
+            );
         }
         if fresh {
             match &firsts[bucket] {
@@ -2407,7 +2505,10 @@ fn the_gdn_layer_worker_allocates_once_and_no_forward_allocates() {
         }
     }
     let free_after_first = free_after_first.expect("forward 1 ran");
-    let free_after_last = device.mem_info().expect("cudaMemGetInfo").0;
+    let free_after_last = device
+        .mem_info(&device.bind().expect("bind"))
+        .expect("cudaMemGetInfo")
+        .0;
     let during = device.allocations() - at_forwards;
     eprintln!(
         "gdn layer five forwards (256, 128, 256, 128, 256): allocations={during} (expect 0) \

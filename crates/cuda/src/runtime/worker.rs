@@ -29,11 +29,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use cuda_core::sys::{self, CUdeviceptr};
-use cuda_core::{CudaStream, DriverError, IntoResult, memory};
+use cuda_core::{CudaContext, CudaStream, DriverError, IntoResult, sys};
 
 use super::buffer::DeviceBuffer;
-use super::device::{CudaDevice, bind};
+use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
@@ -501,23 +500,30 @@ impl fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-/// A non-blocking stream of the device's primary context. `.0` is its handle as the launchers take
-/// it, their `cudaStream_t` (a `CUstream` is the same handle): every launch on it, cudart's
-/// included, captures into the same graph.
-struct Stream(*mut c_void, Arc<CudaStream>);
+/// A non-blocking stream of the device's primary context. Nothing is enqueued on it, nor waited
+/// for, but through [`Self::bind`]'s [`Queue`].
+struct Stream(Arc<CudaStream>);
 
 impl Stream {
-    fn new(device: &CudaDevice) -> Result<Self, CudaError> {
-        let stream = check(device.context().new_stream(), "cuStreamCreate")?;
-        Ok(Self(stream.cu_stream().cast(), stream))
+    fn new(bound: &Bound<'_>) -> Result<Self, CudaError> {
+        check(bound.context().new_stream(), "cuStreamCreate").map(Self)
     }
 
     /// Make the stream's context current on this thread: the first call of every entry point
     /// that enqueues work, since a driver call needs it and cudart's launchers find it there.
-    fn bind(&self) -> Result<(), CudaError> {
-        bind(self.1.context())
+    fn bind(&self) -> Result<Queue<'_>, CudaError> {
+        let bound = Bound::bind(self.0.context())?;
+        Ok(Queue(self.0.cu_stream().cast(), &self.0, bound))
     }
+}
 
+/// The worker's stream on a thread its context is current on: `.2` is the [`Bound`] that proves
+/// it, and every enqueue (a copy, a launch, a graph's capture or replay) and the wait goes through
+/// one. `.0` is the stream's handle as the launchers take it, their `cudaStream_t` (a `CUstream` is
+/// the same handle): every launch on it, cudart's included, captures into the same graph.
+struct Queue<'s>(*mut c_void, &'s CudaStream, Bound<'s>);
+
+impl Queue<'_> {
     /// Wait for everything enqueued on the stream.
     fn synchronize(&self) -> Result<(), CudaError> {
         check(self.1.synchronize(), "cuStreamSynchronize")
@@ -528,15 +534,15 @@ impl Stream {
     /// # Safety
     ///
     /// `dst` must hold `bytes` device bytes and `src` `bytes` host bytes until the stream has
-    /// drained, and the stream's context must be current ([`Self::bind`]).
+    /// drained.
     unsafe fn to_device(
         &self,
         dst: *mut c_void,
         src: *const c_void,
         bytes: usize,
     ) -> Result<(), DriverError> {
-        // SAFETY: the caller's.
-        unsafe { memory::memcpy_htod_async(dst as CUdeviceptr, src, bytes, self.1.cu_stream()) }
+        // SAFETY: the caller's; the stream is the bound context's.
+        unsafe { self.2.to_device(self.1.cu_stream(), dst, src, bytes) }
     }
 
     /// Enqueue a copy of `bytes` device bytes at `src` to the host at `dst`.
@@ -550,24 +556,32 @@ impl Stream {
         src: *const c_void,
         bytes: usize,
     ) -> Result<(), DriverError> {
-        // SAFETY: the caller's.
-        unsafe { memory::memcpy_dtoh_async(dst, src as CUdeviceptr, bytes, self.1.cu_stream()) }
+        // SAFETY: the caller's; the stream is the bound context's.
+        unsafe { self.2.to_host(self.1.cu_stream(), dst, src, bytes) }
     }
 }
 
 /// One bucket's tape as a CUDA Graph: the play loop's launches, recorded once at construction
 /// ([`CudaWorker::capture`]) and replayed by every forward with one `cuGraphLaunch`. Each
 /// recorded launch holds its argument struct by value, its TMA tensor maps included, so a replay
-/// encodes nothing and calls no launcher.
-struct Graph(sys::CUgraphExec);
+/// encodes nothing and calls no launcher. `.1` is the context it was instantiated in.
+struct Graph(sys::CUgraphExec, Arc<CudaContext>);
 
 impl Drop for Graph {
+    /// Binds the context here, as `DeviceBuffer`'s drop does and for its reason: `drop` takes no
+    /// [`Bound`]. A failure cannot be reported from a destructor: a failed bind is recorded
+    /// in the context (whose next bind returns it), a failed destroy dropped.
     fn drop(&mut self) {
-        // SAFETY: the exec came from cuGraphInstantiateWithFlags and is destroyed once; no
-        // replay is in flight, since every forward ends in its own stream sync (`forward_as`),
-        // not because the stream's drop (which runs after this one) syncs. A failure cannot be
-        // reported from a destructor.
-        let _ = unsafe { sys::cuGraphExecDestroy(self.0) };
+        match Bound::current(&self.1) {
+            // SAFETY: the exec came from cuGraphInstantiateWithFlags in this context, now current,
+            // and is destroyed once; no replay is in flight, since every forward ends in its own
+            // stream sync (`forward_as`), not because the stream's drop (which runs after this
+            // one) syncs.
+            Ok(_bound) => {
+                let _ = unsafe { sys::cuGraphExecDestroy(self.0) };
+            }
+            Err(e) => self.1.record_err::<()>(Err(e)),
+        }
     }
 }
 
@@ -954,11 +968,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 (key, rows)
             })
             .collect();
-        let stream = Stream::new(device).map_err(WorkerError::Cuda)?;
-        let arena = DeviceBuffer::alloc(device, arena_bytes).map_err(WorkerError::Cuda)?;
+        let bound = device.bind().map_err(WorkerError::Cuda)?;
+        let stream = Stream::new(&bound).map_err(WorkerError::Cuda)?;
+        let arena = DeviceBuffer::alloc(device, &bound, arena_bytes).map_err(WorkerError::Cuda)?;
         let kv = match pool {
             Some((kv, layout, per_layer, bytes)) => {
-                let buffer = DeviceBuffer::alloc(device, bytes).map_err(WorkerError::Cuda)?;
+                let buffer =
+                    DeviceBuffer::alloc(device, &bound, bytes).map_err(WorkerError::Cuda)?;
                 let slots = (tapes.iter())
                     .filter(|t| t.kv.is_some())
                     .map(|t| t.bucket_m);
@@ -975,7 +991,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         };
         let gdn = match gdn_layout {
             Some((layout, layers, offsets, bytes)) => Some(GdnPool {
-                buffer: DeviceBuffer::alloc(device, bytes).map_err(WorkerError::Cuda)?,
+                buffer: DeviceBuffer::alloc(device, &bound, bytes).map_err(WorkerError::Cuda)?,
                 layout,
                 layers,
                 offsets,
@@ -990,18 +1006,19 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     .collect();
                 Some(Greedy {
                     iota: DeviceBuffer::upload_bytes(device, &iota).map_err(WorkerError::Cuda)?,
-                    token: DeviceBuffer::alloc(device, 256).map_err(WorkerError::Cuda)?,
+                    token: DeviceBuffer::alloc(device, &bound, 256).map_err(WorkerError::Cuda)?,
                 })
             }
             false => None,
         };
+        let queue = stream.bind().map_err(WorkerError::Cuda)?;
         let graphs = (tapes.iter().enumerate())
             .map(|(bucket, tape)| {
                 if tape.steps.iter().any(|s| not_launched(s).is_some()) {
                     return Ok(None);
                 }
                 Self::capture(
-                    &stream,
+                    &queue,
                     &arena,
                     weights.as_ref(),
                     (kv.as_ref(), gdn.as_ref(), greedy.as_ref()),
@@ -1070,7 +1087,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 std::mem::size_of_val(ssm),
             ),
         ];
-        self.stream.bind().map_err(ForwardError::Cuda)?;
+        let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
         let mut copied = Ok(());
         for (dst, src, bytes) in copies {
             // SAFETY: the layer and slot lie inside the pool, `dst` holds exactly one slot's
@@ -1078,13 +1095,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // below has returned.
             copied = copied.and_then(|()| {
                 check(
-                    unsafe { self.stream.to_host(dst, src, bytes) },
+                    unsafe { stream.to_host(dst, src, bytes) },
                     "cuMemcpyDtoHAsync(GDN state)",
                 )
                 .map_err(ForwardError::Cuda)
             });
         }
-        let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
+        let drained = stream.synchronize().map_err(ForwardError::Cuda);
         copied.and(drained)
     }
 
@@ -1370,9 +1387,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             (Some(span), Some(pool)) => Some((span, &pool.sequence_host)),
             _ => None,
         };
-        self.stream.bind().map_err(ForwardError::Cuda)?;
+        let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
         let enqueued = Self::enqueue(
-            &self.stream,
+            &stream,
             &self.arena,
             self.weights.as_ref(),
             (self.kv.as_ref(), self.gdn.as_ref(), self.greedy.as_ref()),
@@ -1385,7 +1402,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             },
             out,
         );
-        let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
+        let drained = stream.synchronize().map_err(ForwardError::Cuda);
         enqueued.and(drained)
     }
 
@@ -1410,12 +1427,12 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 arena_bytes: self.arena.bytes(),
             });
         }
+        let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
         // SAFETY: the span lies inside the arena, `out` holds exactly its bytes, and `out` stays
         // borrowed until the stream wait below has returned.
-        self.stream.bind().map_err(ForwardError::Cuda)?;
         let copied = check(
             unsafe {
-                self.stream.to_host(
+                stream.to_host(
                     out.as_mut_ptr().cast(),
                     self.slot(span.offset),
                     std::mem::size_of_val(out),
@@ -1424,7 +1441,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             "cuMemcpyDtoHAsync",
         )
         .map_err(ForwardError::Cuda);
-        let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
+        let drained = stream.synchronize().map_err(ForwardError::Cuda);
         copied.and(drained)
     }
 
@@ -1460,18 +1477,15 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             .buffer
             .ptr()
             .wrapping_byte_add(at * KV_ELEM_BYTES as usize);
+        let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
         // SAFETY: the layer and block lie inside the pool, `out` holds exactly one block's bytes,
         // and `out` stays borrowed until the stream wait below has returned.
-        self.stream.bind().map_err(ForwardError::Cuda)?;
         let copied = check(
-            unsafe {
-                self.stream
-                    .to_host(out.as_mut_ptr().cast(), src, std::mem::size_of_val(out))
-            },
+            unsafe { stream.to_host(out.as_mut_ptr().cast(), src, std::mem::size_of_val(out)) },
             "cuMemcpyDtoHAsync(KV block)",
         )
         .map_err(ForwardError::Cuda);
-        let drained = self.stream.synchronize().map_err(ForwardError::Cuda);
+        let drained = stream.synchronize().map_err(ForwardError::Cuda);
         copied.and(drained)
     }
 
@@ -1483,14 +1497,14 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// refuses its step's shape ends the capture and is [`WorkerError::Launch`]; that error is the
     /// one returned, and `cuStreamEndCapture`'s (the capture it invalidated) is dropped.
     fn capture(
-        stream: &Stream,
+        stream: &Queue<'_>,
         arena: &DeviceBuffer,
         weights: &[DeviceBuffer],
         (kv, gdn, greedy): (Option<&KvPool>, Option<&GdnPool>, Option<&Greedy>),
         (bucket, tape): (usize, &CudaTape),
     ) -> Result<Graph, WorkerError> {
         // SAFETY: the stream is live and idle (nothing was enqueued on it yet), and its context is
-        // current (`build` bound it).
+        // current (`stream`'s `Bound`).
         check(
             unsafe {
                 (stream.1).begin_capture(
@@ -1519,7 +1533,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) }.result(),
                     "cuGraphInstantiateWithFlags",
                 )
-                .map(|()| Graph(exec))
+                .map(|()| Graph(exec, stream.2.context().clone()))
                 .map_err(WorkerError::Cuda)
             });
         if let Some(graph) = graph {
@@ -1533,7 +1547,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// row into the worker's token buffer (W7): the same launches in the graph and launched one by
     /// one. An argmax refusal is reported at step `steps.len()`, one past the tape's last.
     fn play_greedy(
-        stream: &Stream,
+        stream: &Queue<'_>,
         arena: &DeviceBuffer,
         weights: &[DeviceBuffer],
         pools: (Option<&KvPool>, Option<&GdnPool>),
@@ -1563,7 +1577,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// fixed device addresses (the arena's spans, the weights, the pools' bases) and each step's
     /// constant shape, so the recording is the forward's for every input.
     fn play(
-        stream: &Stream,
+        stream: &Queue<'_>,
         arena: &DeviceBuffer,
         weights: &[DeviceBuffer],
         (kv, gdn): (Option<&KvPool>, Option<&GdnPool>),
@@ -2664,7 +2678,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// bytes), the KV regions when it has a KV cache, the bucket's graph (every launch) and the
     /// result copy. The caller drains the stream whatever this returns.
     fn enqueue(
-        stream: &Stream,
+        stream: &Queue<'_>,
         arena: &DeviceBuffer,
         weights: &[DeviceBuffer],
         (kv, gdn, greedy): (Option<&KvPool>, Option<&GdnPool>, Option<&Greedy>),
@@ -2831,7 +2845,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         quant: Option<ArenaOffset>,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let RmsNormBf16 {
             gain,
@@ -2872,7 +2886,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         pool: &GdnPool,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let Some(bundle) = g.bundle_layout() else {
             return Err(KernelError::GdnDecodeShape {
@@ -2934,7 +2948,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         pool: &GdnPool,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         // `validate` checked that the step's geometry is the tape's and its scratch and bundle
         // sizes fit u64 (`extents`), and `new` that the tape's geometry is the pool's; were one
@@ -3019,7 +3033,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     fn expert_sort(
         s: &ExpertSortBf16,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         // `validate` checked the step's layout fits u64 (`extents`); were it to overflow, the
         // sort refuses its shape and nothing launches.
@@ -3056,7 +3070,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     fn expert_sort_fp8(
         s: &ExpertSortBf16,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let refused = KernelError::MoeShape {
             kernel: "moe_sort_fp8",
@@ -3148,7 +3162,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         t: &ExpertGateUpGemmFp8,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let g = t.gate;
         let refused = || KernelError::MoeShape {
@@ -3199,7 +3213,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         g: &ExpertGemmBf16,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let (n, k) = g.n_k();
         if let Some((a, rows, k)) = CudaStep::ExpertGemm(*g).fp8_expert_rows() {
@@ -3269,7 +3283,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         partials: *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let GemmBf16 { a, m, n, k, .. } = t.fold.gate;
         let up_at = (u64::from(m) * u64::from(n) * 4).next_multiple_of(CUDA_ARENA_ALIGN) as usize;
@@ -3311,7 +3325,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         g: &ExpertGemvBf16,
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let (n, k) = g.n_k();
         let refused = KernelError::MoeShape {
@@ -3358,7 +3372,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         partials: *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let g = t.fold.gate;
         let (n, k) = g.n_k();
@@ -3418,7 +3432,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         partials: *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let (n, k) = g.n_k();
         let splits = split.splits;
@@ -3482,7 +3496,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         slot: impl Fn(ArenaOffset) -> *mut c_void,
         partials: *mut c_void,
         weights: &[DeviceBuffer],
-        stream: &Stream,
+        stream: &Queue<'_>,
     ) -> Result<(), KernelError> {
         let (n, k) = g.gate.n_k();
         let pairs = g.gate.m.saturating_mul(g.gate.top_k);

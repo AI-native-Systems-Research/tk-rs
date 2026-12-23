@@ -23,7 +23,7 @@ use std::fmt;
 use cuda_core::DriverError;
 
 pub use buffer::DeviceBuffer;
-pub use device::{CudaDevice, DeviceError};
+pub use device::{Bound, CudaDevice, DeviceError};
 pub use loader::load_weights;
 pub use worker::{
     CudaWorker, ForwardError, GdnPoolConfig, GdnSequence, Input, KvHalf, KvPoolConfig, KvSequence,
