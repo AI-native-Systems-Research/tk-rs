@@ -1,0 +1,10 @@
+[package]
+name = "scratchy-target-cuda-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scratchy-target-cuda-facts.workspace = true
+cuda-device.workspace = true
+scratchy-target-cuda-tiles.workspace = true

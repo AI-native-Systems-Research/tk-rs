@@ -20,6 +20,10 @@ description = "NVIDIA CUDA backend for scratchy: the per-opcode ABI as declared 
 #            H100 run is its only gate.
 #            The runtime is on `cuda-core`, whose bindings need a CUDA 13+ toolkit's `cuda.h` and
 #            libclang at build time, and load `libcuda` at run time.
+#            It also builds the megakernel's executor (`oxide/crates/executor`, #67) with `cargo
+#            oxide build` and ptxas into `executor.cubin`, embedded and loaded at boot: the oxide
+#            toolchain (`scripts/oxide-setup.sh`) must be installed. Transitional: the cutover
+#            deletes nvcc and the `.cu` kernels, leaving cargo-oxide and ptxas.
 [features]
 nvcc = ["dep:cuda-core"]
 
@@ -172,6 +176,12 @@ required-features = ["nvcc"]
 # hide `attention`'s verdict. Not built without `nvcc`.
 [[test]]
 name = "attention_fp8kv"
+required-features = ["nvcc"]
+
+# The megakernel's executor (#67) on the GPU: B8 programs the compiler builds, played over all 132
+# SMs, against today's B8 launch bit for bit, and the template ABI's near-miss.
+[[test]]
+name = "executor"
 required-features = ["nvcc"]
 
 # The tape player on the GPU: GEMM chains through the arena against a CPU reference.

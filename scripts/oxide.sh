@@ -26,6 +26,7 @@ run env sh -c 'nvidia-smi --query-gpu=name,driver_version --format=csv; nvcc --v
 gpu_clean "pod start" || stop "GPU busy at pod start"
 clone_at "$SHA"
 cd /root/pr || stop "no checkout"
+oxide_setup /root/pr
 run oxide-build timeout 3600 scripts/oxide-build.sh || stop "oxide build"
 grep -E 'registers|spill' /logs/oxide-build.log | sort | uniq -c > /results/ptxas.txt
 cp oxide/*.ptx /results/

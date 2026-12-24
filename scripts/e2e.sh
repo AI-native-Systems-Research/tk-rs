@@ -100,6 +100,7 @@ ckpt_setup
 clone_then "git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" "$SHA_A" "$SHA_B"
 [ "$(git -C /root/a rev-parse HEAD)" = $SHA_A ] && [ "$(git -C /root/b rev-parse HEAD)" = $SHA_B ] || stop "worktree SHAs"
 cp /root/b/scripts/testdata/prompts.txt /work/prompts.txt 2>/dev/null; [ -s /work/prompts.txt ] || stop "no e2e prompts file at B"
+oxide_setup /root/a /root/b
 # Each side's `cuda` CLI.
 for side in a b; do
   cd /root/$side

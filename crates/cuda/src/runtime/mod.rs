@@ -15,6 +15,7 @@
 
 mod buffer;
 mod device;
+mod executor;
 mod loader;
 mod worker;
 
@@ -24,6 +25,7 @@ use cuda_core::DriverError;
 
 pub use buffer::DeviceBuffer;
 pub use device::{Bound, CudaDevice, DeviceError};
+pub use executor::{DeviceSegment, Entry, Executor, Operands, UploadError};
 pub use loader::load_weights;
 pub use worker::{
     CudaWorker, ForwardError, GdnPoolConfig, GdnSequence, Input, KvHalf, KvPoolConfig, KvSequence,

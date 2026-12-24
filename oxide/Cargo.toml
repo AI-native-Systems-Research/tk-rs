@@ -2,7 +2,7 @@
 # toolchain cuda-oxide pins, apart from the root workspace (whose `Cargo.toml` excludes it).
 [workspace]
 resolver = "2"
-members = ["crates/tiles", "crates/spike-b8", "crates/fixtures"]
+members = ["crates/tiles", "crates/spike-b8", "crates/fixtures", "crates/executor"]
 
 [workspace.package]
 version = "0.1.0"

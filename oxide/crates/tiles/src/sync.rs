@@ -46,6 +46,23 @@ pub unsafe fn wait(bar: u32, phase: u32) {
     };
 }
 
+/// `try_wait(bar, phase)`: one `mbarrier.try_wait.parity` (which may suspend for a time the
+/// hardware bounds); whether phase `phase` completed.
+#[inline(always)]
+pub unsafe fn try_wait(bar: u32, phase: u32) -> bool {
+    let success: u32;
+    unsafe {
+        ptx_asm!(
+            "{\n.reg .pred P1; \nmbarrier.try_wait.parity.shared::cta.b64 P1, [%1], %2; \nselp.b32 %0, 1, 0, P1; \n}\n",
+            out("=r") success,
+            in("r") bar,
+            in("r") phase,
+            clobber("memory"),
+        )
+    };
+    success != 0
+}
+
 /// `warpgroup::sync(ID)`: `bar.sync ID, 128` (one warpgroup). TK passes the thread count as an
 /// immediate (`"n"(GROUP_THREADS)`), so the string spells `WARPGROUP`, checked here.
 #[inline(always)]

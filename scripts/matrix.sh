@@ -108,6 +108,7 @@ matrix_key "$gpu" "$tok" > /logs/key.json
 
 # ── build SHA (side B) and, with BASE, BASE (side A) in a second worktree ─
 clone_at "$SHA" "$BASE"
+oxide_setup /root/pr ${BASE:+/root/base}
 SIDES="b:/root/pr"; [ -n "$BASE" ] && SIDES="a:/root/base $SIDES"
 for s in $SIDES; do
   side=${s%%:*}; cd ${s#*:} || stop "no checkout at side $side"

@@ -29,6 +29,8 @@
 //! The pass matches ops, never a model or a shape: a step is a megakernel step by its opcode alone
 //! ([`template_of`]), and every rule above is a function of the step's extents.
 
+use scratchy_target_cuda::executor::plays;
+use scratchy_target_cuda::machine::BarrierClass;
 use scratchy_target_cuda::program::{
     Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, Program, Segment, SyncOp,
     Template,
@@ -96,6 +98,9 @@ pub enum ProgramError {
     Sync(crate::sync_insert::SyncError),
     /// Stage 7: the segment would deadlock.
     Deadlock(crate::deadlock::Deadlock),
+    /// A sync op of the segment takes a barrier class the executor does not play
+    /// (`executor::plays`).
+    Unplayable { counter: u32, class: BarrierClass },
 }
 
 impl std::fmt::Display for ProgramError {
@@ -112,6 +117,11 @@ impl std::fmt::Display for ProgramError {
             Self::Colour(e) => write!(f, "the warp colouring refused: {e}"),
             Self::Sync(e) => write!(f, "the sync insertion refused: {e}"),
             Self::Deadlock(e) => write!(f, "the deadlock check refused: {e}"),
+            Self::Unplayable { counter, class } => write!(
+                f,
+                "counter {counter}'s sync ops are a {class:?} barrier, which the executor does not \
+                 play"
+            ),
         }
     }
 }
@@ -232,7 +242,27 @@ fn mega(
     mega.streams = crate::warp_colour::colour(&mega).map_err(ProgramError::Colour)?;
     mega.lanes = crate::sync_insert::insert(&mega).map_err(ProgramError::Sync)?;
     crate::deadlock::check(&mega).map_err(ProgramError::Deadlock)?;
+    playable(&mega)?;
     Ok(mega)
+}
+
+/// Every sync op's class one the executor plays (`executor::plays`): a segment the executor could
+/// not play does not compile.
+pub fn playable(mega: &BuiltMega) -> Result<(), ProgramError> {
+    for op in mega.lanes.iter().flatten().flatten() {
+        let (counter, class) = match *op {
+            SyncOp::Wait { counter, class, .. } | SyncOp::Arrive { counter, class, .. } => {
+                (counter, class)
+            }
+            SyncOp::FenceProxyAsync { .. } | SyncOp::Play { .. } | SyncOp::DrainStores { .. } => {
+                continue;
+            }
+        };
+        if !plays(class) {
+            return Err(ProgramError::Unplayable { counter, class });
+        }
+    }
+    Ok(())
 }
 
 /// A tape's steps as segments: each maximal run of ported steps one megakernel segment, each

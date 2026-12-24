@@ -11,8 +11,12 @@
 
 /// The grid counter's target and its wrap law.
 pub mod counter;
+/// The executor's device ABI: its ops, lanes, operands, shared memory and counters' targets.
+pub mod executor;
 /// The device, its warp roles and barrier classes, and the boot check against them.
 pub mod machine;
 /// Each template's tile shape: what the partition pass counts tiles by and the template's const
 /// generics are written from.
 pub mod template;
+/// A TMA tensor map's geometry: what the kernel tier's maps and the runtime's maps are encoded by.
+pub mod tma;

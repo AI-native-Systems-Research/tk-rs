@@ -37,17 +37,10 @@ use crate::st::{Shared, St};
 use crate::sv::Sv;
 use crate::sync::WARP;
 
-/// `cuTensorMapEncodeTiled`'s geometry for one shared type along one axis: `create_tensor_map`'s
-/// `tma_dim`, `gmem_shape`, `gmem_stride`, `smem_shape`, `smem_stride` and `tma_swizzle`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Geometry {
-    pub dim: u32,
-    pub gmem_shape: [u64; 5],
-    pub gmem_stride: [u64; 4],
-    pub smem_shape: [u32; 5],
-    pub smem_stride: [u32; 5],
-    pub swizzle: CUtensorMapSwizzle,
-}
+/// `cuTensorMapEncodeTiled`'s geometry for one box along one axis: the facts crate's, which the
+/// runtime encodes its maps by too (`scratchy_target_cuda_facts::tma`).
+pub use scratchy_target_cuda_facts::tma::Geometry;
+use scratchy_target_cuda_facts::tma::{TileBox, VecBox, View};
 
 /// A shared type a tensor map's box is one of (`ducks::st::all`, `ducks::sv::all`).
 pub trait TmaBox: Shared + CoordBase {
@@ -102,7 +95,7 @@ impl<S: TmaBox, const AXIS: i32> TensorMap<S, AXIS> {
                 g.smem_shape.as_ptr(),
                 g.smem_stride.as_ptr(),
                 CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
-                g.swizzle,
+                swizzle_mode(g.swizzle_bytes),
                 CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_NONE,
                 CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
             )
@@ -259,72 +252,22 @@ impl<T: Dtype, const R: u32, const C: u32, const SW: bool, const SB: u32> TmaBox
             );
         };
         let _ = Self::BOX;
-        let size = u64::from(T::BYTES);
-        let mut gmem_shape = [0u64; 5];
-        let mut gmem_stride = [0u64; 4];
-        let mut smem_shape = [0u32; 5];
-        let smem_stride = [1u32; 5];
-        if SW {
-            let swizzle_elements = u64::from(Self::SWIZZLE_ELEMENTS);
-            gmem_shape[0] = swizzle_elements;
-            gmem_shape[2] = (cols + swizzle_elements - 1) / swizzle_elements;
-            gmem_stride[1] = u64::from(Self::SWIZZLE_BYTES);
-            match AXIS {
-                2 => {
-                    gmem_shape[1] = rows;
-                    gmem_shape[3] = depth;
-                    gmem_shape[4] = batch;
-                    gmem_stride[0] = cols * size;
-                    gmem_stride[2] = rows * cols * size;
-                    gmem_stride[3] = depth * rows * cols * size;
-                }
-                1 => {
-                    gmem_shape[1] = depth;
-                    gmem_shape[3] = rows;
-                    gmem_shape[4] = batch;
-                    gmem_stride[0] = rows * cols * size;
-                    gmem_stride[2] = cols * size;
-                    gmem_stride[3] = depth * rows * cols * size;
-                }
-                _ => {
-                    gmem_shape[1] = batch;
-                    gmem_shape[3] = rows;
-                    gmem_shape[4] = depth;
-                    gmem_stride[0] = depth * rows * cols * size;
-                    gmem_stride[2] = cols * size;
-                    gmem_stride[3] = rows * cols * size;
-                }
-            }
-            smem_shape[0] = Self::SWIZZLE_ELEMENTS;
-            smem_shape[1] = Self::ROWS;
-            smem_shape[2] = Self::COLS / Self::SWIZZLE_ELEMENTS;
-            smem_shape[3] = 1;
-            smem_shape[4] = 1;
-        } else {
-            gmem_shape[0] = cols;
-            gmem_shape[1] = rows;
-            gmem_shape[2] = depth;
-            gmem_shape[3] = batch;
-            gmem_stride[0] = cols * size;
-            gmem_stride[1] = rows * cols * size;
-            gmem_stride[2] = depth * rows * cols * size;
-            smem_shape[0] = Self::COLS;
-            smem_shape[1] = Self::ROWS;
-            smem_shape[2] = 1;
-            smem_shape[3] = 1;
-        }
-        Geometry {
-            dim: if SW { 5 } else { 4 },
-            gmem_shape,
-            gmem_stride,
-            smem_shape,
-            smem_stride,
-            swizzle: if SW {
-                swizzle_mode(Self::SWIZZLE_BYTES)
-            } else {
-                CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE
+        let swizzle_bytes = if SW { Self::SWIZZLE_BYTES } else { 0 };
+        let tile = TileBox {
+            elem_bytes: T::BYTES,
+            rows: Self::ROWS,
+            cols: Self::COLS,
+            swizzle_bytes,
+        };
+        tile.geometry(
+            AXIS,
+            View {
+                batch,
+                depth,
+                rows,
+                cols,
             },
-        }
+        )
     }
 
     #[inline(always)]
@@ -355,20 +298,16 @@ impl<T: Dtype, const L: u32> TmaBox for Sv<T, L> {
             );
             assert!(L <= 256 || (L * T::BYTES) % 128 == 0);
         };
-        let size = u64::from(T::BYTES);
-        Geometry {
-            dim: 4,
-            gmem_shape: [cols, rows, depth, batch, 0],
-            gmem_stride: [
-                cols * size,
-                cols * rows * size,
-                cols * rows * depth * size,
-                0,
-            ],
-            smem_shape: [Self::TMA_DIM1, 1, 1, 1, 0],
-            smem_stride: [1, 1, 1, 1, 1],
-            swizzle: CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE,
-        }
+        let v = VecBox {
+            elem_bytes: T::BYTES,
+            dim1: Self::TMA_DIM1,
+        };
+        v.geometry(View {
+            batch,
+            depth,
+            rows,
+            cols,
+        })
     }
 
     /// Lane `i` loads pieces `i`, `i + 32`, … of `TMA_DIM2`, each `TMA_DIM1` elements.

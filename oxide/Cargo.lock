@@ -502,6 +502,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
+name = "scratchy-target-cuda-executor"
+version = "0.1.0"
+dependencies = [
+ "cuda-device",
+ "scratchy-target-cuda-facts",
+ "scratchy-target-cuda-tiles",
+]
+
+[[package]]
 name = "scratchy-target-cuda-facts"
 version = "0.1.0"
 

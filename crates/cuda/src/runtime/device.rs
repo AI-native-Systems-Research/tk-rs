@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use cuda_core::{CudaContext, DriverError, IntoResult, memory, sys};
 
+use super::executor::Executor;
 use super::{CudaError, check};
 use crate::kernels::{self, KernelError};
 use crate::machine::{DeviceAttrs, DeviceMismatch, H100_SXM};
@@ -54,13 +55,15 @@ impl std::error::Error for DeviceError {}
 pub struct CudaDevice {
     context: Arc<CudaContext>,
     allocations: Cell<u64>,
+    /// The megakernel's executor, loaded with the device.
+    executor: Executor,
 }
 
 impl CudaDevice {
     /// Open device 0: refuse no GPU, retain its primary context and make it current, refuse a
     /// device that is not [`H100_SXM`] (the boot check, the one run-time check over a target
     /// fact: the device is not known at expansion), then run every kernel's one-time setup
-    /// ([`kernels::prepare_all`]).
+    /// ([`kernels::prepare_all`]) and load the megakernel's executor ([`Executor`]).
     pub fn open() -> Result<Self, DeviceError> {
         let count =
             check(CudaContext::device_count(), "cuDeviceGetCount").map_err(DeviceError::Cuda)?;
@@ -69,15 +72,19 @@ impl CudaDevice {
         }
         let context =
             check(CudaContext::new(0), "cuDevicePrimaryCtxRetain").map_err(DeviceError::Cuda)?;
-        let device = Self {
+        let executor = {
+            let bound = Bound::bind(&context).map_err(DeviceError::Cuda)?;
+            let attrs = device_attrs(&bound).map_err(DeviceError::Cuda)?;
+            H100_SXM.admits(&attrs).map_err(DeviceError::Mismatch)?;
+            kernels::prepare_all()
+                .map_err(|(kernel, error)| DeviceError::Prepare { kernel, error })?;
+            Executor::load(&bound).map_err(DeviceError::Cuda)?
+        };
+        Ok(Self {
             context,
             allocations: Cell::new(0),
-        };
-        let bound = device.bind().map_err(DeviceError::Cuda)?;
-        let attrs = device_attrs(&bound).map_err(DeviceError::Cuda)?;
-        H100_SXM.admits(&attrs).map_err(DeviceError::Mismatch)?;
-        kernels::prepare_all().map_err(|(kernel, error)| DeviceError::Prepare { kernel, error })?;
-        Ok(device)
+            executor,
+        })
     }
 
     /// Make the primary context current on this thread ([`Bound`]).
@@ -88,6 +95,11 @@ impl CudaDevice {
     /// The primary context, which a worker's stream and every buffer hold.
     pub(crate) fn context(&self) -> &Arc<CudaContext> {
         &self.context
+    }
+
+    /// The megakernel's executor, loaded when the device opened.
+    pub fn executor(&self) -> &Executor {
+        &self.executor
     }
 
     /// How many device allocations this device has made.
