@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+//! THE MEGAKERNEL'S EXECUTOR ON THE HOST (#67, #62 §6): its cubin, loaded once at boot, a
+//! segment's program uploaded once, and its cooperative launch on the worker's stream.
+//!
+//! The executor (`oxide/crates/executor`) is built by the `nvcc` feature's build script into
+//! `executor.cubin` (`build.rs`), embedded here and loaded through cuda-core when the device opens
+//! ([`Executor::load`], beside the boot check): no PTX is compiled at run time. A
+//! [`MegaSegment`]'s program reaches the device as the executor's ABI
+//! (`scratchy_target_cuda_facts::executor`), written once ([`DeviceSegment::upload`], the door
+//! T5's tensor maps take too): every lane's ops, the lanes table, each step's operands with its
+//! tensor maps, the segment's grid counters and each SM's epoch. A launch then reads no host data.
+
+use cuda_core::{CudaFunction, DriverError, IntoResult, sys};
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
+
+use super::buffer::DeviceBuffer;
+use super::device::{Bound, CudaDevice};
+use super::{CudaError, check};
+use crate::executor::{
+    ENTRY, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GemvTcArgs, NEAR_MISS_ENTRY, Op, SMEM,
+    THREADS, TemplateId,
+};
+use crate::program::{MegaSegment, PROGRAM_SMS, Template};
+use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
+use crate::tape::{ArenaOffset, WeightIx};
+use crate::tma::{TileBox, View};
+
+/// The executor's cubin, built by `build.rs`.
+static CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/executor.cubin"));
+
+/// The executor's module and its two entry points, loaded once.
+pub struct Executor {
+    executor: CudaFunction,
+    near_miss: CudaFunction,
+}
+
+/// Which of the executor's entry points a launch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// The executor.
+    Executor,
+    /// Its template-ABI near-miss (E5): B8 skips its internal release for a tile whose first
+    /// weight scale is 0, and every wait is bounded (`stalls`).
+    NearMiss,
+}
+
+impl Executor {
+    /// The embedded cubin, loaded into the bound context, each entry point allowed
+    /// [`SMEM`] bytes of dynamic shared memory. Run once, when the device opens.
+    pub(super) fn load(bound: &Bound<'_>) -> Result<Self, CudaError> {
+        // SAFETY: `CUBIN` is the whole cubin `build.rs` assembled with ptxas.
+        let module = check(
+            unsafe { bound.context().load_module_from_bytes(CUBIN) },
+            "cuModuleLoadData(executor)",
+        )?;
+        let function = |name: &str| -> Result<CudaFunction, CudaError> {
+            let f = check(module.load_function(name), "cuModuleGetFunction(executor)")?;
+            check(
+                f.set_max_dynamic_shared_memory_bytes(SMEM),
+                "cuFuncSetAttribute(executor)",
+            )?;
+            Ok(f)
+        };
+        Ok(Self {
+            executor: function(ENTRY)?,
+            near_miss: function(NEAR_MISS_ENTRY)?,
+        })
+    }
+
+    /// Enqueue one launch of `entry` playing `segment` on `stream`: one CTA on each SM, launched
+    /// cooperatively, so a grid that cannot be co-resident errors instead of hanging.
+    ///
+    /// # Safety
+    ///
+    /// `stream` is the bound context's; every arena and weight buffer `segment` was uploaded
+    /// against is live until the stream has drained.
+    pub unsafe fn launch(
+        &self,
+        _: &Bound<'_>,
+        entry: Entry,
+        segment: &DeviceSegment,
+        stream: sys::CUstream,
+    ) -> Result<(), CudaError> {
+        let function = match entry {
+            Entry::Executor => &self.executor,
+            Entry::NearMiss => &self.near_miss,
+        };
+        // SAFETY: the handle is the function's, whose module it holds loaded.
+        let function = unsafe { function.cu_function() };
+        let mut args: [*mut c_void; 6] = [
+            segment.ops.ptr(),
+            segment.lanes.ptr(),
+            segment.steps.ptr(),
+            segment.counters.ptr(),
+            segment.epochs.ptr(),
+            segment.stalls.ptr(),
+        ];
+        let mut params = args
+            .each_mut()
+            .map(|a| std::ptr::from_mut(a).cast::<c_void>());
+        // SAFETY: `params` points at `args`, live for the call: the executor's six pointers, each a live device buffer of
+        // the segment; the function is the loaded module's; the caller's for the rest.
+        check(
+            unsafe {
+                cuda_core::launch_kernel_cooperative(
+                    function,
+                    (PROGRAM_SMS as u32, 1, 1),
+                    (THREADS, 1, 1),
+                    SMEM,
+                    stream,
+                    &mut params,
+                )
+            },
+            "cuLaunchKernelEx(executor)",
+        )
+    }
+}
+
+/// Where a segment's steps read and write: the arena's base and the weights' buffers.
+#[derive(Clone, Copy)]
+pub struct Operands<'w> {
+    pub arena: *mut c_void,
+    pub weights: &'w [DeviceBuffer],
+}
+
+impl Operands<'_> {
+    fn slot(&self, at: ArenaOffset) -> u64 {
+        self.arena as u64 + at.0
+    }
+
+    /// Weight `b`'s `[n, k]` e4m3 bytes and its `[n]` f32 scales (`step::fp8_weight`).
+    fn weight(&self, b: WeightIx, n: u32, k: u32) -> (u64, u64) {
+        let w = self.weights[b.0 as usize].ptr() as u64;
+        let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
+        (w, w + at.scale)
+    }
+}
+
+/// Why a segment could not be uploaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadError {
+    Cuda(CudaError),
+    /// The driver refused a tensor map (`cuTensorMapEncodeTiled`'s `CUresult`): an address or
+    /// stride the TMA cannot take.
+    TensorMap {
+        step: u32,
+        code: u32,
+    },
+    /// A megakernel step whose opcode has no executor operands.
+    NotPorted {
+        step: u32,
+    },
+}
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cuda(e) => write!(f, "{e}"),
+            Self::TensorMap { step, code } => {
+                write!(f, "step {step}'s tensor map was refused: CUresult {code}")
+            }
+            Self::NotPorted { step } => write!(f, "step {step} has no executor operands"),
+        }
+    }
+}
+
+impl std::error::Error for UploadError {}
+
+/// One segment's program and operands in device memory, written once: what a launch reads.
+pub struct DeviceSegment {
+    ops: DeviceBuffer,
+    lanes: DeviceBuffer,
+    steps: DeviceBuffer,
+    /// Every step's tensor maps, 64-aligned, which `steps` point into.
+    _maps: DeviceBuffer,
+    counters: DeviceBuffer,
+    epochs: DeviceBuffer,
+    stalls: DeviceBuffer,
+}
+
+/// A tensor map's 128 bytes.
+type MapBytes = [u8; 128];
+
+impl DeviceSegment {
+    /// `segment`'s program over `tape_steps` (its tape's steps, which its steps index), its
+    /// operands in `at`: the ops and the lanes table, each step's [`GemvTcArgs`] with its tensor
+    /// maps, the grid counters and the epochs (zeroed, so the first launch's targets are its own
+    /// arrivals), uploaded once.
+    pub fn upload(
+        device: &CudaDevice,
+        segment: &MegaSegment,
+        tape_steps: &[CudaStep],
+        at: Operands<'_>,
+    ) -> Result<Self, UploadError> {
+        let (ops, lanes) = segment.device_program();
+        let bound = device.bind().map_err(UploadError::Cuda)?;
+        // The maps first: each step's operands point into the maps' buffer, so its address is
+        // known before the operands are written.
+        let mut maps: Vec<MapBytes> = Vec::new();
+        let mut layouts = Vec::new();
+        for s in segment.steps {
+            let step = &tape_steps[s.step as usize];
+            let gemv = gemv_of(step, s.template).ok_or(UploadError::NotPorted { step: s.step })?;
+            let first = maps.len();
+            let map = |b: TileBox, ptr: u64, rows: u32, cols: u32| {
+                encode(b, ptr, rows, cols).map_err(|e| UploadError::TensorMap {
+                    step: s.step,
+                    code: e.0,
+                })
+            };
+            maps.push(map(GEMV_TC_ACT, at.slot(gemv.a), 1, gemv.k)?);
+            for m in &gemv.members {
+                let (w, _) = at.weight(m.b, m.n, gemv.k);
+                maps.push(map(GEMV_TC_WEIGHT, w, m.n, gemv.k)?);
+            }
+            layouts.push((first, gemv));
+        }
+        let maps_buf = upload(device, &bound, bytes_of(&maps))?;
+        let map_at = |i: usize| maps_buf.ptr() as u64 + (i * size_of::<MapBytes>()) as u64;
+        let args: Vec<GemvTcArgs> = (layouts.iter())
+            .map(|(first, g)| g.args(at, |i| map_at(first + i)))
+            .collect();
+        Ok(Self {
+            ops: upload(device, &bound, bytes_of(&ops))?,
+            lanes: upload(device, &bound, bytes_of(&lanes))?,
+            steps: upload(device, &bound, bytes_of(&args))?,
+            _maps: maps_buf,
+            counters: upload(
+                device,
+                &bound,
+                &vec![0u8; 4 * segment.counters.len().max(1)],
+            )?,
+            epochs: upload(device, &bound, &[0u8; 4 * PROGRAM_SMS])?,
+            stalls: upload(device, &bound, &[0u8; 4 * PROGRAM_SMS])?,
+        })
+    }
+
+    /// Each SM's stall flag from the last [`Entry::NearMiss`] launch: 1 where a wait ran past its
+    /// bound. Synchronous: it waits for the legacy default stream.
+    pub fn stalls(&self) -> Result<Vec<u32>, CudaError> {
+        let host = self.stalls.download()?;
+        Ok((host.chunks(2))
+            .map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16))
+            .collect())
+    }
+}
+
+/// One B8 step, as the executor's operands take it: dense, one activation row, bf16 store.
+#[derive(Clone, Copy)]
+struct Gemv {
+    a: ArenaOffset,
+    k: u32,
+    members: MemberList,
+    residual: Option<ArenaOffset>,
+}
+
+#[derive(Clone, Copy)]
+struct Member {
+    b: WeightIx,
+    c: ArenaOffset,
+    n: u32,
+}
+
+/// Up to [`GEMV_TC_MEMBERS`] members, in order.
+#[derive(Clone, Copy)]
+struct MemberList([Option<Member>; GEMV_TC_MEMBERS]);
+
+impl<'a> IntoIterator for &'a MemberList {
+    type Item = &'a Member;
+    type IntoIter = std::iter::Flatten<std::slice::Iter<'a, Option<Member>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().flatten()
+    }
+}
+
+/// `step` as a B8 step of `template`: the opcodes `sm_assign::template_of` ports to it.
+fn gemv_of(step: &CudaStep, template: Template) -> Option<Gemv> {
+    let member = |b, c, n| Some(Member { b, c, n });
+    match (template, *step) {
+        (
+            Template::GemvTc,
+            CudaStep::GemvTcFp8(GemmBf16 {
+                a,
+                b,
+                c,
+                n,
+                k,
+                residual,
+                ..
+            }),
+        ) => Some(Gemv {
+            a,
+            k,
+            members: MemberList([member(b, c, n), None, None]),
+            residual,
+        }),
+        (Template::GemvTc, CudaStep::GemvGroupTcFp8(g)) => {
+            let m = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
+            Some(Gemv {
+                a: g.a,
+                k: g.k,
+                members: MemberList(m),
+                residual: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl Gemv {
+    /// The step's operands, its maps at `map(0)` (the activation's) then `map(1 + i)` (member
+    /// `i`'s weight). Absent members repeat the last (never read: their tiles are none).
+    fn args(&self, at: Operands<'_>, map: impl Fn(usize) -> u64) -> GemvTcArgs {
+        let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.k);
+        let present: Vec<&Member> = self.members.into_iter().collect();
+        let last = present.len() - 1;
+        let pick = |i: usize| present[i.min(last)];
+        let tiles = |i: usize| match present.get(i) {
+            Some(m) => crate::template::B8.tiles(m.n),
+            None => 0,
+        };
+        let all = tiles(0) + tiles(1) + tiles(2);
+        let scale = QuantRowsFp8 {
+            x: self.a,
+            q: self.a,
+            rows: 1,
+            cols: self.k,
+        }
+        .scale_at()
+        .expect("`validate` checked the quant scratch's extent");
+        GemvTcArgs {
+            template: TemplateId::GemvTc as u32,
+            start1: if present.len() > 1 { tiles(0) } else { all },
+            start2: if present.len() > 2 {
+                tiles(0) + tiles(1)
+            } else {
+                all
+            },
+            k_steps,
+            tail_from,
+            tail_to,
+            add: u32::from(self.residual.is_some()),
+            _pad: 0,
+            x_map: map(0),
+            a_scale: at.slot(self.a) + scale,
+            w_map: [0, 1, 2].map(|i| map(1 + i.min(last))),
+            w_scale: [0, 1, 2].map(|i| at.weight(pick(i).b, pick(i).n, self.k).1),
+            out: [0, 1, 2].map(|i| at.slot(pick(i).c)),
+            residual: [0, 1, 2].map(|i| match self.residual {
+                Some(r) => at.slot(r),
+                None => at.slot(pick(i).c),
+            }),
+            n: [0, 1, 2].map(|i| pick(i).n),
+            _pad2: 0,
+        }
+    }
+}
+
+/// `b`'s map over the `[1, 1, rows, cols]` e4m3 view at `ptr`, along axis 2 (TK's default for a
+/// tile): `create_tensor_map`'s geometry (`tma::TileBox::geometry`), encoded by the driver.
+fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, DriverError> {
+    let g = b.geometry(
+        2,
+        View {
+            batch: 1,
+            depth: 1,
+            rows: u64::from(rows),
+            cols: u64::from(cols),
+        },
+    );
+    let swizzle = match g.swizzle_bytes {
+        32 => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_32B,
+        64 => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_64B,
+        128 => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        _ => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE,
+    };
+    let mut map = MaybeUninit::<sys::CUtensorMap>::uninit();
+    // SAFETY: every array outlives the call and holds `g.dim` entries (or `g.dim - 1` strides).
+    unsafe {
+        sys::cuTensorMapEncodeTiled(
+            map.as_mut_ptr(),
+            sys::CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            g.dim,
+            ptr as *mut c_void,
+            g.gmem_shape.as_ptr(),
+            g.gmem_stride.as_ptr(),
+            g.smem_shape.as_ptr(),
+            g.smem_stride.as_ptr(),
+            sys::CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swizzle,
+            sys::CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_NONE,
+            sys::CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+    }
+    .result()?;
+    // SAFETY: the driver wrote the map's 128 bytes.
+    Ok(unsafe { map.as_ptr().cast::<MapBytes>().read() })
+}
+
+/// `v`'s bytes. Every `T` here is plain words with no padding of its own (`Op`, `GemvTcArgs`,
+/// `u32`, a map's bytes).
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
+    // SAFETY: `v` is `size_of_val(v)` initialized bytes, borrowed for the result's life.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+fn upload(device: &CudaDevice, _: &Bound<'_>, host: &[u8]) -> Result<DeviceBuffer, UploadError> {
+    let host = if host.is_empty() {
+        &[0u8; 16][..]
+    } else {
+        host
+    };
+    DeviceBuffer::upload_bytes(device, host).map_err(UploadError::Cuda)
+}
+
+const _: () = assert!(size_of::<Op>() == 32 && size_of::<MapBytes>().is_multiple_of(64));

@@ -40,6 +40,20 @@ impl GridCounter {
         };
     }
 
+    /// [`Self::arrive`] of `count` arrivals, a count the program holds as data (a lane's tiles of
+    /// one step).
+    #[inline(always)]
+    pub unsafe fn arrive_count(self, count: u32) {
+        unsafe {
+            ptx_asm!(
+                "red.release.gpu.global.add.u32 [%0], %1;",
+                in("l") self.0,
+                in("r") count,
+                clobber("memory"),
+            )
+        };
+    }
+
     /// The counter's value, read with acquire order at gpu scope.
     #[inline(always)]
     pub unsafe fn load(self) -> u32 {

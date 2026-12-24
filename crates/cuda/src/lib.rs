@@ -41,11 +41,16 @@ pub mod kernel_consts;
 pub mod kernels;
 /// The grid counter's target and its wrap law, declared in the facts crate the device reads too.
 pub use scratchy_target_cuda_facts::counter;
+/// The executor's device ABI (its ops, lanes and operands), declared in the facts crate the
+/// executor reads too.
+pub use scratchy_target_cuda_facts::executor;
 /// The device facts the megakernel's passes take as input, and the boot check against them,
 /// declared in `scratchy-target-cuda-facts`, which the kernel tier reads too.
 pub use scratchy_target_cuda_facts::machine;
 /// Each template's tile shape, from the same crate.
 pub use scratchy_target_cuda_facts::template;
+/// A TMA tensor map's geometry, from the same crate: the executor's maps are encoded by it.
+pub use scratchy_target_cuda_facts::tma;
 /// CUDA's per-opcode ABI as declared data: the colour rule, fusions and sampled rows.
 pub mod op_abi;
 /// One bucket's megakernel program: its segments and each SM's run-length stream (E2).

@@ -21,6 +21,7 @@
 
 use serde::Serialize;
 
+use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::template::{B8, B8_LANES, Lanes};
 
@@ -233,6 +234,51 @@ pub enum SyncOp {
         #[serde(serialize_with = "serialize_class")]
         class: BarrierClass,
     },
+}
+
+impl MegaSegment {
+    /// The segment as the executor reads it (`executor`'s ABI): every lane's synced program as
+    /// [`Op`]s, SM by SM and lane by lane, back to back, and each lane's `(first op, ops)` at
+    /// [`lane_slot`]. A play names its step by its place in [`Self::steps`] and carries its stream
+    /// entry's tiles; a wait carries its counter's arrivals a launch. Barrier classes are not
+    /// encoded: the compiler admits a segment only when the executor plays every class in it
+    /// (`executor::plays`, `sm_assign`'s `ProgramError::Unplayable`).
+    pub fn device_program(&self) -> (Vec<Op>, Vec<u32>) {
+        let mut ops = Vec::new();
+        let mut lanes = vec![0u32; 2 * lane_slot(PROGRAM_SMS as u32, 0)];
+        for (sm, programs) in self.lanes.iter().enumerate() {
+            for (lane, program) in programs.iter().enumerate().take(LANES as usize) {
+                let slot = lane_slot(sm as u32, lane as u32);
+                lanes[2 * slot] = ops.len() as u32;
+                lanes[2 * slot + 1] = program.len() as u32;
+                ops.extend(program.iter().map(|op| self.device_op(sm, op)));
+            }
+        }
+        (ops, lanes)
+    }
+
+    fn device_op(&self, sm: usize, op: &SyncOp) -> Op {
+        match *op {
+            SyncOp::Wait { role, counter, .. } => {
+                Op::wait(role, counter, self.counters[counter as usize].arrivals)
+            }
+            SyncOp::FenceProxyAsync { role } => Op::fence_proxy_async(role),
+            SyncOp::Play { entry, ring_base } => {
+                let e = self.streams[sm][entry as usize];
+                let at = (self.steps.iter())
+                    .position(|s| s.step == e.step)
+                    .expect("a stream names only its segment's steps");
+                Op::play(at as u32, e.first, e.count, ring_base)
+            }
+            SyncOp::DrainStores { role } => Op::drain_stores(role),
+            SyncOp::Arrive {
+                role,
+                counter,
+                count,
+                ..
+            } => Op::arrive(role, counter, count),
+        }
+    }
 }
 
 /// A [`WarpRole`] as its variant, for the emitted statics (the facts crate holds no serde).

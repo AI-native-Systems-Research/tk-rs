@@ -42,6 +42,7 @@ ckpt_setup
 
 # ── build the one SHA
 clone_at "$SHA"
+oxide_setup /root/pr
 cd /root/pr || stop "no checkout at $SHA"
 run build cargo build --release --features "$(scratchy_features)" || stop "cuda build"
 BIN=/root/pr/target/release/cuda

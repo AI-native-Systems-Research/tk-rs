@@ -11,6 +11,13 @@
 //! Without the `nvcc` feature this script spawns nothing and links nothing, so the crate builds on
 //! any host with no CUDA toolchain. That is the build CI and the Mac use.
 //!
+//! The `nvcc` feature also builds the megakernel's executor (#67), the one Rust kernel the
+//! runtime loads: `oxide/crates/executor`, copied with the crates it reads into `OUT_DIR` and
+//! built there by `cargo oxide build` on `oxide/`'s own toolchain, then assembled by the toolkit's
+//! `ptxas` into `executor.cubin`, which `runtime::executor` embeds. A kernel with stack or spills,
+//! or a cubin without the executor's entry points, fails the build. This build is transitional
+//! (#15): the cutover deletes nvcc and leaves `cargo oxide` and `ptxas`.
+//!
 //! No environment variable decides anything: the script reads only Cargo's own build-script
 //! variables and `PATH`, which it searches for `nvcc` the way metal's `build.rs` runs `xcrun` from
 //! `PATH`. The target arch is the `const` below, because the H100 is the only target.
@@ -47,6 +54,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../../kernels");
     println!("cargo:rerun-if-changed={HOST_SHIM}");
     println!("cargo:rerun-if-env-changed=PATH");
+    for input in EXECUTOR_INPUTS {
+        println!("cargo:rerun-if-changed=../../{input}");
+    }
 
     // The toolchain-free tier: no nvcc, no GPU, nothing linked.
     if std::env::var_os("CARGO_FEATURE_NVCC").is_none() {
@@ -102,6 +112,8 @@ fn main() {
         panic!("`nvcc --lib` failed to archive {}", lib.display());
     }
 
+    build_executor(&manifest_dir.join("../.."), cuda_root, &out_dir);
+
     let lib64 = cuda_root.join("lib64");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static={KERNEL_LIB}");
@@ -117,6 +129,143 @@ fn main() {
     // ThunderKittens' host code uses the C++ standard library; `cudart_static` needs rt/pthread/dl.
     for lib in ["stdc++", "rt", "pthread", "dl"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+}
+
+/// What the executor's build reads, from the repository root: `oxide/`'s workspace (its manifest,
+/// lock and toolchain, and its crates, which the workspace names) and the facts crate it reads.
+const EXECUTOR_INPUTS: &[&str] = &[
+    "oxide/Cargo.toml",
+    "oxide/Cargo.lock",
+    "oxide/rust-toolchain.toml",
+    "oxide/crates",
+    "crates/facts",
+];
+
+/// The executor's cubin in `OUT_DIR`, which `runtime::executor` embeds.
+const EXECUTOR_CUBIN: &str = "executor.cubin";
+
+/// The environment `cargo oxide` runs in: the toolchains' own variables, passed through as the
+/// caller set them, and nothing of this build's (cargo's and rustup's would make it build with the
+/// root workspace's toolchain and target directory).
+const OXIDE_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "CUDA_TOOLKIT_PATH",
+    "LIBCLANG_PATH",
+    "LLVM_CONFIG_PATH",
+    "LD_LIBRARY_PATH",
+    "LIBRARY_PATH",
+];
+
+/// `oxide/crates/executor` built for [`CUDA_ARCH`] by `cargo oxide` into PTX, then assembled by
+/// the toolkit's `ptxas` into `OUT_DIR/executor.cubin`, held to 0 bytes of stack and spills and to
+/// the executor's entry points (`executor::ENTRY`, `executor::NEAR_MISS_ENTRY`).
+fn build_executor(root: &Path, cuda_root: &Path, out_dir: &Path) {
+    use scratchy_target_cuda_facts::executor::{ENTRY, NEAR_MISS_ENTRY};
+    let src = out_dir.join("oxide-src");
+    let _ = std::fs::remove_dir_all(&src);
+    for input in EXECUTOR_INPUTS {
+        copy_tree(&root.join(input), &src.join(input));
+    }
+    let ptx_dir = out_dir.join("oxide-ptx");
+    let _ = std::fs::remove_dir_all(&ptx_dir);
+    std::fs::create_dir_all(&ptx_dir)
+        .unwrap_or_else(|e| panic!("create {} failed: {e}", ptx_dir.display()));
+    let crate_dir = src.join("oxide/crates/executor");
+    let mut cmd = Command::new("cargo");
+    cmd.args(["oxide", "build", "--arch", CUDA_ARCH])
+        .current_dir(&crate_dir)
+        .env_clear()
+        .env("CUDA_OXIDE_PTX_DIR", &ptx_dir)
+        .env("CARGO_TARGET_DIR", out_dir.join("oxide-target"));
+    // `PATH` without rustup's toolchain directories, so `oxide/rust-toolchain.toml` picks the
+    // toolchain; every `CUDA_OXIDE_*` the caller set (cargo-oxide's own toolchain settings, such as
+    // its `llc`) but the PTX directory, which is this build's.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::env::split_paths(&path).filter(|p| !p.to_string_lossy().contains("/toolchains/")),
+    )
+    .expect("PATH's own entries join");
+    cmd.env("PATH", path);
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        let oxide = key.starts_with("CUDA_OXIDE_") && key != "CUDA_OXIDE_PTX_DIR";
+        if oxide || OXIDE_ENV.contains(&key.as_ref()) {
+            cmd.env(&k, v);
+        }
+    }
+    let status = cmd.status().unwrap_or_else(|e| {
+        panic!(
+            "spawn `cargo oxide build` failed: {e}. The `nvcc` feature builds the megakernel's \
+             executor with cargo-oxide (scripts/oxide-build.sh installs it, LLVM 21 and \
+             `oxide/`'s toolchain)"
+        )
+    });
+    if !status.success() {
+        panic!(
+            "`cargo oxide build` of oxide/crates/executor failed (scripts/oxide-build.sh installs \
+             cargo-oxide, LLVM 21 and `oxide/`'s toolchain)"
+        );
+    }
+    let ptx = ptx_dir.join("scratchy_target_cuda_executor.ptx");
+    let cubin = out_dir.join(EXECUTOR_CUBIN);
+    let ptxas = cuda_root.join("bin").join("ptxas");
+    let out = Command::new(&ptxas)
+        .args(["-O3", "-v"])
+        .arg(format!("-arch={CUDA_ARCH}"))
+        .arg(&ptx)
+        .arg("-o")
+        .arg(&cubin)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn `{}` failed: {e}", ptxas.display()));
+    let report = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        panic!("ptxas failed on {}: {report}", ptx.display());
+    }
+    for line in report.lines() {
+        if line.contains("bytes stack frame")
+            && !line.contains("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+        {
+            panic!("the executor uses stack or spills (want 0 bytes of each): {report}");
+        }
+    }
+    for entry in [ENTRY, NEAR_MISS_ENTRY] {
+        if !report.contains(&format!("Compiling entry function '{entry}'")) {
+            panic!("the executor's cubin has no entry point `{entry}`: {report}");
+        }
+    }
+}
+
+/// `src` copied to `dst`, a directory recursively, without its `target` directories or the PTX
+/// and LLVM IR a `cargo oxide build` in it left.
+fn copy_tree(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)
+            .unwrap_or_else(|e| panic!("create {} failed: {e}", dst.display()));
+        let entries =
+            std::fs::read_dir(src).unwrap_or_else(|e| panic!("read {} failed: {e}", src.display()));
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let skip = name == "target"
+                || (entry.path().extension())
+                    .is_some_and(|x| x == "ptx" || x == "ll" || x == "cubin");
+            if !skip {
+                copy_tree(&entry.path(), &dst.join(name));
+            }
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("create {} failed: {e}", parent.display()));
+        }
+        std::fs::copy(src, dst)
+            .unwrap_or_else(|e| panic!("copy {} to {} failed: {e}", src.display(), dst.display()));
     }
 }
 

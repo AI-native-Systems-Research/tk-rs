@@ -33,6 +33,7 @@ rustup_setup clippy,rustfmt
 run env    sh -c 'rustc --version; nvidia-smi; nvidia-smi --query-gpu=pci.bus_id,clocks.max.sm --format=csv; nvcc --version; compute-sanitizer --version'
 gpu_clean "pod start" || stop "GPU busy at pod start"
 clone_at "$SHA" "$BASE"
+oxide_setup /root/pr ${BASE:+/root/base}
 W=/root/pr; cd $W
 run build cargo build --release -p scratchy-target-cuda --features nvcc || stop "build"
 run tkcheck cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens -- --nocapture

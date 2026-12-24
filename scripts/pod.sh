@@ -60,6 +60,18 @@ server_stop() { kill_server "$SP" "$1"; mem_stop; }
 apt_setup() { run apt sh -c "apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential libclang-dev $*" || stop apt; }
 # rustup's minimal profile, plus the components $1 names (comma-separated), if any.
 rustup_setup() { run rustup sh -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal${1:+ -c $1}" || stop rustup; }
+# The oxide toolchain the `nvcc` build needs since the megakernel's executor (#67: build.rs runs
+# `cargo oxide build` and ptxas), from each checkout given ($@) that has scripts/oxide-setup.sh,
+# then its variables for every build after it. A checkout from before the executor has no script
+# and needs none.
+oxide_setup() {
+  local d
+  for d in "$@"; do
+    [ -x "$d/scripts/oxide-setup.sh" ] || continue
+    run oxide-setup timeout 3600 "$d/scripts/oxide-setup.sh" || stop "oxide toolchain"
+    eval "$("$d/scripts/oxide-setup.sh" --env)"
+  done
+}
 # vLLM installs in the background while scratchy builds and runs (pip only downloads);
 # vllm_pip_wait waits for it, and stops the run if it failed.
 vllm_pip_start() {
