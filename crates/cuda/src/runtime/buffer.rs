@@ -94,6 +94,18 @@ impl DeviceBuffer {
         Ok(buf)
     }
 
+    /// A copy of `host` into the buffer's first `host.len()` bytes; returns once it landed.
+    pub(crate) fn write(&self, bound: &Bound<'_>, host: &[u8]) -> Result<(), CudaError> {
+        assert!(host.len() as u64 <= self.bytes, "a write fits its buffer");
+        // SAFETY: the buffer holds at least `host.len()` bytes, the legacy default stream is the
+        // bound context's, and `host` stays borrowed until the stream wait below has returned.
+        check(
+            unsafe { bound.to_device(DEFAULT_STREAM, self.ptr, host.as_ptr().cast(), host.len()) },
+            "cuMemcpyHtoDAsync",
+        )?;
+        default_stream_wait(bound)
+    }
+
     /// The whole buffer, copied to the host as bf16 bits, once all work on the legacy default
     /// stream before it has finished.
     pub fn download(&self) -> Result<Vec<u16>, CudaError> {

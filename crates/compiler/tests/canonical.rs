@@ -1268,6 +1268,7 @@ fn a_tied_head_reads_the_tables_buffer() {
         };
         assert_eq!(head.b, WeightIx(0), "m={m}: the lm_head reads the table");
         static_tape(c)
+            .expect("the passes build its program")
             .validate()
             .unwrap_or_else(|e| panic!("m={m}: {e}"));
     }

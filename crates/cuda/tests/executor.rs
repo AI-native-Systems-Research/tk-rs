@@ -28,7 +28,7 @@ use std::time::Instant;
 use common::fp8::quantize_rows;
 use common::numerics::bf16_inputs;
 use scratchy_target_cuda::kernels::{self, B8Store};
-use scratchy_target_cuda::program::{MegaSegment, Segment};
+use scratchy_target_cuda::program::MegaSegment;
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
     CudaStep, GemmBf16, GemmGroupBf16, GroupMember, QuantRowsFp8, fp8_weight,
@@ -213,9 +213,8 @@ fn sync(device: &CudaDevice) {
 fn segment(steps: &[CudaStep]) -> &'static MegaSegment {
     let levels: Vec<u32> = (0..steps.len() as u32).collect();
     let built = program(steps, &levels).expect("the compiler builds the program");
-    let p = Box::leak(Box::new(static_program(&built)));
-    match p.segments {
-        [Segment::Mega(m)] => m,
+    match static_program(&built) {
+        [m] => m,
         s => panic!("one megakernel segment, got {}", s.len()),
     }
 }

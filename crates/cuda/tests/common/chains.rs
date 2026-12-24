@@ -169,6 +169,7 @@ pub fn assert_tape_is(name: &str, tape: &CudaTape, lowered: &CudaCanonical) {
         rotary_local,
         gemv_scratch,
         greedy,
+        mega: _,
     } = *tape;
     let CudaCanonical {
         bucket_m: lowered_m,
@@ -349,6 +350,7 @@ pub static TWO_GEMM_M128: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };
 
 /// [`two_gemm`]`(256)`: colours x, y1, y2.
@@ -373,6 +375,7 @@ pub static TWO_GEMM_M256: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };
 
 /// [`three_gemm`]: `y1` is dead after step 1, so `y3` takes its colour, and the arena is the
@@ -399,4 +402,5 @@ pub static THREE_GEMM_M256: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };

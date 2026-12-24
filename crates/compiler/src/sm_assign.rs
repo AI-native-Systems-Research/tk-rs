@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! STAGE 4: TILE PARTITION AND SM ASSIGNMENT (#62 §2, #15 B1), AT EXPANSION.
 //!
-//! A tape's steps become a [`Program`]: the segment rule (#15 T1) splits the steps into maximal
+//! A tape's steps become its segments: the segment rule (#15 T1) splits the steps into maximal
 //! runs of steps whose opcode has a megakernel template ([`template_of`], the one place that
 //! decides it) and the legacy steps between them. In a megakernel segment:
 //!
@@ -16,7 +16,7 @@
 //!   tile, and an SM must not overwrite a buffer another SM still reads. The target is the earlier
 //!   step's tile count.
 //! - **Colouring.** Stage 5 ([`crate::warp_colour`]) then colours each SM's runs onto its lanes
-//!   in play order: the segment's [`Program`] streams.
+//!   in play order: the segment's streams.
 //! - **Sync.** Stage 6 ([`crate::sync_insert`]) derives each lane's arrives and waits from the
 //!   counters and the streams.
 //! - **Deadlock.** Stage 7 ([`crate::deadlock`]) proves the synced segment cannot hang; a
@@ -32,43 +32,11 @@
 use scratchy_target_cuda::executor::plays;
 use scratchy_target_cuda::machine::BarrierClass;
 use scratchy_target_cuda::program::{
-    Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, Program, Segment, SyncOp,
-    Template,
+    Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, SyncOp, Template,
 };
+pub use scratchy_target_cuda::program::{Ported, template_of};
 use scratchy_target_cuda::step::CudaStep;
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
-use scratchy_target_cuda::template::B8;
-
-/// A ported step's template, its tiles and each tile's ring stages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ported {
-    pub template: Template,
-    pub tiles: u32,
-    pub stages: u32,
-}
-
-/// The template a step plays in the megakernel, its tile count and a tile's stages; `None` for a
-/// step whose opcode is not ported (a legacy step). The one place an opcode joins the megakernel:
-/// one lowering per opcode (#15), so a step is ported or legacy by its opcode, never by its shape.
-pub fn template_of(step: &CudaStep) -> Option<Ported> {
-    let gemv = |tiles, k| {
-        let template = Template::GemvTc;
-        let stages = template.stages(k);
-        Ported {
-            template,
-            tiles,
-            stages,
-        }
-    };
-    match *step {
-        CudaStep::GemvTcFp8(g) => Some(gemv(B8.tiles(g.n), g.k)),
-        CudaStep::GemvGroupTcFp8(g) => {
-            let tiles = (g.members().iter().flatten()).map(|m| B8.tiles(m.n)).sum();
-            Some(gemv(tiles, g.k))
-        }
-        _ => None,
-    }
-}
 
 /// The arena spans a step reads and writes (`CudaStep::extents`, every part's through
 /// `CudaStep::parts`), for the dependency edges between a segment's steps.
@@ -294,24 +262,24 @@ pub fn program(steps: &[CudaStep], levels: &[u32]) -> Result<Vec<BuiltSegment>, 
     Ok(segments)
 }
 
-/// The built segments as the static [`Program`] they emit: every slice leaked, as `static_tape`'s
-/// are, so the emitted tokens and a test's value are the same type.
-pub fn static_program(segments: &[BuiltSegment]) -> Program {
+/// The built segments' megakernel segments as the static [`CudaTape::mega`] they emit, in order
+/// (a legacy segment is the steps between them): every slice leaked, as `static_tape`'s are, so
+/// the emitted tokens and a test's value are the same type.
+///
+/// [`CudaTape::mega`]: scratchy_target_cuda::tape::CudaTape::mega
+pub fn static_program(segments: &[BuiltSegment]) -> &'static [MegaSegment] {
     fn baked<T: Clone>(v: &[T]) -> &'static [T] {
         Box::leak(v.to_vec().into_boxed_slice())
     }
-    let segments: Vec<Segment> = (segments.iter())
-        .map(|s| match s {
-            BuiltSegment::Legacy { first, count } => Segment::Legacy {
-                first: *first,
-                count: *count,
-            },
+    let segments: Vec<MegaSegment> = (segments.iter())
+        .filter_map(|s| match s {
+            BuiltSegment::Legacy { .. } => None,
             BuiltSegment::Mega(m) => {
                 let streams: Vec<&'static [Entry]> = m.streams.iter().map(|s| baked(s)).collect();
                 let lanes: Vec<&'static [&'static [SyncOp]]> = (m.lanes.iter())
                     .map(|sm| baked(&sm.iter().map(|l| baked(l)).collect::<Vec<_>>()))
                     .collect();
-                Segment::Mega(MegaSegment {
+                Some(MegaSegment {
                     steps: baked(
                         &(m.steps.iter())
                             .map(|s| MegaStep {
@@ -332,7 +300,5 @@ pub fn static_program(segments: &[BuiltSegment]) -> Program {
             }
         })
         .collect();
-    Program {
-        segments: baked(&segments),
-    }
+    baked(&segments)
 }

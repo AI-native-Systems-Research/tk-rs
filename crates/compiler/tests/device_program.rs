@@ -5,7 +5,7 @@
 
 use scratchy_target_cuda::executor::{LANES, OpCode, lane_slot};
 use scratchy_target_cuda::machine::BarrierClass;
-use scratchy_target_cuda::program::{PROGRAM_SMS, Segment, SyncOp};
+use scratchy_target_cuda::program::{PROGRAM_SMS, SyncOp};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::sm_assign::{
@@ -34,8 +34,7 @@ fn chain() -> Vec<BuiltSegment> {
 
 #[test]
 fn every_lanes_program_is_encoded_op_for_op() {
-    let p = static_program(&chain());
-    let [Segment::Mega(m)] = p.segments else {
+    let [m] = static_program(&chain()) else {
         panic!("one segment")
     };
     let (ops, lanes) = m.device_program();

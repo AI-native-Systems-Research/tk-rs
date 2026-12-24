@@ -29,7 +29,8 @@ use crate::tma::{TileBox, View};
 /// The executor's cubin, built by `build.rs`.
 static CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/executor.cubin"));
 
-/// The executor's module and its two entry points, loaded once.
+/// The executor's module and its two entry points, loaded once. A clone shares the module.
+#[derive(Clone)]
 pub struct Executor {
     executor: CudaFunction,
     near_miss: CudaFunction,
@@ -88,19 +89,13 @@ impl Executor {
         };
         // SAFETY: the handle is the function's, whose module it holds loaded.
         let function = unsafe { function.cu_function() };
-        let mut args: [*mut c_void; 6] = [
-            segment.ops.ptr(),
-            segment.lanes.ptr(),
-            segment.steps.ptr(),
-            segment.counters.ptr(),
-            segment.epochs.ptr(),
-            segment.stalls.ptr(),
-        ];
+        let mut args = segment.params();
         let mut params = args
             .each_mut()
             .map(|a| std::ptr::from_mut(a).cast::<c_void>());
-        // SAFETY: `params` points at `args`, live for the call: the executor's six pointers, each a live device buffer of
-        // the segment; the function is the loaded module's; the caller's for the rest.
+        // SAFETY: `params` points at `args`, live for the call: the executor's six pointers, each
+        // into the segment's live buffer; the function is the loaded module's; the caller's for
+        // the rest.
         check(
             unsafe {
                 cuda_core::launch_kernel_cooperative(
@@ -147,10 +142,6 @@ pub enum UploadError {
         step: u32,
         code: u32,
     },
-    /// A megakernel step whose opcode has no executor operands.
-    NotPorted {
-        step: u32,
-    },
 }
 
 impl std::fmt::Display for UploadError {
@@ -160,23 +151,60 @@ impl std::fmt::Display for UploadError {
             Self::TensorMap { step, code } => {
                 write!(f, "step {step}'s tensor map was refused: CUresult {code}")
             }
-            Self::NotPorted { step } => write!(f, "step {step} has no executor operands"),
         }
     }
 }
 
 impl std::error::Error for UploadError {}
 
-/// One segment's program and operands in device memory, written once: what a launch reads.
+/// One segment's program and operands in device memory, one allocation written once: what a
+/// launch reads. In it, at [`Layout`]'s offsets: every step's tensor maps, its [`GemvTcArgs`]
+/// (which point at its maps), the ops, the lanes table, the grid counters, each SM's epoch and
+/// each SM's stall flag.
 pub struct DeviceSegment {
-    ops: DeviceBuffer,
-    lanes: DeviceBuffer,
-    steps: DeviceBuffer,
-    /// Every step's tensor maps, 64-aligned, which `steps` point into.
-    _maps: DeviceBuffer,
-    counters: DeviceBuffer,
-    epochs: DeviceBuffer,
-    stalls: DeviceBuffer,
+    buffer: DeviceBuffer,
+    at: Layout,
+}
+
+/// Where each part of a [`DeviceSegment`] sits in its buffer, in bytes.
+#[derive(Clone, Copy)]
+struct Layout {
+    args: u64,
+    ops: u64,
+    lanes: u64,
+    counters: u64,
+    epochs: u64,
+    stalls: u64,
+    bytes: u64,
+}
+
+impl Layout {
+    /// `maps` tensor maps first (each 64-aligned), then `steps` operands, `ops` ops, `lanes` lane
+    /// words and `counters` counters, then the epochs and the stall flags, a u32 a SM each.
+    fn new(maps: usize, steps: usize, ops: usize, lanes: usize, counters: usize) -> Self {
+        let mut end = 0u64;
+        let mut part = |bytes: usize, align: u64| {
+            let at = end.next_multiple_of(align);
+            end = at + bytes as u64;
+            at
+        };
+        let _maps = part(maps * size_of::<MapBytes>(), 128);
+        let args = part(steps * size_of::<GemvTcArgs>(), 16);
+        let ops = part(ops * size_of::<Op>(), 32);
+        let lanes = part(lanes * 4, 16);
+        let counters = part(counters * 4, 16);
+        let epochs = part(PROGRAM_SMS * 4, 16);
+        let stalls = part(PROGRAM_SMS * 4, 16);
+        Self {
+            args,
+            ops,
+            lanes,
+            counters,
+            epochs,
+            stalls,
+            bytes: end,
+        }
+    }
 }
 
 /// A tensor map's 128 bytes.
@@ -184,9 +212,9 @@ type MapBytes = [u8; 128];
 
 impl DeviceSegment {
     /// `segment`'s program over `tape_steps` (its tape's steps, which its steps index), its
-    /// operands in `at`: the ops and the lanes table, each step's [`GemvTcArgs`] with its tensor
-    /// maps, the grid counters and the epochs (zeroed, so the first launch's targets are its own
-    /// arrivals), uploaded once.
+    /// operands in `at`: each step's tensor maps and [`GemvTcArgs`], the ops and the lanes table,
+    /// the grid counters and the epochs (zeroed, so the first launch's targets are its own
+    /// arrivals), in one allocation, uploaded once.
     pub fn upload(
         device: &CudaDevice,
         segment: &MegaSegment,
@@ -194,53 +222,81 @@ impl DeviceSegment {
         at: Operands<'_>,
     ) -> Result<Self, UploadError> {
         let (ops, lanes) = segment.device_program();
+        let gemvs: Vec<Gemv> = (segment.steps.iter())
+            .map(|s| {
+                gemv_of(&tape_steps[s.step as usize], s.template)
+                    .expect("`validate`: a megakernel step is its template's opcode")
+            })
+            .collect();
+        let maps = gemvs
+            .iter()
+            .map(|g| 1 + g.members.into_iter().count())
+            .sum();
+        let layout = Layout::new(
+            maps,
+            gemvs.len(),
+            ops.len(),
+            lanes.len(),
+            segment.counters.len(),
+        );
         let bound = device.bind().map_err(UploadError::Cuda)?;
-        // The maps first: each step's operands point into the maps' buffer, so its address is
-        // known before the operands are written.
-        let mut maps: Vec<MapBytes> = Vec::new();
-        let mut layouts = Vec::new();
-        for s in segment.steps {
-            let step = &tape_steps[s.step as usize];
-            let gemv = gemv_of(step, s.template).ok_or(UploadError::NotPorted { step: s.step })?;
-            let first = maps.len();
+        let buffer =
+            DeviceBuffer::alloc(device, &bound, layout.bytes).map_err(UploadError::Cuda)?;
+        let base = buffer.ptr() as u64;
+        let mut host = vec![0u8; layout.bytes as usize];
+        let mut put = |offset: u64, bytes: &[u8]| {
+            host[offset as usize..][..bytes.len()].copy_from_slice(bytes);
+        };
+        let mut map_at = 0u64;
+        for (i, (s, g)) in segment.steps.iter().zip(&gemvs).enumerate() {
             let map = |b: TileBox, ptr: u64, rows: u32, cols: u32| {
                 encode(b, ptr, rows, cols).map_err(|e| UploadError::TensorMap {
                     step: s.step,
                     code: e.0,
                 })
             };
-            maps.push(map(GEMV_TC_ACT, at.slot(gemv.a), 1, gemv.k)?);
-            for m in &gemv.members {
-                let (w, _) = at.weight(m.b, m.n, gemv.k);
-                maps.push(map(GEMV_TC_WEIGHT, w, m.n, gemv.k)?);
+            let first = map_at;
+            let mut push = |m: MapBytes| {
+                put(map_at, &m);
+                map_at += size_of::<MapBytes>() as u64;
+            };
+            push(map(GEMV_TC_ACT, at.slot(g.a), 1, g.k)?);
+            for m in &g.members {
+                let (w, _) = at.weight(m.b, m.n, g.k);
+                push(map(GEMV_TC_WEIGHT, w, m.n, g.k)?);
             }
-            layouts.push((first, gemv));
+            let args = g.args(at, |j| base + first + (j * size_of::<MapBytes>()) as u64);
+            put(
+                layout.args + (i * size_of::<GemvTcArgs>()) as u64,
+                bytes_of(&[args]),
+            );
         }
-        let maps_buf = upload(device, &bound, bytes_of(&maps))?;
-        let map_at = |i: usize| maps_buf.ptr() as u64 + (i * size_of::<MapBytes>()) as u64;
-        let args: Vec<GemvTcArgs> = (layouts.iter())
-            .map(|(first, g)| g.args(at, |i| map_at(first + i)))
-            .collect();
-        Ok(Self {
-            ops: upload(device, &bound, bytes_of(&ops))?,
-            lanes: upload(device, &bound, bytes_of(&lanes))?,
-            steps: upload(device, &bound, bytes_of(&args))?,
-            _maps: maps_buf,
-            counters: upload(
-                device,
-                &bound,
-                &vec![0u8; 4 * segment.counters.len().max(1)],
-            )?,
-            epochs: upload(device, &bound, &[0u8; 4 * PROGRAM_SMS])?,
-            stalls: upload(device, &bound, &[0u8; 4 * PROGRAM_SMS])?,
-        })
+        put(layout.ops, bytes_of(&ops));
+        put(layout.lanes, bytes_of(&lanes));
+        buffer.write(&bound, &host).map_err(UploadError::Cuda)?;
+        Ok(Self { buffer, at: layout })
+    }
+
+    /// The executor's six parameters: its ops, lanes table, steps' operands, counters, epochs and
+    /// stall flags.
+    fn params(&self) -> [*mut c_void; 6] {
+        let at = |offset: u64| self.buffer.ptr().wrapping_byte_add(offset as usize);
+        [
+            at(self.at.ops),
+            at(self.at.lanes),
+            at(self.at.args),
+            at(self.at.counters),
+            at(self.at.epochs),
+            at(self.at.stalls),
+        ]
     }
 
     /// Each SM's stall flag from the last [`Entry::NearMiss`] launch: 1 where a wait ran past its
     /// bound. Synchronous: it waits for the legacy default stream.
     pub fn stalls(&self) -> Result<Vec<u32>, CudaError> {
-        let host = self.stalls.download()?;
-        Ok((host.chunks(2))
+        let host = self.buffer.download()?;
+        let at = (self.at.stalls / 2) as usize;
+        Ok((host[at..at + 2 * PROGRAM_SMS].chunks(2))
             .map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16))
             .collect())
     }
@@ -274,7 +330,7 @@ impl<'a> IntoIterator for &'a MemberList {
     }
 }
 
-/// `step` as a B8 step of `template`: the opcodes `sm_assign::template_of` ports to it.
+/// `step` as a B8 step of `template`: the opcodes `program::template_of` ports to it.
 fn gemv_of(step: &CudaStep, template: Template) -> Option<Gemv> {
     let member = |b, c, n| Some(Member { b, c, n });
     match (template, *step) {
@@ -399,19 +455,10 @@ fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, Driver
 }
 
 /// `v`'s bytes. Every `T` here is plain words with no padding of its own (`Op`, `GemvTcArgs`,
-/// `u32`, a map's bytes).
+/// `u32`).
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     // SAFETY: `v` is `size_of_val(v)` initialized bytes, borrowed for the result's life.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
-}
-
-fn upload(device: &CudaDevice, _: &Bound<'_>, host: &[u8]) -> Result<DeviceBuffer, UploadError> {
-    let host = if host.is_empty() {
-        &[0u8; 16][..]
-    } else {
-        host
-    };
-    DeviceBuffer::upload_bytes(device, host).map_err(UploadError::Cuda)
 }
 
 const _: () = assert!(size_of::<Op>() == 32 && size_of::<MapBytes>().is_multiple_of(64));

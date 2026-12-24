@@ -557,11 +557,14 @@ fn step_record(s: &CudaStep) -> Value {
     json!({"kernel": kernel, "args": args, "player": player})
 }
 
-/// One tape's header: everything but its steps, from its types' own `Serialize`.
+/// One tape's header: everything but its steps and its megakernel segments, from its types' own
+/// `Serialize`. The segments are the passes' over the steps (`sm_assign::program`), which the
+/// model tests check (`cuda_tapes_fp8_body.rs`).
 fn tape_header(stem: &str, t: &CudaTape) -> Value {
     let mut v = serde_json::to_value(t).expect("the tape serializes");
     let m: &mut Map<String, Value> = v.as_object_mut().expect("a tape is an object");
     m.remove("steps");
+    m.remove("mega");
     // The rope tables by hand, the theta decoded: what the forward fills them with.
     let rotary = |r: Option<RotaryTable>| {
         r.map_or(Value::Null, |r| {

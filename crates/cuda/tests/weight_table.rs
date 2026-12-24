@@ -158,6 +158,7 @@ fn tape(weight_bytes: &'static [u64]) -> CudaTape {
         rotary_local: None,
         gemv_scratch: None,
         greedy: None,
+        mega: &[],
     }
 }
 

@@ -13,6 +13,7 @@ use scratchy_tensors::RopeTheta;
 use serde::Serialize;
 
 use crate::op_abi::CUDA_EXPERT_TILE_ROWS;
+use crate::program::{MegaSegment, template_of};
 use crate::step::{
     ARGMAX_CHUNK, ARGMAX_MAX_VOCAB, ATTN_BF16_HEAD_DIMS, ATTN_WINDOW_MULTIPLE, AddRmsNormBf16,
     AddRmsNormQuantFp8, AttnDecodeBf16, AttnPrefillBf16, CUDA_KV_BLOCK_SIZE, CudaStep, EmbedBf16,
@@ -513,6 +514,12 @@ pub struct CudaTape {
     /// written by its split launch and read by its merge). `None` when no step splits. Only those
     /// steps read or write it, and nothing in it outlives the step.
     pub gemv_scratch: Option<ArenaSpan>,
+    /// The megakernel segments (#62 §2, `program`), in step order: each a run of consecutive steps
+    /// the megakernel's executor plays in one cooperative launch, built at expansion by the
+    /// compiler's passes. Every step whose opcode has a template (`program::template_of`) is in
+    /// one, and no other step is: one lowering per opcode (`validate`). The steps between them
+    /// are the legacy chain's launches. Empty for a tape with no ported step.
+    pub mega: &'static [MegaSegment],
 }
 
 /// Which of the tape's reserved regions a [`TapeError`] names.
@@ -709,6 +716,10 @@ pub enum TapeError {
     QuantScratch { step: usize, span: ArenaSpan },
     /// The quantized rows are not each read by the fp8 GEMM they were written for.
     QuantChain { error: QuantChainError },
+    /// The `step`-th step is played by the megakernel and its opcode has no template, or the other
+    /// way round, or a megakernel segment's steps are not consecutive steps after the last
+    /// segment's, or its template, tiles or stages are not its step's (`program::template_of`).
+    Mega { step: usize },
     /// The `step`-th step's rope reads `table`, which is not the tape's rotary table (`None`
     /// when the tape has none).
     RotaryMismatch {
@@ -1003,6 +1014,11 @@ impl std::fmt::Display for TapeError {
                 "step {step} touches the quant scratch {span:?}, which only a quant write writes \
                  and only a multi-row fp8 GEMM reads, at one aligned span over no other region"
             ),
+            Self::Mega { step } => write!(
+                f,
+                "step {step} is played by the megakernel exactly when its opcode has a template, \
+                 in order, at its template's tiles: the tape's megakernel segments do not say so"
+            ),
             Self::QuantChain {
                 error: QuantChainError::Unquantized { step },
             } => write!(
@@ -1263,6 +1279,7 @@ impl CudaTape {
                 self.check_quant_scratch(step, s, quant)?;
             }
         }
+        self.check_mega()?;
         // Last, so a tape refused for any other fact names that one first.
         let want = GreedyArgmax::of(self.bucket_m, self.result);
         if self.greedy != want {
@@ -1272,6 +1289,34 @@ impl CudaTape {
             });
         }
         Ok(())
+    }
+
+    /// One lowering per opcode (#15): the megakernel segments' steps are the ported steps
+    /// ([`template_of`]), each segment consecutive steps after the last segment's, each step at its
+    /// template's tiles and stages.
+    fn check_mega(&self) -> Result<(), TapeError> {
+        let mut played = vec![false; self.steps.len()];
+        let mut next = 0usize;
+        for segment in self.mega {
+            let first = segment.steps.first().map_or(next, |s| s.step as usize);
+            if segment.steps.is_empty() || first < next {
+                return Err(TapeError::Mega { step: first });
+            }
+            for (i, s) in segment.steps.iter().enumerate() {
+                let step = s.step as usize;
+                let ported = self.steps.get(step).and_then(template_of);
+                let at = ported.map(|p| (p.template, p.tiles, p.stages));
+                if step != first + i || at != Some((s.template, s.tiles, s.stages)) {
+                    return Err(TapeError::Mega { step });
+                }
+                played[step] = true;
+            }
+            next = first + segment.steps.len();
+        }
+        match (self.steps.iter().zip(&played)).position(|(s, &p)| template_of(s).is_some() != p) {
+            Some(step) => Err(TapeError::Mega { step }),
+            None => Ok(()),
+        }
     }
 
     /// A grouped GEMM's members (#1049): two or three, each a GEMM of its own kernel's shape
@@ -2516,6 +2561,7 @@ mod tests {
         rotary_local: None,
         gemv_scratch: None,
         greedy: None,
+        mega: &[],
     };
 
     /// `GOOD` with its steps replaced by `step` alone.
@@ -3497,6 +3543,7 @@ mod tests {
             rotary_local: None,
             gemv_scratch: None,
             greedy: None,
+            mega: &[],
         }
     }
 
@@ -3983,6 +4030,7 @@ mod tests {
             TapeError::QuantChain {
                 error: QuantChainError::Overwritten { step: 1 },
             },
+            TapeError::Mega { step: 1 },
         ];
         for e in &all {
             match e {
@@ -4031,7 +4079,8 @@ mod tests {
                 | TapeError::MoeScratchTouched { .. }
                 | TapeError::GemvScratch { .. }
                 | TapeError::QuantScratch { .. }
-                | TapeError::QuantChain { .. } => {}
+                | TapeError::QuantChain { .. }
+                | TapeError::Mega { .. } => {}
             }
         }
         all
@@ -4127,7 +4176,86 @@ mod tests {
         rotary_local: None,
         gemv_scratch: None,
         greedy: Some(GreedyArgmax { width: 1024 }),
+        mega: &[],
     };
+
+    /// One lowering per opcode (`check_mega`): `steps` is a B8 step, the GEMV, then a B8 step,
+    /// each B8 step in its own segment at its template's tiles. Every near-miss is refused at
+    /// the step it names: a ported step left to the chain, a legacy step in a segment, a
+    /// template's tiles that are not the step's, segments out of order, a segment's steps not
+    /// consecutive.
+    #[test]
+    fn a_tapes_megakernel_segments_are_its_ported_steps_and_only_them() {
+        use crate::program::{MegaStep, Template};
+        let b8 = CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(0),
+            b: WeightIx(1),
+            c: ArenaOffset(1024),
+            m: 1,
+            n: 1024,
+            k: 512,
+            residual: None,
+        });
+        let steps: &'static [CudaStep] = Box::leak(Box::new([b8, ONE_ROW.steps[0], b8, b8]));
+        let at = |step: u32, tiles: u32| MegaStep {
+            step,
+            template: Template::GemvTc,
+            tiles,
+            stages: Template::GemvTc.stages(512),
+            level: step,
+            arrives: 0,
+            waits: &[],
+        };
+        let segment = |s: &[MegaStep]| MegaSegment {
+            steps: Box::leak(s.to_vec().into_boxed_slice()),
+            counters: &[],
+            streams: &[],
+            lanes: &[],
+        };
+        let tiles = template_of(&b8).unwrap().tiles;
+        let tape = |mega: Vec<MegaSegment>| CudaTape {
+            steps,
+            mega: Box::leak(mega.into_boxed_slice()),
+            ..ONE_ROW
+        };
+        let good = tape(vec![
+            segment(&[at(0, tiles)]),
+            segment(&[at(2, tiles), at(3, tiles)]),
+        ]);
+        assert_eq!(good.check_mega(), Ok(()));
+        for (why, mega, step) in [
+            (
+                "a ported step on the chain",
+                vec![segment(&[at(0, tiles)])],
+                2,
+            ),
+            (
+                "a legacy step in a segment",
+                vec![segment(&[at(0, tiles), at(1, tiles)])],
+                1,
+            ),
+            ("other tiles", vec![segment(&[at(0, tiles + 1)])], 0),
+            (
+                "segments out of order",
+                vec![
+                    segment(&[at(2, tiles), at(3, tiles)]),
+                    segment(&[at(0, tiles)]),
+                ],
+                0,
+            ),
+            (
+                "a segment's steps not consecutive",
+                vec![segment(&[at(0, tiles), at(2, tiles)])],
+                2,
+            ),
+        ] {
+            assert_eq!(
+                tape(mega).check_mega(),
+                Err(TapeError::Mega { step }),
+                "{why}"
+            );
+        }
+    }
 
     /// A GEMV whose `k` is off the launcher's 8-wide vector (`k` = 4) validates: `validate` checks
     /// the spans, and the launcher's own shape rule is what refuses it, at worker build (#1048,
@@ -4163,6 +4291,7 @@ mod tests {
             rotary_local: None,
             gemv_scratch: None,
             greedy: None,
+            mega: &[],
         };
         assert_eq!(t.validate(), Ok(()));
     }
@@ -4296,6 +4425,7 @@ mod tests {
             rotary_local: None,
             gemv_scratch: None,
             greedy: None,
+            mega: &[],
         }
     }
 

@@ -2724,7 +2724,10 @@ fn decode_layer_buckets() -> &'static [CudaTape] {
         },
     )
     .expect("the attention layer lowers at one row");
-    Box::leak(Box::new([static_tape(&one), ATTN_LAYER_M128]))
+    Box::leak(Box::new([
+        static_tape(&one).expect("the passes build its program"),
+        ATTN_LAYER_M128,
+    ]))
 }
 
 /// W7: a one-row tape whose result is a row the greedy argmax takes (the attention layer's 1,024
@@ -2962,7 +2965,7 @@ fn moe_buckets() -> &'static [CudaTape] {
                     },
                 )
                 .unwrap_or_else(|e| panic!("the MoE block lowers at m={m}: {e:?}"));
-                static_tape(&c)
+                static_tape(&c).expect("the passes build its program")
             })
             .collect()
     })
@@ -3104,6 +3107,7 @@ fn whole_arena_tape(bytes: u64) -> CudaTape {
         rotary_local: None,
         gemv_scratch: None,
         greedy: None,
+        mega: &[],
     }
 }
 
@@ -3209,7 +3213,7 @@ fn gemma_moe_buckets() -> &'static [CudaTape] {
         };
         let c = lower_canonical(&gemma_moe(512), GEMMA_MOE_FACTS, at)
             .unwrap_or_else(|e| panic!("the Gemma MoE block lowers at m=512: {e}"));
-        vec![static_tape(&c)]
+        vec![static_tape(&c).expect("the passes build its program")]
     })
 }
 
@@ -3239,7 +3243,7 @@ fn gemma_moe_block_buckets() -> &'static [CudaTape] {
                 };
                 let c = lower_canonical(&gemma_moe_block(m), GEMMA_MOE_BLOCK_FACTS, at)
                     .unwrap_or_else(|e| panic!("the Gemma MoE block lowers at m={m}: {e}"));
-                static_tape(&c)
+                static_tape(&c).expect("the passes build its program")
             })
             .collect()
     })
@@ -3256,7 +3260,10 @@ fn gemma_moe_small_buckets() -> &'static [CudaTape] {
         };
         let c = lower_canonical(&gemma_moe(1), GEMMA_MOE_FACTS, at)
             .unwrap_or_else(|e| panic!("the Gemma MoE block lowers at m=1: {e}"));
-        vec![static_tape(&c), gemma_moe_buckets()[0]]
+        vec![
+            static_tape(&c).expect("the passes build its program"),
+            gemma_moe_buckets()[0],
+        ]
     })
 }
 
@@ -3505,7 +3512,7 @@ fn gemma_rows_buckets() -> &'static [CudaTape] {
                 };
                 let c = lower_canonical(&gemma_rows(m), GEMMA_ROWS_FACTS, at)
                     .unwrap_or_else(|e| panic!("the Gemma row chain lowers at m={m}: {e}"));
-                static_tape(&c)
+                static_tape(&c).expect("the passes build its program")
             })
             .collect();
         let bytes = (t.iter().map(|t| t.arena.total_bytes))
@@ -3653,7 +3660,7 @@ fn gemma_mlp_buckets() -> &'static [CudaTape] {
         };
         let c = lower_canonical(&gemma_mlp(1), GEMMA_MLP_FACTS, at)
             .unwrap_or_else(|e| panic!("the Gemma MLP lowers at m=1: {e}"));
-        vec![static_tape(&c)]
+        vec![static_tape(&c).expect("the passes build its program")]
     })
 }
 
@@ -3793,7 +3800,7 @@ fn qwen_route_at_128() -> &'static [CudaTape] {
         };
         let c = lower_canonical(&gemma_moe(1), GEMMA_MOE_FACTS, at)
             .unwrap_or_else(|e| panic!("the Gemma MoE block lowers at m=1: {e}"));
-        let tape = static_tape(&c);
+        let tape = static_tape(&c).expect("the passes build its program");
         let steps: Vec<CudaStep> = (tape.steps.iter())
             .map(|&s| match s {
                 CudaStep::MoeRoute(r) => {
@@ -3926,7 +3933,7 @@ fn gemma_attn_buckets() -> &'static [CudaTape] {
                 };
                 let c = lower_canonical(&gemma_attn(m), GEMMA_ATTN_FACTS, at)
                     .unwrap_or_else(|e| panic!("the Gemma sliding layer lowers at m={m}: {e}"));
-                static_tape(&c)
+                static_tape(&c).expect("the passes build its program")
             })
             .collect();
         let mut t = lowered.clone();
@@ -4372,7 +4379,7 @@ fn gg_buckets(
             };
             let c = lower_canonical(&lower(m), GEMMA_ATTN_FACTS, at)
                 .unwrap_or_else(|e| panic!("the Gemma {name} lowers at m={m}: {e}"));
-            static_tape(&c)
+            static_tape(&c).expect("the passes build its program")
         })
         .collect();
     let bytes = (t.iter().map(|t| t.arena.total_bytes))
@@ -5073,7 +5080,10 @@ fn w4_tapes(
     };
     let off = (plan_canonical_folding(l, facts, at, off_facts).and_then(lower_plan))
         .expect("the one-row tape lowers without them");
-    [static_tape(&on), static_tape(&off)]
+    [
+        static_tape(&on).expect("the passes build its program"),
+        static_tape(&off).expect("the passes build its program"),
+    ]
 }
 
 /// Play bucket 0 and bucket 1 of a worker over `[on, off]` on `x` (KV and GDN as `kv`, `gdn`, the
@@ -5364,6 +5374,7 @@ fn the_sampled_row_is_the_every_row_forwards_last_row_bit_for_bit() {
                 rows,
             };
             static_tape(&lower_canonical(&l, QWEN3_5_FACTS, at).expect("the decoder lowers"))
+                .expect("the passes build its program")
         };
         let tapes: &'static [CudaTape; 2] = Box::leak(Box::new([
             lowered(ResultRows::Every),

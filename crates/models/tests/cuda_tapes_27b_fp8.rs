@@ -16,7 +16,7 @@
 pub mod chains;
 
 use scratchy_target_cuda_models::qwen3_5::qwen3_8_27b_fp8_dynamic_per_channel::{
-    CUDA_PROGRAMS, CUDA_TAPES, CUDA_UNLOWERED, CUDA_WEIGHTS,
+    CUDA_TAPES, CUDA_UNLOWERED, CUDA_WEIGHTS,
 };
 
 include!("common/cuda_tapes_fp8_body.rs");

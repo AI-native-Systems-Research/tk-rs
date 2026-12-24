@@ -156,8 +156,6 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
             alias: "__cp",
             path: "::scratchy_target_cuda::program",
             types: &[
-                "Program",
-                "Segment",
                 "MegaSegment",
                 "MegaStep",
                 "Template",
@@ -1001,8 +999,9 @@ fn baked<T: Clone>(v: &[T]) -> &'static [T] {
     Box::leak(v.to_vec().into_boxed_slice())
 }
 
-/// `c` as the `CudaTape` its static spells.
-pub fn static_tape(c: &CudaCanonical) -> CudaTape {
+/// `c` as the `CudaTape` its static spells, its megakernel segments built by the passes
+/// (`sm_assign::program`): refused when a pass refuses the program.
+pub fn static_tape(c: &CudaCanonical) -> Result<CudaTape, crate::sm_assign::ProgramError> {
     let CudaCanonical {
         bucket_m,
         colour_bytes,
@@ -1012,8 +1011,8 @@ pub fn static_tape(c: &CudaCanonical) -> CudaTape {
         result,
         weight_bytes,
         steps,
-        // The program's, not the tape's: the warp colouring reads it (`CUDA_PROGRAMS`).
-        levels: _,
+        // The passes', not the tape's: the warp colouring reads it.
+        levels,
         rotary,
         rotary_local,
         kv,
@@ -1022,7 +1021,8 @@ pub fn static_tape(c: &CudaCanonical) -> CudaTape {
         gemv_scratch,
         greedy,
     } = c;
-    CudaTape {
+    let mega = crate::sm_assign::static_program(&crate::sm_assign::program(steps, levels)?);
+    Ok(CudaTape {
         bucket_m: *bucket_m,
         arena: ArenaLayout {
             colour_bytes: baked(colour_bytes),
@@ -1084,7 +1084,8 @@ pub fn static_tape(c: &CudaCanonical) -> CudaTape {
         moe: *moe,
         gemv_scratch: *gemv_scratch,
         greedy: *greedy,
-    }
+        mega,
+    })
 }
 
 /// The seam: `input`'s CUDA tapes as the tokens of `CUDA_TAPES` and `CUDA_UNLOWERED`, its weight
@@ -1096,7 +1097,8 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
     let model = lower_model(input).unwrap_or_else(|e| panic!("[cuda emit] {stem}: {e}"));
     let tapes: Vec<TokenStream> = (model.tapes.iter())
         .map(|c| {
-            let tape = static_tape(c);
+            let tape = static_tape(c)
+                .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m));
             tape.validate().unwrap_or_else(|error| {
                 let e = ModelRefusal::Tape {
                     m: c.bucket_m,
@@ -1104,33 +1106,16 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
                 };
                 panic!("[cuda emit] {stem}: {e}")
             });
-            const_tokens(&CUDA_MODULES, &tape)
-                .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m))
-        })
-        .collect();
-    let programs: Vec<TokenStream> = (model.tapes.iter())
-        .map(|c| {
-            let built = crate::sm_assign::program(&c.steps, &c.levels)
-                .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m));
-            let program = crate::sm_assign::static_program(&built);
-            let reordered = (built.iter())
-                .filter(|s| match s {
-                    crate::sm_assign::BuiltSegment::Mega(m) => {
-                        let order = crate::warp_colour::play_order(&m.steps);
-                        order.iter().enumerate().any(|(i, &o)| i != o)
-                    }
-                    crate::sm_assign::BuiltSegment::Legacy { .. } => false,
-                })
-                .count();
+            let entries: usize = (tape.mega.iter())
+                .map(|m| m.streams.iter().map(|s| s.len()).sum::<usize>())
+                .sum();
             eprintln!(
-                "[cuda emit] {stem}: m={}: program of {} segments, {} stream entries, {} \
-                 segments in wave order not tape order",
+                "[cuda emit] {stem}: m={}: {} megakernel segments, {} stream entries",
                 c.bucket_m,
-                program.segments.len(),
-                program.entries(),
-                reordered
+                tape.mega.len(),
+                entries
             );
-            const_tokens(&CUDA_MODULES, &program)
+            const_tokens(&CUDA_MODULES, &tape)
                 .unwrap_or_else(|e| panic!("[cuda emit] {stem}: m={}: {e}", c.bucket_m))
         })
         .collect();
@@ -1167,12 +1152,6 @@ pub fn emit_model(input: &TargetModelInput) -> TokenStream {
         pub static CUDA_TAPES: &[::scratchy_target_cuda::tape::CudaTape] = {
             #preamble
             &[ #(#tapes),* ]
-        };
-        /// Each tape's megakernel program (#62 §2): its segments and each SM's stream, parallel
-        /// to `CUDA_TAPES`. Every field a constant built at expansion.
-        pub static CUDA_PROGRAMS: &[::scratchy_target_cuda::program::Program] = {
-            #preamble
-            &[ #(#programs),* ]
         };
         /// How the checkpoint fills each weight index the tapes read, parallel to every tape's
         /// `weight_bytes`: what `runtime::load_weights` plays. `None` for an index no step reads.

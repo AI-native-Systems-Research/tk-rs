@@ -27,7 +27,7 @@ fn lowered(lower: fn(u32) -> LoweredDecode) -> Vec<CudaTape> {
             };
             let c = lower_canonical(&lower(m), GEMMA_ATTN_FACTS, at)
                 .unwrap_or_else(|e| panic!("lowers at m={m}: {e}"));
-            static_tape(&c)
+            static_tape(&c).expect("the passes build its program")
         })
         .collect()
 }
