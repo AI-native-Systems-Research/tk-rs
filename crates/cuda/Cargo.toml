@@ -20,6 +20,10 @@ description = "NVIDIA CUDA backend for scratchy: the per-opcode ABI as declared 
 #            H100 run is its only gate.
 #            The runtime is on `cuda-core`, whose bindings need a CUDA 13+ toolkit's `cuda.h` and
 #            libclang at build time, and load `libcuda` at run time.
+#            It also builds the megakernel's executor (`oxide/crates/executor`, #67) with `cargo
+#            oxide build` and ptxas into `executor.cubin`, embedded and loaded at boot: the oxide
+#            toolchain (`scripts/oxide-setup.sh`) must be installed. Transitional: the cutover
+#            deletes nvcc and the `.cu` kernels, leaving cargo-oxide and ptxas.
 [features]
 nvcc = ["dep:cuda-core"]
 

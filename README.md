@@ -55,7 +55,10 @@ target/release/cuda serve /path/to/Qwen3.8-27B-FP8-dynamic --kv-cache-dtype fp8
 
 The `nvcc` feature compiles `kernels/*.cu` for `sm_90a` (WGMMA and TMA) with `-std=c++20` and
 links them. It needs CUDA 13+ `nvcc` on `PATH` and libclang (the runtime's `cuda-core` bindings),
-and the binary an H100. Without it the workspace builds on any host with no CUDA toolchain, and
+and the binary an H100. It also builds the megakernel's executor (`oxide/crates/executor`) with
+`cargo oxide build` and `ptxas` into a cubin the binary embeds, so it needs the oxide toolchain:
+`scripts/oxide-setup.sh` installs it (LLVM 21, `oxide/rust-toolchain.toml`'s toolchain,
+`cargo-oxide`), and `eval "$(scripts/oxide-setup.sh --env)"` sets its variables. Without it the workspace builds on any host with no CUDA toolchain, and
 `cuda` refuses to start a worker, naming the feature. The worker samples greedily only, and refuses
 any other sampling request when it is submitted.
 

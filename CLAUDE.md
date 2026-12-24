@@ -45,8 +45,9 @@ adds this law to scratchy's:
 
 FP8 models only: name `quant/fp8-dynamic-per-channel` with one of `model/qwen3.8-27b-text-only`,
 `model/qwen3.6-35b-a3b` or `model/gemma-4-26b-a4b-it`; any other scope panics at build time. The
-`nvcc` feature compiles the kernels for `sm_90a` and needs CUDA 13+ `nvcc` and libclang; its tests
-need an H100, and the H100 run (`scripts/README.md`) is their only gate. Without `nvcc` this builds
+`nvcc` feature compiles the kernels for `sm_90a` and needs CUDA 13+ `nvcc` and libclang, and builds
+the megakernel's executor (`oxide/crates/executor`) with the oxide toolchain
+(`scripts/oxide-setup.sh`: LLVM 21, `oxide/`'s nightly, `cargo-oxide`); its tests need an H100, and the H100 run (`scripts/README.md`) is their only gate. Without `nvcc` this builds
 anywhere.
 
 Cargo fetches scratchy over `https`; if git rewrites `https://github.com/` to SSH, set
