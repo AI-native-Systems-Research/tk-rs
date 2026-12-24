@@ -529,7 +529,15 @@ unsafe fn run<const NEAR: bool>(
         stalled,
         epoch,
     };
-    let program = |lane: u32| unsafe {
+    // Each warp's lane and that lane's program, read before the setup below so the read's latency
+    // runs under it: the warp's first op fetch waits on nothing else.
+    let w = warpid();
+    let lane = if w < PRODUCER_WARPS {
+        w % LANES
+    } else {
+        (w - PRODUCER_WARPS) / Warpgroup::GROUP_WARPS
+    };
+    let program = unsafe {
         let slot = lane_slot(sm, lane);
         (*lanes.add(2 * slot), *lanes.add(2 * slot + 1))
     };
@@ -549,18 +557,16 @@ unsafe fn run<const NEAR: bool>(
             i32::sts(stalled, 0);
         }
         thread::sync_threads();
-        let w = warpid();
         if w < PRODUCER_WARPS {
             Warpgroup::decrease_registers::<PRODUCER_REGS>();
             if w < LANES {
-                play::<NEAR, PRODUCER>(&lane_of(w), steps, counters, program(w));
+                play::<NEAR, PRODUCER>(&lane_of(lane), steps, counters, program);
             } else if w < 2 * LANES {
-                fetch(&lane_of(w - LANES), ops, program(w - LANES));
+                fetch(&lane_of(lane), ops, program);
             }
         } else {
             Warpgroup::increase_registers::<CONSUMER_REGS>();
-            let lane = (w - PRODUCER_WARPS) / Warpgroup::GROUP_WARPS;
-            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program(lane));
+            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
         }
         thread::sync_threads();
         if tid == 0 {
