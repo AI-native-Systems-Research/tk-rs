@@ -16,7 +16,9 @@
 //!   [`target`] of the two.
 //!
 //! The executor fetches its lanes' ops into shared memory [`CHUNK`] ops at a time, double
-//! buffered (TK's `prototype/interpreter/`).
+//! buffered (TK's `prototype/interpreter/`). The maps, steps, ops and lanes table are one
+//! read-only head, back to back before the counters, which the grid prefetches into L2 at start,
+//! each CTA its [`PREFETCH_LINE`]s.
 
 use crate::counter::Target;
 use crate::machine::{BarrierClass, H100_SXM, H100_WARP_SPEC, WarpRole};
@@ -42,6 +44,13 @@ pub const CHUNK: u32 = 8;
 
 /// One instruction buffer's bytes; a lane holds two.
 pub const CHUNK_BYTES: u32 = CHUNK * OP_WORDS as u32 * 4;
+
+/// The bytes one `prefetch.global.L2` of the segment's head brings in: an L2 line.
+pub const PREFETCH_LINE: usize = 128;
+
+/// One tensor map's bytes in the head, each at a multiple of them (`CUtensorMap`'s 64-byte
+/// alignment, and a whole L2 line).
+pub const MAP_BYTES: usize = 128;
 
 /// What one lane of the executor takes of its CTA: the widest template lane, B8's.
 pub const LANE_FOOTPRINT: Footprint = B8.footprint();

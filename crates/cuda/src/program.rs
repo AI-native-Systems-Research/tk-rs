@@ -206,8 +206,9 @@ pub struct MegaStep {
     /// Its wave level (scratchy's `wave_levels`, `CudaCanonical::levels`): the warp colouring's
     /// priority.
     pub level: u32,
-    /// The index of the counter this step's tiles arrive on (in [`MegaSegment::counters`]).
-    pub arrives: u32,
+    /// The index of the counter this step's tiles arrive on (in [`MegaSegment::counters`]); none
+    /// when no later step of the segment waits on it.
+    pub arrives: Option<u32>,
     /// The counters it waits for, by index; at most [`MAX_WAITS`].
     pub waits: &'static [u32],
 }

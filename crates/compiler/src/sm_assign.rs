@@ -7,14 +7,18 @@
 //!
 //! - **Partition.** Each step is split into the tiles its template computes, counted by the
 //!   template's shape (`template::B8`), the same consts the device template is written from.
-//! - **Assignment.** A step's tiles go to the 132 SMs as contiguous runs, the first `tiles % 132`
-//!   SMs one tile more, so every SM's weight bytes for the step differ by at most one tile's: a
-//!   decode GEMV's tiles are equal in bytes. Each SM's run is one run-length [`Entry`].
+//! - **Assignment.** A step's tiles go to the 132 SMs as contiguous runs, SM `s` tiles
+//!   `⌈s · tiles / 132⌉ ..` ([`sm_run`]), so every SM's weight bytes for the step differ by at
+//!   most one tile's (a decode GEMV's tiles are equal in bytes) and the SMs with one tile more,
+//!   or the only SMs with any when a step has fewer tiles than SMs (every decode GEMV), spread
+//!   evenly over the grid: packed onto its first CTAs they would share TPCs and leave others
+//!   idle. Each SM's run is one run-length [`Entry`].
 //! - **Counters.** A step waits on an earlier step of its segment's counter, for all of its tiles,
 //!   when it reads what that step wrote, or writes what that step read or wrote: a decode GEMV's
 //!   every tile reads the whole input row (#15 B1), so a consumer tile depends on every producer
 //!   tile, and an SM must not overwrite a buffer another SM still reads. The target is the earlier
-//!   step's tile count.
+//!   step's tile count. A step no later step of its segment waits on takes no counter: the
+//!   segment's end, a kernel boundary, orders it before every later reader.
 //! - **Colouring.** Stage 5 ([`crate::warp_colour`]) then colours each SM's runs onto its lanes
 //!   in play order: the segment's streams.
 //! - **Sync.** Stage 6 ([`crate::sync_insert`]) derives each lane's arrives and waits from the
@@ -94,14 +98,17 @@ impl std::fmt::Display for ProgramError {
     }
 }
 
-/// SM `sm`'s run of `tiles` tiles split over [`PROGRAM_SMS`]: `(first, count)`, the first
-/// `tiles % 132` SMs one tile more. `count` 0 when the step has fewer tiles than SMs.
+/// SM `sm`'s run of `tiles` tiles split over [`PROGRAM_SMS`]: `(first, count)`, tiles
+/// `⌈sm · tiles / 132⌉ .. ⌈(sm + 1) · tiles / 132⌉`, so tile `j` is SM `⌊j · 132 / tiles⌋`'s.
+/// `count` 0 on the SMs between a step's tiles when it has fewer tiles than SMs.
 pub const fn sm_run(tiles: u32, sm: u32) -> (u32, u32) {
-    let sms = PROGRAM_SMS as u32;
-    let (base, extra) = (tiles / sms, tiles % sms);
-    let count = base + if sm < extra { 1 } else { 0 };
-    let first = sm * base + if sm < extra { sm } else { extra };
-    (first, count)
+    let (first, end) = (run_start(tiles, sm), run_start(tiles, sm + 1));
+    (first, end - first)
+}
+
+/// The first tile of SM `sm`'s run ([`sm_run`]).
+const fn run_start(tiles: u32, sm: u32) -> u32 {
+    (sm as u64 * tiles as u64).div_ceil(PROGRAM_SMS as u64) as u32
 }
 
 /// One step of a built segment, owned: [`MegaStep`]'s fields with its waits a `Vec`.
@@ -112,7 +119,7 @@ pub struct BuiltStep {
     pub tiles: u32,
     pub stages: u32,
     pub level: u32,
-    pub arrives: u32,
+    pub arrives: Option<u32>,
     pub waits: Vec<u32>,
 }
 
@@ -184,11 +191,6 @@ fn mega(
                 waits: producers.len(),
             });
         }
-        let arrives = mega.counters.len() as u32;
-        mega.counters.push(Counter {
-            producer: step,
-            arrivals: tiles,
-        });
         touched.push((reads, writes));
         let at = mega.steps.len() as u32;
         mega.steps.push(BuiltStep {
@@ -197,7 +199,7 @@ fn mega(
             tiles,
             stages,
             level: levels[i],
-            arrives,
+            arrives: None,
             waits: producers,
         });
         for (sm, runs) in mega.runs.iter_mut().enumerate() {
@@ -205,6 +207,18 @@ fn mega(
             if count > 0 {
                 runs.push(Run { at, first, count });
             }
+        }
+    }
+    // A counter for each step a later step waits on, in step order; a step no step waits on
+    // releases nothing.
+    for at in 0..mega.steps.len() {
+        if mega.steps.iter().any(|s| s.waits.contains(&(at as u32))) {
+            let s = &mut mega.steps[at];
+            s.arrives = Some(mega.counters.len() as u32);
+            mega.counters.push(Counter {
+                producer: s.step,
+                arrivals: s.tiles,
+            });
         }
     }
     mega.streams = crate::warp_colour::colour(&mega).map_err(ProgramError::Colour)?;

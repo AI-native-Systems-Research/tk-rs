@@ -33,8 +33,8 @@ use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
 
 use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
-    CHUNK, CHUNK_BYTES, GEMV_TC_ACT, GEMV_TC_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, OP_READERS,
-    OP_WORDS, OpCode, SMEM, THREADS, TemplateId, lane_slot, target,
+    CHUNK, CHUNK_BYTES, GEMV_TC_ACT, GEMV_TC_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, MAP_BYTES,
+    OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, SMEM, THREADS, TemplateId, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{B8, SMEM_ALIGN, named_barrier};
@@ -474,10 +474,35 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
     }
 }
 
+/// CTA `sm`'s share of the segment's read-only head `[head, end)` (its maps, operands, ops and
+/// lanes table) into L2, lines `sm, sm + 132, ..` (one CTA a SM), then every map of the head
+/// (`[head, steps)`) into the SM's descriptor cache. Every CTA's first reads are a chain of them
+/// (its lanes slot, its ops, its step's operands, the step's maps), each a miss after the layers
+/// between two launches flushed L2; striped over the grid, the misses are taken at once.
+#[inline(always)]
+unsafe fn prefetch_head(head: *const u8, (steps, end): (*const u8, *const u8), sm: u32) {
+    let lines = (end as usize - head as usize).div_ceil(PREFETCH_LINE);
+    let mut line = sm as usize;
+    while line < lines {
+        let at = unsafe { head.add(line * PREFETCH_LINE) };
+        unsafe { ptx_asm!("prefetch.global.L2 [%0];", in("l") at, clobber("memory")) };
+        line += thread::gridDim_x() as usize;
+    }
+    // `gl::prefetch_tma`'s instruction, on each map's address whatever its box.
+    let mut map = head;
+    while map < steps {
+        unsafe {
+            ptx_asm!("{prefetch.tensormap [%0];}", in("l") map, clobber("memory"));
+            map = map.add(MAP_BYTES);
+        }
+    }
+}
+
 /// The executor's body: `NEAR` the near-miss's.
 #[inline(always)]
 unsafe fn run<const NEAR: bool>(
     (bars, stalled): (u32, u32),
+    head: *const u8,
     ops: *const u32,
     lanes: *const u32,
     steps: *const GemvTcArgs,
@@ -486,6 +511,11 @@ unsafe fn run<const NEAR: bool>(
     stalls: *mut u32,
 ) {
     let (tid, sm) = (thread::threadIdx_x(), thread::blockIdx_x());
+    // The near-miss takes no prefetch: a speed hint its hang does not depend on, and the
+    // registers its bounded waits need.
+    if !NEAR && tid == 0 {
+        unsafe { prefetch_head(head, (steps as *const u8, counters as *const u8), sm) };
+    }
     let epoch = unsafe { *epochs.add(sm as usize) };
     let smem = DynamicSharedArray::<u8, 1024>::get_raw();
     let base = unsafe { cvta_generic_to_shared_u32(smem) };
@@ -543,13 +573,15 @@ unsafe fn run<const NEAR: bool>(
 }
 
 /// The executor: grid one CTA on each of the device's SMs, `executor::THREADS` threads,
-/// `executor::SMEM` bytes of dynamic shared memory, launched cooperatively. `ops` is every lane's
-/// program, `lanes` each lane's `(first op, ops)` by `executor::lane_slot`, `steps` the segment's
-/// steps' operands, `counters` its grid counters, `epochs` the launches each SM has played (read,
-/// then bumped at the end). `stalls` is unwritten.
+/// `executor::SMEM` bytes of dynamic shared memory, launched cooperatively. `head` is the start of
+/// the segment's read-only data, which runs to `counters`; `ops` is every lane's program, `lanes`
+/// each lane's `(first op, ops)` by `executor::lane_slot`, `steps` the segment's steps' operands,
+/// `counters` its grid counters, `epochs` the launches each SM has played (read, then bumped at
+/// the end). `stalls` is unwritten.
 #[kernel]
 #[launch_bounds(384, 1)]
 pub unsafe fn executor(
+    head: *const u8,
     ops: *const u32,
     lanes: *const u32,
     steps: *const GemvTcArgs,
@@ -564,16 +596,17 @@ pub unsafe fn executor(
             cvta_generic_to_shared_u32(&raw const BARS as *const u8),
             cvta_generic_to_shared_u32(&raw const STALLED as *const u8),
         );
-        run::<false>(shared, ops, lanes, steps, counters, epochs, stalls)
+        run::<false>(shared, head, ops, lanes, steps, counters, epochs, stalls)
     }
 }
 
 /// [`executor`] with B8's near-miss: its consumer skips its ring release for a tile whose first
-/// weight scale is 0, and every ring and counter wait is bounded. `stalls[sm]` is 1 when SM `sm`
+/// weight scale is 0, and every ring and counter wait is bounded; it prefetches no head. `stalls[sm]` is 1 when SM `sm`
 /// saw a wait run past the bound (the skip's hang), else 0.
 #[kernel]
 #[launch_bounds(384, 1)]
 pub unsafe fn executor_near_miss(
+    head: *const u8,
     ops: *const u32,
     lanes: *const u32,
     steps: *const GemvTcArgs,
@@ -588,7 +621,7 @@ pub unsafe fn executor_near_miss(
             cvta_generic_to_shared_u32(&raw const BARS as *const u8),
             cvta_generic_to_shared_u32(&raw const STALLED as *const u8),
         );
-        run::<true>(shared, ops, lanes, steps, counters, epochs, stalls)
+        run::<true>(shared, head, ops, lanes, steps, counters, epochs, stalls)
     }
 }
 

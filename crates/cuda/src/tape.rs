@@ -4203,7 +4203,7 @@ mod tests {
             tiles,
             stages: Template::GemvTc.stages(512),
             level: step,
-            arrives: 0,
+            arrives: None,
             waits: &[],
         };
         let segment = |s: &[MegaStep]| MegaSegment {

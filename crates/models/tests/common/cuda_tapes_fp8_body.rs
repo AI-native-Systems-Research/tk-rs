@@ -533,8 +533,8 @@ fn only_the_decode_tape_runs_the_greedy_argmax() {
 
 /// Stage 4 (#63) on the emitted tapes' megakernel segments: they cover every ported step once, in
 /// order, and no other step (`validate`'s one lowering per opcode); every tile of a megakernel
-/// step runs once, on contiguous runs whose SMs differ by at most one tile; and every counter's
-/// arrivals are its producer's tiles, waited on only by later steps of its segment.
+/// step runs once, on contiguous runs whose SMs differ by at most one tile; and a step has a
+/// counter exactly when a later step of its segment waits on it, its arrivals the step's tiles.
 #[test]
 fn every_program_covers_its_tape_and_balances_its_tiles() {
     use scratchy_target_cuda::program::{PROGRAM_SMS, template_of};
@@ -550,8 +550,17 @@ fn every_program_covers_its_tape_and_balances_its_tiles() {
                     .unwrap_or_else(|| panic!("m={m}: step {} has no template", s.step));
                 assert_eq!(s.tiles, ported.tiles, "m={m}: step {}'s tiles", s.step);
                 assert_eq!(s.stages, ported.stages, "m={m}: step {}'s stages", s.step);
-                let c = mega.counters[s.arrives as usize];
-                assert_eq!((c.producer, c.arrivals), (s.step, s.tiles));
+                let waited = (mega.steps.iter()).any(|x| x.waits.contains(&(i as u32)));
+                assert_eq!(
+                    s.arrives.is_some(),
+                    waited,
+                    "m={m}: step {} has a counter exactly when a step waits on it",
+                    s.step
+                );
+                if let Some(a) = s.arrives {
+                    let c = mega.counters[a as usize];
+                    assert_eq!((c.producer, c.arrivals), (s.step, s.tiles));
+                }
                 assert!(
                     s.waits.iter().all(|&w| (w as usize) < i),
                     "m={m}: step {} waits only on earlier steps of its segment",

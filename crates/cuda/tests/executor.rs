@@ -30,13 +30,13 @@ use std::time::Instant;
 use common::fp8::quantize_rows;
 use common::numerics::bf16_inputs;
 use scratchy_target_cuda::kernels::{self, B8Store};
-use scratchy_target_cuda::program::MegaSegment;
+use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
     CudaStep, GemmBf16, GemmGroupBf16, GroupMember, QuantRowsFp8, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda_compiler::sm_assign::{program, static_program};
+use scratchy_target_cuda_compiler::sm_assign::{program, sm_run, static_program};
 
 fn h100() -> CudaDevice {
     common::watchdog::arm();
@@ -406,11 +406,14 @@ fn the_template_near_miss_skipping_an_internal_arrive_is_caught() {
         .filter(|(_, s)| **s != 0)
         .map(|(sm, _)| sm)
         .collect();
-    // Tile 5 is SM 5's (64 tiles over 132 SMs, one each, on lane 0).
+    // Tile 5's SM (64 tiles over 132 SMs, one each, on lane 0): stage 4's.
+    let sm = (0..PROGRAM_SMS as u32)
+        .find(|&sm| sm_run(64, sm) == (5, 1))
+        .expect("tile 5 runs alone on one SM") as usize;
     println!("EXEC near-miss stalled SMs {hit:?}");
     assert_eq!(
         hit,
-        vec![5],
+        vec![sm],
         "the skip hangs its own SM's ring, and only it"
     );
     // The correct executor plays the same data, the zero scale included, to the legacy bits.

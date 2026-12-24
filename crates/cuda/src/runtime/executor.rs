@@ -18,8 +18,8 @@ use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
-    ENTRY, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GemvTcArgs, NEAR_MISS_ENTRY, Op, SMEM,
-    THREADS, TemplateId,
+    ENTRY, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY,
+    Op, PREFETCH_LINE, SMEM, THREADS, TemplateId,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
@@ -93,7 +93,7 @@ impl Executor {
         let mut params = args
             .each_mut()
             .map(|a| std::ptr::from_mut(a).cast::<c_void>());
-        // SAFETY: `params` points at `args`, live for the call: the executor's six pointers, each
+        // SAFETY: `params` points at `args`, live for the call: the executor's seven pointers, each
         // into the segment's live buffer; the function is the loaded module's; the caller's for
         // the rest.
         check(
@@ -179,8 +179,9 @@ struct Layout {
 }
 
 impl Layout {
-    /// `maps` tensor maps first (each 64-aligned), then `steps` operands, `ops` ops, `lanes` lane
-    /// words and `counters` counters, then the epochs and the stall flags, a u32 a SM each.
+    /// `maps` tensor maps first (each 64-aligned), then `steps` operands, `ops` ops and `lanes`
+    /// lane words, the read-only head the executor prefetches (`executor::PREFETCH_LINE`), then
+    /// `counters` counters, the epochs and the stall flags, a u32 a SM each.
     fn new(maps: usize, steps: usize, ops: usize, lanes: usize, counters: usize) -> Self {
         let mut end = 0u64;
         let mut part = |bytes: usize, align: u64| {
@@ -188,7 +189,7 @@ impl Layout {
             end = at + bytes as u64;
             at
         };
-        let _maps = part(maps * size_of::<MapBytes>(), 128);
+        let _maps = part(maps * MAP_BYTES, 128);
         let args = part(steps * size_of::<GemvTcArgs>(), 16);
         let ops = part(ops * size_of::<Op>(), 32);
         let lanes = part(lanes * 4, 16);
@@ -207,8 +208,8 @@ impl Layout {
     }
 }
 
-/// A tensor map's 128 bytes.
-type MapBytes = [u8; 128];
+/// A tensor map's bytes (`executor::MAP_BYTES`).
+type MapBytes = [u8; MAP_BYTES];
 
 impl DeviceSegment {
     /// `segment`'s program over `tape_steps` (its tape's steps, which its steps index), its
@@ -277,11 +278,12 @@ impl DeviceSegment {
         Ok(Self { buffer, at: layout })
     }
 
-    /// The executor's six parameters: its ops, lanes table, steps' operands, counters, epochs and
-    /// stall flags.
-    fn params(&self) -> [*mut c_void; 6] {
+    /// The executor's seven parameters: its head, ops, lanes table, steps' operands, counters,
+    /// epochs and stall flags.
+    fn params(&self) -> [*mut c_void; 7] {
         let at = |offset: u64| self.buffer.ptr().wrapping_byte_add(offset as usize);
         [
+            at(0),
             at(self.at.ops),
             at(self.at.lanes),
             at(self.at.args),
@@ -461,4 +463,8 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-const _: () = assert!(size_of::<Op>() == 32 && size_of::<MapBytes>().is_multiple_of(64));
+const _: () = assert!(
+    size_of::<Op>() == 32
+        && MAP_BYTES == size_of::<sys::CUtensorMap>()
+        && MAP_BYTES.is_multiple_of(PREFETCH_LINE)
+);
