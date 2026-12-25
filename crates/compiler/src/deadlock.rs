@@ -116,14 +116,14 @@ enum Act {
     UseAll { first: u32, end: u32 },
 }
 
-/// The ring a lane's template plays through: its stages. `None` for a template with no ring.
+/// The ring a lane's template plays through: its stages.
 pub type StagesOf = fn(Template) -> u32;
 
-/// A template's ring stages, as its type declares them.
+/// A template's ring stages, as its type declares them; a template with no ring plays none of
+/// its loads, so its lane's ring is the lane's (`executor::RING_STAGES`) whatever it says.
 pub fn template_stages(t: Template) -> u32 {
-    match t {
-        Template::GemvTc => scratchy_target_cuda::template::B8.stages,
-    }
+    t.shape()
+        .map_or(scratchy_target_cuda::executor::RING_STAGES, |s| s.stages)
 }
 
 /// The deadlock check over a segment, under the templates' declared ops and rings.

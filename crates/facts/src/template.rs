@@ -4,12 +4,17 @@
 //! A template's device code (`oxide/`) writes its shared tiles and its ring from these consts, and
 //! the partition pass (`crates/compiler`) splits a step into the tiles the template computes by
 //! the same consts: one shape, read by both, so a tile instruction is always one template tile.
+//!
+//! The decode GEMVs take `m` activation rows (#69): a WGMMA column is one row, so one activation
+//! box of `act_rows` rows rides one stream of the weight ([`GemvTcShape::blocks`] past it), the
+//! rows past `m` TMA's zero fill: [`B8`]'s box to 32 rows, [`B8_WIDE`]'s past them ([`wide_box`],
+//! the one place a box is picked).
 
 use crate::machine::{H100_SXM, H100_WARP_SPEC, MachineFacts, WarpRole, WarpSpecFacts};
 
 /// The tensor-core decode GEMV's shape (B8, `oxide/crates/spike-b8`): a CTA's `rows` weight rows
 /// over the whole K, `k_step` columns a ring stage, against an activation box of `act_rows` rows
-/// (WGMMA's N: one real row, the rest TMA's zero fill), through a ring of `stages`.
+/// (WGMMA's N: one activation row a column), through a ring of `stages`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcShape {
     /// Weight rows a tile: the WGMMA's M side, and the multiple every `n` and `k` is.
@@ -32,7 +37,29 @@ impl GemvTcShape {
     pub const fn k_steps(&self, k: u32) -> u32 {
         k.div_ceil(self.k_step)
     }
+
+    /// The activation blocks `m` rows take: one an `act_rows` rows, each block's tiles one stream
+    /// of the weight.
+    pub const fn blocks(&self, m: u32) -> u32 {
+        m.div_ceil(self.act_rows)
+    }
+
+    /// The gate/up pair's tiles over `n` output columns, one block (`Template::GateUpTc`): a tile's
+    /// weight rows are [`GATE_UP_ROWS`] gate rows, then the same rows of the up.
+    pub const fn pair_tiles(&self, n: u32) -> u32 {
+        n.div_ceil(GATE_UP_ROWS)
+    }
+
+    /// The bytes the pair's up warps hand its gate warps a tile: two warps' accumulators
+    /// (`rt_fl<16, act_rows>`, `act_rows / 2` f32 a thread).
+    pub const fn pair_exchange(&self) -> u32 {
+        2 * 32 * (self.act_rows / 2) * 4
+    }
 }
+
+/// The bytes a lane's consumer warps exchange through shared memory, past the widest ring (B8's):
+/// the pair's up values at the widest box, or the quantization's four warp maxima.
+pub const EXCHANGE_BYTES: u32 = B8_WIDE.pair_exchange();
 
 /// B8: 64 weight rows by a 256-wide K step, against WGMMA's n32, through 4 stages.
 pub const B8: GemvTcShape = GemvTcShape {
@@ -41,6 +68,89 @@ pub const B8: GemvTcShape = GemvTcShape {
     act_rows: 32,
     stages: 4,
 };
+
+/// B8 past its box's rows: the same 64 weight rows against WGMMA's n64, a 64-row activation box,
+/// through B8's 4 stages at half its K step. A lane's ring is one sequence of loads over every
+/// template it plays (its semaphores' phases), so every template takes B8's stages; each of this
+/// shape's stages (its weight box, then its activation box, 16 KiB) lies inside B8's weight box of
+/// the same stage, so a lane can play the two in either order.
+pub const B8_WIDE: GemvTcShape = GemvTcShape {
+    rows: B8.rows,
+    k_step: B8.k_step / 2,
+    act_rows: 64,
+    stages: B8.stages,
+};
+
+/// Whether a GEMV of `m` activation rows plays [`B8_WIDE`]: past the rows [`B8`]'s box holds.
+pub const fn wide_box(m: u32) -> bool {
+    m > B8.act_rows
+}
+
+const _: () = assert!(
+    B8_WIDE.stages == B8.stages && B8_WIDE.stage_bytes() <= B8.rows * B8.k_step,
+    "the wide box's stages are B8's, each inside B8's weight box of its stage"
+);
+
+/// The gate/up pair's output columns a tile: its weight tile's first half the gate's rows (its
+/// consumer warps 0 and 1), its second half the same rows of the up (warps 2 and 3).
+pub const GATE_UP_ROWS: u32 = B8.rows / 2;
+
+/// The pair's weight box: [`GATE_UP_ROWS`] rows of one 128-byte swizzle atom, two an atom of its
+/// weight tile (the gate's half, then the up's), each at its place in the GEMV's weight tile, so
+/// the WGMMAs and the K tail read the GEMV's tile.
+pub const GATE_UP_BOX_COLS: u32 = 128;
+
+/// The quantization of a tensor-core gate/up's activation (`Template::QuantAct`): a tile is `cols`
+/// columns of one activation row. Each of a lane's 128 consumer threads takes its share of the
+/// whole row's amax (a max, exact in any order), then quantizes `cols / 128` consecutive columns
+/// of the tile's, 16 bytes of bf16 at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActQuantShape {
+    pub cols: u32,
+}
+
+impl ActQuantShape {
+    /// The consumer warps a lane's tile runs on: one warpgroup.
+    pub const WARPS: u32 = 4;
+
+    /// The columns one consumer thread quantizes.
+    pub const fn thread_cols(&self) -> u32 {
+        self.cols / (Self::WARPS * 32)
+    }
+
+    /// The tiles one row of `n` columns takes.
+    pub const fn chunks(&self, n: u32) -> u32 {
+        n.div_ceil(self.cols)
+    }
+
+    /// The tiles `m` rows of `n` columns take, row-major: tile `t` is row `t / chunks`.
+    pub const fn tiles(&self, m: u32, n: u32) -> u32 {
+        m * self.chunks(n)
+    }
+
+    /// What one lane holds: its consumer warpgroup (its producer warp idle) and no ring: its
+    /// values move through registers, its warps' maxima through the executor's static shared
+    /// memory. One alignment unit stands for its dynamic share.
+    pub const fn footprint(&self) -> Footprint {
+        Footprint {
+            producer_warps: 1,
+            consumer_warps: Self::WARPS,
+            smem: SMEM_ALIGN,
+        }
+    }
+}
+
+/// The quantization: 2,048 columns a tile, 16 a thread (two 16-byte loads).
+pub const ACT_QUANT: ActQuantShape = ActQuantShape { cols: 2048 };
+
+const _: () = assert!(
+    ACT_QUANT.thread_cols() == 16
+        && GATE_UP_ROWS == 2 * 16
+        && B8.k_step.is_multiple_of(GATE_UP_BOX_COLS)
+        && B8_WIDE.k_step.is_multiple_of(GATE_UP_BOX_COLS),
+    "a quantizing thread's columns are two 16-byte loads; a pair half is two warps' rows; a K step \
+     is whole pair boxes"
+);
 
 impl GemvTcShape {
     /// One ring stage's bytes: a `rows × k_step` e4m3 weight box and an `act_rows × k_step` e4m3
@@ -59,6 +169,21 @@ impl GemvTcShape {
         }
     }
 }
+
+/// One lane of the gate/up pair over either box: the GEMV's warps, B8's ring (the widest), then
+/// the exchange.
+pub const GATE_UP_FOOTPRINT: Footprint = Footprint {
+    producer_warps: 1,
+    consumer_warps: 4,
+    smem: B8.footprint().smem + EXCHANGE_BYTES,
+};
+
+const _: () = assert!(
+    B8_WIDE.footprint().smem <= B8.footprint().smem
+        && B8.pair_exchange() <= EXCHANGE_BYTES
+        && GATE_UP_FOOTPRINT.smem.is_multiple_of(SMEM_ALIGN),
+    "every box's ring is inside B8's, every exchange inside the lane's, and the lane 1024-aligned"
+);
 
 /// What one lane of a template takes of the executor's CTA: the warps of each role it runs on and
 /// the shared memory its ring holds. A lane plays one tile at a time; an SM's lanes play theirs at
@@ -172,6 +297,11 @@ const fn min(a: u32, b: u32) -> u32 {
 /// of the executor's two), as today's B8 runs two CTAs to an SM.
 pub const B8_LANES: Lanes = Lanes::new(&B8.footprint(), &H100_WARP_SPEC, &H100_SXM);
 
+/// [`B8_WIDE`]'s lanes, the gate/up pair's, and the quantization's: two each.
+pub const B8_WIDE_LANES: Lanes = Lanes::new(&B8_WIDE.footprint(), &H100_WARP_SPEC, &H100_SXM);
+pub const GATE_UP_LANES: Lanes = Lanes::new(&GATE_UP_FOOTPRINT, &H100_WARP_SPEC, &H100_SXM);
+pub const ACT_QUANT_LANES: Lanes = Lanes::new(&ACT_QUANT.footprint(), &H100_WARP_SPEC, &H100_SXM);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +319,30 @@ mod tests {
     fn b8_runs_two_lanes_to_an_sm_by_its_consumer_warpgroups_and_its_ring() {
         assert_eq!(B8.footprint().smem, 98_304);
         assert_eq!(B8_LANES.get(), 2);
+    }
+
+    #[test]
+    fn past_b8s_box_the_wide_box_takes_64_rows_in_b8s_stages() {
+        assert_eq!(B8_WIDE.footprint().smem, 4 * (64 + 64) * 128);
+        assert_eq!((B8_WIDE.k_steps(5120), B8_WIDE.k_steps(2112)), (40, 17));
+        // The box by rows: B8's through 32, the wide one from 33 (the near-miss).
+        assert_eq!(
+            (wide_box(1), wide_box(32), wide_box(33), wide_box(64)),
+            (false, false, true, true)
+        );
+        for l in [B8_WIDE_LANES, GATE_UP_LANES, ACT_QUANT_LANES] {
+            assert_eq!(l.get(), 2);
+        }
+        // One block to each box's rows; one row past the wide box's takes two.
+        assert_eq!(
+            (B8.blocks(32), B8_WIDE.blocks(64), B8_WIDE.blocks(65)),
+            (1, 1, 2)
+        );
+        assert_eq!((B8.pair_tiles(17_408), B8_WIDE.pair_tiles(512)), (544, 16));
+        assert_eq!((B8.pair_exchange(), B8_WIDE.pair_exchange()), (4096, 8192));
+        assert_eq!(GATE_UP_FOOTPRINT.smem, 98_304 + 8192);
+        assert_eq!(ACT_QUANT.tiles(8, 17_408), 8 * 9);
+        assert_eq!(ACT_QUANT.tiles(1, 2112), 2);
     }
 
     #[test]

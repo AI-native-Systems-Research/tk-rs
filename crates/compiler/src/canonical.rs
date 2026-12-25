@@ -1757,8 +1757,8 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
 /// The decode fp8 GEMV `s` on the tensor cores when [`gemv_tc_takes`] takes its shape at one
 /// token row (FP8 S8 T2): a GEMV, a GEMV group, a gate/up of one row (its
 /// activation at most [`ACT_QUANT_MAX_COLS`] columns), an expert GEMV or expert gate/up over an
-/// fp8 bank. Every other step is as it was; a gate/up's `q_act` is [`quantize_fp8_inputs`]'s to
-/// place.
+/// fp8 bank. Every other step is as it was; a gate/up's quantization (its [`CudaStep::ActQuantFp8`],
+/// an expert gate/up's `q_act`) is [`quantize_fp8_inputs`]'s to place.
 fn gemv_tc(s: CudaStep) -> CudaStep {
     let fp8 = |w: MoeWeight| matches!(w, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own);
     match s {
@@ -1780,10 +1780,7 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
                 && fold.gate.n <= ACT_QUANT_MAX_COLS
                 && gemv_tc_takes([fold.gate.n, fold.up.n, 0], fold.gate.k, 1) =>
         {
-            CudaStep::GateUpTcFp8(GateUpTcFp8 {
-                fold,
-                q_act: fold.out,
-            })
+            CudaStep::GateUpTcFp8(GateUpTcFp8 { fold })
         }
         CudaStep::ExpertGemv(ExpertGemvSplitBf16 { gemv: g, .. }) if g.m == 1 && fp8(g.weight) => {
             let (n, k) = g.n_k();
@@ -1842,7 +1839,11 @@ fn quantize_fp8_inputs(
             };
             most[0] = most[0].max(q.bytes().ok_or_else(too_large)?);
         }
-        if let Some(q) = s.quant_write() {
+        let act = match s {
+            CudaStep::GateUpTcFp8(t) => Some(t.act_quant(ArenaOffset(0))),
+            _ => s.quant_write(),
+        };
+        if let Some(q) = act {
             most[1] = most[1].max(q.bytes().ok_or_else(too_large)?);
         }
     }
@@ -1855,9 +1856,6 @@ fn quantize_fp8_inputs(
     let mut out = Vec::with_capacity(steps.len());
     let mut out_levels = Vec::with_capacity(levels.len());
     for (mut s, level) in steps.into_iter().zip(levels) {
-        if let CudaStep::GateUpTcFp8(t) = &mut s {
-            t.q_act = slots[1];
-        }
         if let CudaStep::ExpertGateUpTcFp8(t) = &mut s {
             t.q_act = slots[1];
         }
@@ -1924,6 +1922,14 @@ fn quantize_fp8_inputs(
         }
         out.push(s);
         out_levels.push(level);
+        // A tensor-core gate/up's activation, quantized by the step after it into the second
+        // slot, which its down reads.
+        if let CudaStep::GateUpTcFp8(t) = s {
+            let q = t.act_quant(slots[1]);
+            out.push(CudaStep::ActQuantFp8(q));
+            out_levels.push(level);
+            live[1] = Some(q);
+        }
     }
     let (out, out_levels) = fold_norm_quants(out, out_levels);
     quant_chain(&out).map_err(CanonicalRefusal::QuantChain)?;

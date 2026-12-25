@@ -225,11 +225,15 @@ pub enum CudaStep {
     GemvTcFp8(GemmBf16),
     /// [`Self::GemvGroupFp8`] on the tensor cores, each member as [`Self::GemvTcFp8`].
     GemvGroupTcFp8(GemmGroupBf16),
-    /// [`Self::GateUpAct`] of one row on the tensor cores: the gate and the up as B8's f32
-    /// members off the quantized row (its GEMV scratch, `2 · n` f32), then the act + quantize
-    /// (`kernels/act_quant_fp8.cu`): `out = bf16(act(gate, up))`, and that row's e4m3 bytes and
-    /// scale at `q_act`, the quant scratch's second slot, which the down reads.
+    /// [`Self::GateUpAct`] on the tensor cores, a megakernel step (`program::Template::GateUpTc`):
+    /// the gate and the up as B8's f32 sums off the quantized rows, one tile holding the same rows
+    /// of both, then `out = bf16(act(gate, up))`, `kernels/act_quant_fp8.cu`'s act. Its
+    /// quantization is the [`Self::ActQuantFp8`] after it.
     GateUpTcFp8(GateUpTcFp8),
+    /// The quantization of a [`Self::GateUpTcFp8`]'s activation, a megakernel step
+    /// (`program::Template::QuantAct`): `quant_rows_fp8` of its `x` (the gate/up's `out`) bit for
+    /// bit, at `q`, the quant scratch's second slot, which the down reads.
+    ActQuantFp8(QuantRowsFp8),
     /// [`Self::ExpertGemv`] over an fp8 bank on the tensor cores (B8's expert form): `a` the
     /// quant scratch's rows, as [`Self::GemvTcFp8`]'s.
     ExpertGemvTcFp8(ExpertGemvBf16),
@@ -290,12 +294,10 @@ pub const fn norm_row_takes(rows: u32, cols: u32) -> bool {
 }
 
 /// [`CudaStep::GateUpTcFp8`]: the gate/up fold it computes (its `kernel` the CUDA-core one,
-/// [`GateUpKernel::GemvFp8`], whose bits it does not keep), and where its act + quantize writes the
-/// activation's e4m3 row and scale (the quant scratch's second slot).
+/// [`GateUpKernel::GemvFp8`], whose bits it does not keep).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct GateUpTcFp8 {
     pub fold: GateUpActBf16,
-    pub q_act: ArenaOffset,
 }
 
 /// [`CudaStep::ExpertGateUpTcFp8`], as [`GateUpTcFp8`] for the experts' fold.
@@ -306,19 +308,14 @@ pub struct ExpertGateUpTcFp8 {
 }
 
 impl GateUpTcFp8 {
-    /// The act + quantize's write, as the [`QuantRowsFp8`] of `out` it equals.
-    pub const fn quant_write(&self) -> QuantRowsFp8 {
+    /// The [`CudaStep::ActQuantFp8`] of its activation into `q`.
+    pub const fn act_quant(&self, q: ArenaOffset) -> QuantRowsFp8 {
         QuantRowsFp8 {
             x: self.fold.out,
-            q: self.q_act,
+            q,
             rows: self.fold.gate.m,
             cols: self.fold.gate.n,
         }
-    }
-
-    /// The GEMV scratch it writes: the gate's f32 rows, then the up's ([`gemv_tc_f32_bytes`]).
-    pub const fn gemv_scratch(&self) -> Option<u64> {
-        gemv_tc_f32_bytes(self.fold.gate.m, self.fold.gate.n)
     }
 }
 
@@ -470,6 +467,7 @@ pub fn quant_chain(steps: &[CudaStep]) -> Result<(), QuantChainError> {
         let required = matches!(
             s,
             CudaStep::QuantRowsFp8(_)
+                | CudaStep::ActQuantFp8(_)
                 | CudaStep::RmsNormQuantFp8(_)
                 | CudaStep::AddRmsNormQuantFp8(_)
         );
@@ -2209,6 +2207,7 @@ impl CudaStep {
             | Self::GemvTcFp8(_)
             | Self::GemvGroupTcFp8(_)
             | Self::GateUpTcFp8(_)
+            | Self::ActQuantFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
@@ -2273,6 +2272,7 @@ impl CudaStep {
             | Self::GemvTcFp8(_)
             | Self::GemvGroupTcFp8(_)
             | Self::GateUpTcFp8(_)
+            | Self::ActQuantFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
@@ -2292,6 +2292,7 @@ impl CudaStep {
             Self::GemvGroupTcFp8(g) => Some((GroupKind::GemvTcFp8, g)),
             Self::GemvTcFp8(_)
             | Self::GateUpTcFp8(_)
+            | Self::ActQuantFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::QuantRowsFp8(_)
@@ -2422,10 +2423,9 @@ impl CudaStep {
     /// the scratch's second slot); `None` for every other step.
     pub const fn quant_write(&self) -> Option<QuantRowsFp8> {
         match *self {
-            Self::QuantRowsFp8(q) => Some(q),
+            Self::QuantRowsFp8(q) | Self::ActQuantFp8(q) => Some(q),
             Self::ExpertActQuant(t) => Some(t.quant_write()),
             Self::ExpertGateUpGemmFp8(t) => Some(t.act.quant_write()),
-            Self::GateUpTcFp8(t) => Some(t.quant_write()),
             Self::ExpertGateUpTcFp8(t) => t.quant_write(),
             Self::RmsNormQuantFp8(t) => Some(t.quant_write()),
             Self::AddRmsNormQuantFp8(t) => Some(t.quant_write()),
@@ -2530,9 +2530,6 @@ impl CudaStep {
         if let Self::ExpertGateUpAct(g) = self {
             return g.gemv_scratch();
         }
-        if let Self::GateUpTcFp8(t) = self {
-            return t.gemv_scratch();
-        }
         if let Self::ExpertGateUpTcFp8(t) = self {
             return t.gemv_scratch();
         }
@@ -2563,7 +2560,7 @@ impl CudaStep {
                 None => None,
             },
             // The bf16 rows; the e4m3 rows and their scales, the quant scratch.
-            Self::QuantRowsFp8(q) => {
+            Self::QuantRowsFp8(q) | Self::ActQuantFp8(q) => {
                 let (Some(xb), Some(qb)) = (bf16_bytes(q.rows, q.cols), q.bytes()) else {
                     return None;
                 };
@@ -2812,18 +2809,14 @@ impl CudaStep {
                     in_place: false,
                 })
             }
-            // The quantized row and the gate's weight; the activation, then its quantization in
-            // the quant scratch's second slot (the up's weight is its part's: `parts`).
+            // The quantized rows and the gate's weight; the activation (the up's weight is its
+            // part's: `parts`).
             Self::GateUpTcFp8(t) => {
-                let (Some(e), Some(qb)) = (
-                    Self::GemvTcFp8(t.fold.gate).extents(),
-                    t.quant_write().bytes(),
-                ) else {
+                let Some(e) = Self::GemvTcFp8(t.fold.gate).extents() else {
                     return None;
                 };
                 Some(StepExtents {
                     writes: span(t.fold.out, e.writes.bytes),
-                    second_write: Some(span(t.q_act, qb)),
                     ..e
                 })
             }
@@ -3735,7 +3728,8 @@ impl CudaStep {
             | Self::GeluMul(_)
             | Self::SoftCap(_)
             | Self::GatherLastRow(_)
-            | Self::QuantRowsFp8(_) => None,
+            | Self::QuantRowsFp8(_)
+            | Self::ActQuantFp8(_) => None,
         }
     }
 

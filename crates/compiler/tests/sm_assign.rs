@@ -2,10 +2,14 @@
 //! Stage 4's fixtures (#63): the segment rule, the partition by B8's shape, the assignment's
 //! balance, and the counters, each with its near-misses. No toolchain and no GPU.
 
-use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, Template};
-use scratchy_target_cuda::step::{CudaStep, GemmBf16, GemmGroupBf16, GroupMember, RmsNormBf16};
+use scratchy_target_cuda::machine::WarpRole;
+use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, SyncOp, Template};
+use scratchy_target_cuda::step::{
+    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
+    GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16,
+};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
 use scratchy_target_cuda_compiler::sm_assign::{
     BuiltMega, BuiltSegment, Ported, ProgramError, program, sm_run, template_of,
 };
@@ -25,6 +29,39 @@ fn gemv(a: u64, c: u64, n: u32, k: u32) -> CudaStep {
         k,
         residual: None,
     })
+}
+
+/// [`gemv`] over `m` activation rows.
+fn gemv_m(m: u32, n: u32, k: u32) -> CudaStep {
+    match gemv(0, 1, n, k) {
+        CudaStep::GemvTcFp8(g) => CudaStep::GemvTcFp8(GemmBf16 { m, ..g }),
+        _ => unreachable!(),
+    }
+}
+
+/// The MLP's slots: 4 MiB apart, wider than any of its operands at 64 rows.
+const MLP_SLOT: u64 = 1 << 22;
+
+/// The MLP's gate/up pair of `n` columns over `k`, `m` rows, writing MLP slot 1.
+fn gate_up(m: u32, n: u32, k: u32) -> GateUpTcFp8 {
+    let proj = |b| GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(b),
+        c: ArenaOffset(MLP_SLOT),
+        m,
+        n,
+        k,
+        residual: None,
+    };
+    GateUpTcFp8 {
+        fold: GateUpActBf16 {
+            gate: proj(0),
+            up: proj(1),
+            out: ArenaOffset(MLP_SLOT),
+            kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+            act: GatedOp::Silu,
+        },
+    }
 }
 
 /// A legacy step: a norm.
@@ -89,6 +126,124 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
         template_of(&group).map(|p| (p.template, p.tiles, p.stages)),
         Some((Template::GemvTc, 96 + 16 + 16, 20))
     );
+}
+
+#[test]
+fn a_ring_step_takes_b8s_box_to_32_rows_and_the_wide_box_past_them() {
+    // The match: a block of the box's rows a weight stream, the box by `m` alone.
+    for (m, template, blocks) in [
+        (1, Template::GemvTc, 1),
+        (8, Template::GemvTc, 1),
+        (32, Template::GemvTc, 1),
+        (33, Template::GemvTcWide, 1),
+        (64, Template::GemvTcWide, 1),
+        (65, Template::GemvTcWide, 2),
+    ] {
+        let shape = if template == Template::GemvTc {
+            B8
+        } else {
+            B8_WIDE
+        };
+        assert_eq!(
+            template_of(&gemv_m(m, 5120, 17_408)),
+            Some(Ported {
+                template,
+                tiles: B8.tiles(5120) * blocks,
+                stages: shape.k_steps(17_408),
+            }),
+            "m={m}"
+        );
+    }
+    // The pair: 32 output columns a tile, its gate's and up's rows; the same box rule.
+    for (m, template) in [(1, Template::GateUpTc), (32, Template::GateUpTc)]
+        .into_iter()
+        .chain([(33, Template::GateUpTcWide), (64, Template::GateUpTcWide)])
+    {
+        let p = template_of(&CudaStep::GateUpTcFp8(gate_up(m, 17_408, 5120))).unwrap();
+        assert_eq!((p.template, p.tiles), (template, 17_408 / 32), "m={m}");
+        assert_eq!(p.stages, template.shape().unwrap().k_steps(5120), "m={m}");
+    }
+    // The quantization: one tile a row's 2,048 columns, no ring.
+    let q = gate_up(8, 17_408, 5120).act_quant(ArenaOffset(2 * MLP_SLOT));
+    assert_eq!(
+        template_of(&CudaStep::ActQuantFp8(q)),
+        Some(Ported {
+            template: Template::QuantAct,
+            tiles: 8 * 17_408u32.div_ceil(ACT_QUANT.cols),
+            stages: 0,
+        })
+    );
+}
+
+#[test]
+fn the_quant_rows_step_stays_legacy_and_the_act_quantization_is_ported() {
+    // Near-miss: the same operands as a `QuantRowsFp8` (the input's quantization, another
+    // opcode) has no template.
+    let q = QuantRowsFp8 {
+        x: ArenaOffset(SLOT),
+        q: ArenaOffset(2 * SLOT),
+        rows: 8,
+        cols: 17_408,
+    };
+    assert_eq!(template_of(&CudaStep::QuantRowsFp8(q)), None);
+    assert!(template_of(&CudaStep::ActQuantFp8(q)).is_some());
+}
+
+#[test]
+fn the_mlp_is_one_segment_each_step_waiting_on_the_last() {
+    for m in [1, 8, 16, 32, 64] {
+        let t = gate_up(m, 17_408, 5120);
+        let down = CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(2 * MLP_SLOT),
+            b: WeightIx(2),
+            c: ArenaOffset(3 * MLP_SLOT),
+            m,
+            n: 5120,
+            k: 17_408,
+            residual: None,
+        });
+        let steps = [
+            CudaStep::GateUpTcFp8(t),
+            CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+            down,
+        ];
+        let segments = program(&steps, &flat(&steps)).unwrap();
+        let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+            panic!("m={m}: one segment, got {segments:?}")
+        };
+        let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+        assert_eq!(waits, [&[][..], &[0], &[1]], "m={m}");
+        let pair = template_of(&steps[0]).unwrap().tiles;
+        let quant = template_of(&steps[1]).unwrap().tiles;
+        assert_eq!(mega.counters[0].arrivals, pair, "m={m}: every pair tile");
+        assert_eq!(mega.counters[1].arrivals, quant, "m={m}: every quant tile");
+        // The quantization's tiles load nothing by TMA and run on the consumer warps alone: their
+        // waits are the consumer's, unfenced; the down's producer fences its TMA loads.
+        let ops = mega.lanes.iter().flatten().flatten();
+        let fenced = |role| {
+            ops.clone()
+                .any(|op| matches!(op, SyncOp::FenceProxyAsync { role: r } if *r == role))
+        };
+        let quant_waits = ops.clone().any(|op| {
+            matches!(
+                op,
+                SyncOp::Wait {
+                    counter: 0,
+                    role: WarpRole::Producer,
+                    ..
+                }
+            )
+        });
+        assert!(
+            !quant_waits,
+            "m={m}: no producer waits on the pair for the quantization"
+        );
+        assert!(
+            fenced(WarpRole::Producer),
+            "m={m}: the down's TMA loads are fenced"
+        );
+        assert!(!fenced(WarpRole::Consumer), "m={m}: no consumer fences");
+    }
 }
 
 #[test]

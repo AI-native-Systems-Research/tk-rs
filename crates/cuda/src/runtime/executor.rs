@@ -18,12 +18,14 @@ use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
-    ENTRY, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY,
-    Op, PREFETCH_LINE, SMEM, THREADS, TemplateId,
+    ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
+    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
+    SMEM, STEP_BYTES, THREADS, TemplateId,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
 use crate::tape::{ArenaOffset, WeightIx};
+use crate::template::{ACT_QUANT, B8, GemvTcShape};
 use crate::tma::{TileBox, View};
 
 /// The executor's cubin, built by `build.rs`.
@@ -158,9 +160,9 @@ impl std::fmt::Display for UploadError {
 impl std::error::Error for UploadError {}
 
 /// One segment's program and operands in device memory, one allocation written once: what a
-/// launch reads. In it, at [`Layout`]'s offsets: every step's tensor maps, its [`GemvTcArgs`]
-/// (which point at its maps), the ops, the lanes table, the grid counters, each SM's epoch and
-/// each SM's stall flag.
+/// launch reads. In it, at [`Layout`]'s offsets: every step's tensor maps, its operands (a
+/// [`GemvTcArgs`], which points at its maps, or a [`QuantActArgs`]), the ops, the lanes table, the
+/// grid counters, each SM's epoch and each SM's stall flag.
 pub struct DeviceSegment {
     buffer: DeviceBuffer,
     at: Layout,
@@ -190,7 +192,7 @@ impl Layout {
             at
         };
         let _maps = part(maps * MAP_BYTES, 128);
-        let args = part(steps * size_of::<GemvTcArgs>(), 16);
+        let args = part(steps * STEP_BYTES, 16);
         let ops = part(ops * size_of::<Op>(), 32);
         let lanes = part(lanes * 4, 16);
         let counters = part(counters * 4, 16);
@@ -213,8 +215,8 @@ type MapBytes = [u8; MAP_BYTES];
 
 impl DeviceSegment {
     /// `segment`'s program over `tape_steps` (its tape's steps, which its steps index), its
-    /// operands in `at`: each step's tensor maps and [`GemvTcArgs`], the ops and the lanes table,
-    /// the grid counters and the epochs (zeroed, so the first launch's targets are its own
+    /// operands in `at`: each step's tensor maps and operands, the ops and the lanes table, the
+    /// grid counters and the epochs (zeroed, so the first launch's targets are its own
     /// arrivals), in one allocation, uploaded once.
     pub fn upload(
         device: &CudaDevice,
@@ -223,19 +225,16 @@ impl DeviceSegment {
         at: Operands<'_>,
     ) -> Result<Self, UploadError> {
         let (ops, lanes) = segment.device_program();
-        let gemvs: Vec<Gemv> = (segment.steps.iter())
+        let steps: Vec<StepArgs> = (segment.steps.iter())
             .map(|s| {
-                gemv_of(&tape_steps[s.step as usize], s.template)
+                StepArgs::of(&tape_steps[s.step as usize], s.template)
                     .expect("`validate`: a megakernel step is its template's opcode")
             })
             .collect();
-        let maps = gemvs
-            .iter()
-            .map(|g| 1 + g.members.into_iter().count())
-            .sum();
+        let maps = steps.iter().map(StepArgs::maps).sum();
         let layout = Layout::new(
             maps,
-            gemvs.len(),
+            steps.len(),
             ops.len(),
             lanes.len(),
             segment.counters.len(),
@@ -249,28 +248,34 @@ impl DeviceSegment {
             host[offset as usize..][..bytes.len()].copy_from_slice(bytes);
         };
         let mut map_at = 0u64;
-        for (i, (s, g)) in segment.steps.iter().zip(&gemvs).enumerate() {
+        for (i, (s, step)) in segment.steps.iter().zip(&steps).enumerate() {
             let map = |b: TileBox, ptr: u64, rows: u32, cols: u32| {
                 encode(b, ptr, rows, cols).map_err(|e| UploadError::TensorMap {
                     step: s.step,
                     code: e.0,
                 })
             };
+            let record = layout.args + (i * STEP_BYTES) as u64;
+            let g = match step {
+                StepArgs::Quant(q) => {
+                    put(record, bytes_of(&[quant_args(q, at)]));
+                    continue;
+                }
+                StepArgs::Gemv(g) => g,
+            };
             let first = map_at;
             let mut push = |m: MapBytes| {
                 put(map_at, &m);
                 map_at += size_of::<MapBytes>() as u64;
             };
-            push(map(GEMV_TC_ACT, at.slot(g.a), 1, g.k)?);
+            let (x_box, w_box) = g.boxes();
+            push(map(x_box, at.slot(g.a), g.m, g.k)?);
             for m in &g.members {
                 let (w, _) = at.weight(m.b, m.n, g.k);
-                push(map(GEMV_TC_WEIGHT, w, m.n, g.k)?);
+                push(map(w_box, w, m.n, g.k)?);
             }
             let args = g.args(at, |j| base + first + (j * size_of::<MapBytes>()) as u64);
-            put(
-                layout.args + (i * size_of::<GemvTcArgs>()) as u64,
-                bytes_of(&[args]),
-            );
+            put(record, bytes_of(&[args]));
         }
         put(layout.ops, bytes_of(&ops));
         put(layout.lanes, bytes_of(&lanes));
@@ -304,13 +309,87 @@ impl DeviceSegment {
     }
 }
 
-/// One B8 step, as the executor's operands take it: dense, one activation row, bf16 store.
+/// One megakernel step's operands, by its template: a ring template's GEMV or gate/up pair, or the
+/// act's quantization.
+#[derive(Clone, Copy)]
+enum StepArgs {
+    Gemv(Gemv),
+    Quant(QuantRowsFp8),
+}
+
+impl StepArgs {
+    /// `step` as a step of `template`: the opcodes `program::template_of` ports to it.
+    fn of(step: &CudaStep, template: Template) -> Option<Self> {
+        let member = |b, c, n| Some(Member { b, c, n });
+        let gemv = |template, a, (m, k), members, residual| {
+            Some(Self::Gemv(Gemv {
+                template,
+                a,
+                m,
+                k,
+                members: MemberList(members),
+                residual,
+                act: 0,
+            }))
+        };
+        match (template, *step) {
+            (
+                Template::GemvTc | Template::GemvTcWide,
+                CudaStep::GemvTcFp8(GemmBf16 {
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    residual,
+                }),
+            ) => gemv(template, a, (m, k), [member(b, c, n), None, None], residual),
+            (Template::GemvTc | Template::GemvTcWide, CudaStep::GemvGroupTcFp8(g)) => {
+                let members = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
+                gemv(template, g.a, (g.m, g.k), members, None)
+            }
+            (Template::GateUpTc | Template::GateUpTcWide, CudaStep::GateUpTcFp8(t)) => {
+                let (gate, up) = (t.fold.gate, t.fold.up);
+                let members = [
+                    member(gate.b, t.fold.out, gate.n),
+                    member(up.b, t.fold.out, up.n),
+                    None,
+                ];
+                let Some(Self::Gemv(g)) = gemv(template, gate.a, (gate.m, gate.k), members, None)
+                else {
+                    return None;
+                };
+                Some(Self::Gemv(Gemv {
+                    act: t.fold.act.code(),
+                    ..g
+                }))
+            }
+            (Template::QuantAct, CudaStep::ActQuantFp8(q)) => Some(Self::Quant(q)),
+            _ => None,
+        }
+    }
+
+    /// The tensor maps its operands point at: a ring step's activation map and a map a member.
+    fn maps(&self) -> usize {
+        match self {
+            Self::Gemv(g) => 1 + g.members.into_iter().count(),
+            Self::Quant(_) => 0,
+        }
+    }
+}
+
+/// One ring step, as the executor's operands take it: dense, bf16 store, `m` activation rows.
 #[derive(Clone, Copy)]
 struct Gemv {
+    template: Template,
     a: ArenaOffset,
+    m: u32,
     k: u32,
     members: MemberList,
     residual: Option<ArenaOffset>,
+    /// A gate/up pair's act code (`step::GatedOp::code`); 0 for a GEMV.
+    act: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -332,76 +411,102 @@ impl<'a> IntoIterator for &'a MemberList {
     }
 }
 
-/// `step` as a B8 step of `template`: the opcodes `program::template_of` ports to it.
-fn gemv_of(step: &CudaStep, template: Template) -> Option<Gemv> {
-    let member = |b, c, n| Some(Member { b, c, n });
-    match (template, *step) {
-        (
-            Template::GemvTc,
-            CudaStep::GemvTcFp8(GemmBf16 {
-                a,
-                b,
-                c,
-                n,
-                k,
-                residual,
-                ..
-            }),
-        ) => Some(Gemv {
-            a,
-            k,
-            members: MemberList([member(b, c, n), None, None]),
-            residual,
-        }),
-        (Template::GemvTc, CudaStep::GemvGroupTcFp8(g)) => {
-            let m = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
-            Some(Gemv {
-                a: g.a,
-                k: g.k,
-                members: MemberList(m),
-                residual: None,
-            })
-        }
-        _ => None,
+/// The scales' address of `rows` quantized rows of `cols` at `a` (`QuantRowsFp8::scale_at`).
+fn scales(at: Operands<'_>, a: ArenaOffset, rows: u32, cols: u32) -> u64 {
+    let scale = QuantRowsFp8 {
+        x: a,
+        q: a,
+        rows,
+        cols,
+    }
+    .scale_at()
+    .expect("`validate` checked the quant scratch's extent");
+    at.slot(a) + scale
+}
+
+/// The act quantization's operands.
+fn quant_args(q: &QuantRowsFp8, at: Operands<'_>) -> QuantActArgs {
+    QuantActArgs {
+        template: TemplateId::QuantAct as u32,
+        m: q.rows,
+        n: q.cols,
+        chunks: ACT_QUANT.chunks(q.cols),
+        x: at.slot(q.x),
+        q: at.slot(q.q),
+        scale: scales(at, q.q, q.rows, q.cols),
+        _pad: [0; 17],
     }
 }
 
 impl Gemv {
+    fn pair(&self) -> bool {
+        matches!(self.template, Template::GateUpTc | Template::GateUpTcWide)
+    }
+
+    fn shape(&self) -> &'static GemvTcShape {
+        self.template
+            .shape()
+            .expect("a ring template has a GEMV shape")
+    }
+
+    /// The activation box its map is encoded by, and a member's weight box.
+    fn boxes(&self) -> (TileBox, TileBox) {
+        match self.template {
+            Template::GemvTc => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
+            Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
+            Template::GateUpTc => (GEMV_TC_ACT, GATE_UP_WEIGHT),
+            _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
+        }
+    }
+
+    fn id(&self) -> TemplateId {
+        match self.template {
+            Template::GemvTc => TemplateId::GemvTc,
+            Template::GemvTcWide => TemplateId::GemvTcWide,
+            Template::GateUpTc => TemplateId::GateUpTc,
+            _ => TemplateId::GateUpTcWide,
+        }
+    }
+
     /// The step's operands, its maps at `map(0)` (the activation's) then `map(1 + i)` (member
     /// `i`'s weight). Absent members repeat the last (never read: their tiles are none).
     fn args(&self, at: Operands<'_>, map: impl Fn(usize) -> u64) -> GemvTcArgs {
-        let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.k);
+        let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.shape(), self.k);
         let present: Vec<&Member> = self.members.into_iter().collect();
         let last = present.len() - 1;
         let pick = |i: usize| present[i.min(last)];
         let tiles = |i: usize| match present.get(i) {
-            Some(m) => crate::template::B8.tiles(m.n),
+            Some(m) => B8.tiles(m.n),
             None => 0,
         };
-        let all = tiles(0) + tiles(1) + tiles(2);
-        let scale = QuantRowsFp8 {
-            x: self.a,
-            q: self.a,
-            rows: 1,
-            cols: self.k,
-        }
-        .scale_at()
-        .expect("`validate` checked the quant scratch's extent");
+        let (start1, start2, block_tiles) = match self.pair() {
+            true => {
+                let t = B8.pair_tiles(present[0].n);
+                (t, t, t)
+            }
+            false => {
+                let all = tiles(0) + tiles(1) + tiles(2);
+                let start2 = match present.len() > 2 {
+                    true => tiles(0) + tiles(1),
+                    false => all,
+                };
+                (if present.len() > 1 { tiles(0) } else { all }, start2, all)
+            }
+        };
         GemvTcArgs {
-            template: TemplateId::GemvTc as u32,
-            start1: if present.len() > 1 { tiles(0) } else { all },
-            start2: if present.len() > 2 {
-                tiles(0) + tiles(1)
-            } else {
-                all
-            },
+            template: self.id() as u32,
+            start1,
+            start2,
             k_steps,
             tail_from,
             tail_to,
             add: u32::from(self.residual.is_some()),
-            _pad: 0,
+            m: self.m,
+            block_tiles,
+            act: self.act,
+            _pad: [0; 2],
             x_map: map(0),
-            a_scale: at.slot(self.a) + scale,
+            a_scale: scales(at, self.a, self.m, self.k),
             w_map: [0, 1, 2].map(|i| map(1 + i.min(last))),
             w_scale: [0, 1, 2].map(|i| at.weight(pick(i).b, pick(i).n, self.k).1),
             out: [0, 1, 2].map(|i| at.slot(pick(i).c)),
@@ -457,7 +562,7 @@ fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, Driver
 }
 
 /// `v`'s bytes. Every `T` here is plain words with no padding of its own (`Op`, `GemvTcArgs`,
-/// `u32`).
+/// `QuantActArgs`, `u32`).
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     // SAFETY: `v` is `size_of_val(v)` initialized bytes, borrowed for the result's life.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }

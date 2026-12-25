@@ -288,9 +288,10 @@ kernel_consts! {
     /// The one head dim the prefill attention kernels are instantiated for
     /// (`kernels/attn_prefill_bf16.cu`, `attn_prefill_fp8kv.cu`).
     ATTN_PREFILL_BF16_HEAD_DIM: u32 = 256;
-    /// The gated activations' launcher codes (`step::GatedOp::code`): SwiGLU and GeGLU.
-    GATED_ACT_SILU: u32 = 0;
-    GATED_ACT_GELU: u32 = 1;
+    /// The gated activations' launcher codes (`step::GatedOp::code`): SwiGLU and GeGLU, the
+    /// megakernel's (`executor::ACT_SILU`, `ACT_GELU`).
+    GATED_ACT_SILU: u32 = ::scratchy_target_cuda_facts::executor::ACT_SILU;
+    GATED_ACT_GELU: u32 = ::scratchy_target_cuda_facts::executor::ACT_GELU;
     /// `kernels/moe_route_bf16.cu`'s `program` codes, for `step::RouteProgram::SoftmaxTopK` and
     /// `TopKScaledSoftmax`.
     ROUTE_SOFTMAX_TOPK: u32 = 0;

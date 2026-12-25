@@ -58,6 +58,51 @@ fn the_passes_programs_are_accepted() {
 }
 
 #[test]
+fn the_mlp_programs_are_accepted_at_every_box() {
+    // gate/up → act quantization → down: the pair and the down over B8's box to 32 rows and the
+    // wide box past them, the quantization with no ring between them on the same lanes.
+    use scratchy_target_cuda::step::{
+        GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemvSplit,
+    };
+    const MLP_SLOT: u64 = 1 << 22;
+    for m in [1, 8, 32, 33, 64] {
+        let proj = |b| GemmBf16 {
+            a: ArenaOffset(0),
+            b: WeightIx(b),
+            c: ArenaOffset(MLP_SLOT),
+            m,
+            n: 17_408,
+            k: 5120,
+            residual: None,
+        };
+        let t = GateUpTcFp8 {
+            fold: GateUpActBf16 {
+                gate: proj(0),
+                up: proj(1),
+                out: ArenaOffset(MLP_SLOT),
+                kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+                act: GatedOp::Silu,
+            },
+        };
+        let down = CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(2 * MLP_SLOT),
+            b: WeightIx(2),
+            c: ArenaOffset(3 * MLP_SLOT),
+            m,
+            n: 5120,
+            k: 17_408,
+            residual: None,
+        });
+        let mlp = mega(&[
+            CudaStep::GateUpTcFp8(t),
+            CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+            down,
+        ]);
+        assert_eq!(check(&mlp), Ok(()), "m={m}");
+    }
+}
+
+#[test]
 fn property_1_a_wait_no_arrival_can_meet_is_refused() {
     // A lane waits on a step's own counter before playing it: the counter never reaches its
     // target. gate → down → out: the down's counter is the out's.

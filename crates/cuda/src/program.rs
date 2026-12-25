@@ -26,7 +26,10 @@ use serde::Serialize;
 use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
-use crate::template::{B8, B8_LANES, Lanes};
+use crate::template::{
+    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvTcShape,
+    Lanes, wide_box,
+};
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
 pub const PROGRAM_SMS: usize = H100_SXM.sms as usize;
@@ -35,18 +38,61 @@ pub const PROGRAM_SMS: usize = H100_SXM.sms as usize;
 /// executor's dispatch and the partition pass's tile count both read it; neither reads `CudaStep`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Template {
-    /// B8 (`template::B8`): a tile is 64 output rows of one member over the whole K.
+    /// B8 (`template::B8`): a tile is 64 output rows of one member over the whole K, against one
+    /// block of 32 activation rows.
     GemvTc,
+    /// [`Self::GemvTc`] over `template::B8_WIDE`'s 64-row block.
+    GemvTcWide,
+    /// The gate/up pair over B8's block: a tile is 32 output columns, the gate's and the up's same
+    /// rows over the whole K, then their act.
+    GateUpTc,
+    /// [`Self::GateUpTc`] over `template::B8_WIDE`'s block.
+    GateUpTcWide,
+    /// The act's quantization (`template::ACT_QUANT`): a tile is 2,048 columns of one row.
+    QuantAct,
 }
 
 impl Template {
+    /// The GEMV template of a step of `m` activation rows: B8's box, or the wide one past it
+    /// (`template::wide_box`).
+    pub const fn gemv(m: u32) -> Self {
+        if wide_box(m) {
+            Self::GemvTcWide
+        } else {
+            Self::GemvTc
+        }
+    }
+
+    /// The gate/up pair's template of a step of `m` activation rows, as [`Self::gemv`].
+    pub const fn gate_up(m: u32) -> Self {
+        if wide_box(m) {
+            Self::GateUpTcWide
+        } else {
+            Self::GateUpTc
+        }
+    }
+
+    /// The GEMV shape a ring template's tile plays; `None` for the quantization.
+    pub const fn shape(self) -> Option<&'static GemvTcShape> {
+        match self {
+            Self::GemvTc | Self::GateUpTc => Some(&B8),
+            Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
+            Self::QuantAct => None,
+        }
+    }
+
     /// The device ops one tile runs.
     pub const fn tile_ops(self) -> TileOps {
         match self {
             // A ring stage per K step: its TMA load, then the WGMMA over it; then the epilogue (the
-            // scales, the residual) and the store of the tile's rows.
-            Self::GemvTc => TileOps {
+            // scales, the residual or the act) and the store of the tile's outputs.
+            Self::GemvTc | Self::GemvTcWide | Self::GateUpTc | Self::GateUpTcWide => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
+                per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
+            },
+            // The row's amax and its chunk's bytes, from ordinary loads of the act.
+            Self::QuantAct => TileOps {
+                per_stage: &[],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
         }
@@ -57,14 +103,18 @@ impl Template {
     pub const fn lanes(self) -> Lanes {
         match self {
             Self::GemvTc => B8_LANES,
+            Self::GemvTcWide => B8_WIDE_LANES,
+            Self::GateUpTc | Self::GateUpTcWide => GATE_UP_LANES,
+            Self::QuantAct => ACT_QUANT_LANES,
         }
     }
 
     /// The ring stages one tile of a step of `k` columns loads: the tile's per-stage ops' trip
-    /// count, and the colouring's latency for it.
+    /// count, and the colouring's latency for it. None for the quantization.
     pub const fn stages(self, k: u32) -> u32 {
-        match self {
-            Self::GemvTc => B8.k_steps(k),
+        match self.shape() {
+            Some(shape) => shape.k_steps(k),
+            None => 0,
         }
     }
 }
@@ -83,21 +133,30 @@ pub struct Ported {
 /// The compiler's segment rule reads it, and so does [`crate::tape::CudaTape::validate`], which
 /// refuses a tape whose program plays a step the other way.
 pub fn template_of(step: &CudaStep) -> Option<Ported> {
-    let gemv = |tiles, k| {
-        let template = Template::GemvTc;
-        let stages = template.stages(k);
+    // A ring template's tiles: one stream of the weight per block of the box's activation rows.
+    let ring = |template: Template, tiles: u32, m: u32, k: u32| {
+        let blocks = template.shape().map_or(1, |s| s.blocks(m));
         Ported {
             template,
-            tiles,
-            stages,
+            tiles: tiles * blocks,
+            stages: template.stages(k),
         }
     };
     match *step {
-        CudaStep::GemvTcFp8(g) => Some(gemv(B8.tiles(g.n), g.k)),
+        CudaStep::GemvTcFp8(g) => Some(ring(Template::gemv(g.m), B8.tiles(g.n), g.m, g.k)),
         CudaStep::GemvGroupTcFp8(g) => {
             let tiles = (g.members().iter().flatten()).map(|m| B8.tiles(m.n)).sum();
-            Some(gemv(tiles, g.k))
+            Some(ring(Template::gemv(g.m), tiles, g.m, g.k))
         }
+        CudaStep::GateUpTcFp8(t) => {
+            let g = t.fold.gate;
+            Some(ring(Template::gate_up(g.m), B8.pair_tiles(g.n), g.m, g.k))
+        }
+        CudaStep::ActQuantFp8(q) => Some(Ported {
+            template: Template::QuantAct,
+            tiles: ACT_QUANT.tiles(q.rows, q.cols),
+            stages: 0,
+        }),
         _ => None,
     }
 }

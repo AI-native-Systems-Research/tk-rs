@@ -26,7 +26,8 @@ const ARCH: &str = "gemma4-moe";
 /// The decode tape's greedy argmax width (W7): the model's vocab, its whole logits row.
 const GREEDY_WIDTH: u32 = 262_144;
 
-const DECODE_STEPS: [(&str, usize); 21] = [
+const DECODE_STEPS: [(&str, usize); 22] = [
+    ("ActQuantFp8", 30),
     ("AttnDecode", 30),
     ("Embed", 1),
     ("ExpertCombine", 30),

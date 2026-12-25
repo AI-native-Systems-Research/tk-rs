@@ -27,7 +27,8 @@ const ARCH: &str = "qwen3-5";
 /// The decode tape's greedy argmax width (W7): the model's vocab, its whole logits row.
 const GREEDY_WIDTH: u32 = 248_320;
 
-const DECODE_STEPS: [(&str, usize); 14] = [
+const DECODE_STEPS: [(&str, usize); 15] = [
+    ("ActQuantFp8", 64),
     ("AttnDecode", 16),
     ("Embed", 1),
     ("GateApply", 16),

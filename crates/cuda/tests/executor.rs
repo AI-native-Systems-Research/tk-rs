@@ -16,6 +16,11 @@
 //!   executor plays the same data to the legacy bits.
 //! - Every B8 shape the FP8 decode tapes play, timed by CUDA events against its legacy launch with
 //!   L2 flushed before each (#68's per-step time).
+//! - The MLP (#69): gate/up → act quantization → down, one megakernel program over synthetic rows
+//!   at m = 8, 16, 32 and 64 (B8's 32-row box to 32, the wide 64-row box past it), its counters
+//!   and deadlock check the compiler's, against the legacy chain's launches on the same rows
+//!   (B8 at `pairs = m` into f32, `act_quant_fp8`, B8 for the down) bit for bit; each layer timed
+//!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -33,7 +38,8 @@ use scratchy_target_cuda::kernels::{self, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
-    CudaStep, GemmBf16, GemmGroupBf16, GroupMember, QuantRowsFp8, fp8_weight,
+    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
+    GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::sm_assign::{program, sm_run, static_program};
@@ -522,4 +528,345 @@ fn every_decode_b8_step_is_timed_against_its_legacy_launch() {
         );
     }
     println!("EXEC_TIME worst ratio {worst:.3}");
+}
+
+/// The quant scratch's bytes for `rows` `k`-wide bf16 rows: `quant_rows_fp8`'s, from the host
+/// quantizer, the e4m3 rows then their scales at `scale_at`.
+fn quant_rows_bytes(x: &[u16], rows: u32, k: u32) -> Vec<u8> {
+    let (q, s) = quantize_rows(x, rows as usize, k as usize);
+    let at = QuantRowsFp8 {
+        x: ArenaOffset(0),
+        q: ArenaOffset(0),
+        rows,
+        cols: k,
+    }
+    .scale_at()
+    .unwrap() as usize;
+    let mut b = q;
+    b.resize(at, 0);
+    for v in s {
+        b.extend(v.to_le_bytes());
+    }
+    b
+}
+
+/// The MLP's slots (`MLP_SLOT` apart, wider than any operand at m = 64): the quantized input rows,
+/// the act (bf16), the act's quantization, the residual, the down's output; the legacy chain's
+/// f32 gate and up rows, two slots each.
+const MLP_SLOT: u64 = 8 << 20;
+const MLP_IN: u64 = 0;
+const MLP_ACT: u64 = 1;
+const MLP_Q_ACT: u64 = 2;
+const MLP_RESIDUAL: u64 = 3;
+const MLP_OUT: u64 = 4;
+const MLP_GATE_F32: u64 = 5;
+const MLP_UP_F32: u64 = 7;
+const MLP_SLOTS: u64 = 9;
+
+/// One MLP layer: `hidden` columns in and out, `inter` between, its act.
+#[derive(Clone, Copy)]
+struct Mlp {
+    name: &'static str,
+    hidden: u32,
+    inter: u32,
+    act: GatedOp,
+    residual: bool,
+}
+
+impl Mlp {
+    /// The three steps the decode lowering emits for the layer at `m` rows (`canonical`'s
+    /// `gemv_tc` and `quantize_fp8_inputs`): the gate/up pair, its act's quantization, the down.
+    fn steps(&self, m: u32) -> [CudaStep; 3] {
+        let at = |s: u64| ArenaOffset(s * MLP_SLOT);
+        let proj = |b: u32, n: u32| GemmBf16 {
+            a: at(MLP_IN),
+            b: WeightIx(b),
+            c: at(MLP_ACT),
+            m,
+            n,
+            k: self.hidden,
+            residual: None,
+        };
+        let gate_up = GateUpTcFp8 {
+            fold: GateUpActBf16 {
+                gate: proj(0, self.inter),
+                up: proj(1, self.inter),
+                out: at(MLP_ACT),
+                kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+                act: self.act,
+            },
+        };
+        let quant = gate_up.act_quant(at(MLP_Q_ACT));
+        let down = GemmBf16 {
+            a: at(MLP_Q_ACT),
+            b: WeightIx(2),
+            c: at(MLP_OUT),
+            m,
+            n: self.hidden,
+            k: self.inter,
+            residual: self.residual.then(|| at(MLP_RESIDUAL)),
+        };
+        [
+            CudaStep::GateUpTcFp8(gate_up),
+            CudaStep::ActQuantFp8(quant),
+            CudaStep::GemvTcFp8(down),
+        ]
+    }
+
+    fn weights(&self) -> [Vec<u8>; 3] {
+        [
+            weight(self.inter, self.hidden, 0x6A7E, &[]),
+            weight(self.inter, self.hidden, 0x0F, &[]),
+            weight(self.hidden, self.inter, 0xD0, &[]),
+        ]
+    }
+
+    /// The layer's bytes floor at `m` rows: its three weights (e4m3 and their scales) once, the
+    /// input's quantized rows read, the act written and read back as bf16, its quantization
+    /// written and read back, the residual read and the output written; over 3.35 TB/s, in µs.
+    fn floor_us(&self, m: u32) -> f64 {
+        let (h, i, m) = (u64::from(self.hidden), u64::from(self.inter), u64::from(m));
+        let w = 2 * (fp8_weight(self.inter, self.hidden).unwrap().scale + 4 * i)
+            + fp8_weight(self.hidden, self.inter).unwrap().scale
+            + 4 * h;
+        let residual = if self.residual { m * h * 2 } else { 0 };
+        let acts = m * (h + 4) + 2 * (m * i * 2) + 2 * (m * (i + 4)) + residual + m * h * 2;
+        (w + acts) as f64 / 3.35e12 * 1e6
+    }
+}
+
+/// The MLP's world: the arena (`MLP_SLOTS` slots, poisoned 0xA5) with `m` quantized input rows and
+/// a bf16 residual, and the layer's three weights.
+fn mlp_world(device: &CudaDevice, mlp: &Mlp, weights: &[Vec<u8>], m: u32, seed: u64) -> World {
+    let mut arena = vec![0xA5u8; (MLP_SLOTS * MLP_SLOT) as usize];
+    let x = bf16_inputs((m * mlp.hidden) as usize, seed);
+    let q = quant_rows_bytes(&x, m, mlp.hidden);
+    arena[..q.len()].copy_from_slice(&q);
+    let residual = bf16_inputs((m * mlp.hidden) as usize, seed ^ 0xFF);
+    let r = (MLP_RESIDUAL * MLP_SLOT) as usize;
+    for (i, v) in residual.iter().enumerate() {
+        arena[r + 2 * i..][..2].copy_from_slice(&v.to_le_bytes());
+    }
+    World {
+        arena: DeviceBuffer::upload_bytes(device, &arena).unwrap(),
+        weights: (weights.iter())
+            .map(|w| DeviceBuffer::upload_bytes(device, w).unwrap())
+            .collect(),
+    }
+}
+
+/// The legacy chain of `steps` (the worker's launches before the port): B8 at `pairs = m` into
+/// the f32 gate and up rows, `act_quant_fp8` of them into the act and its quantization, B8 at
+/// `pairs = m` for the down. On the legacy default stream, not waited for.
+fn mlp_legacy_async(w: &World, steps: &[CudaStep; 3]) {
+    let slot = |s: u64| w.arena.ptr().wrapping_byte_add((s * MLP_SLOT) as usize);
+    let off = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
+    let weight = |b: WeightIx, n: u32, k: u32| {
+        let p = w.weights[b.0 as usize].ptr();
+        let at = fp8_weight(n, k).unwrap().scale as usize;
+        (p.cast_const(), p.wrapping_byte_add(at).cast_const())
+    };
+    let rows = |a: ArenaOffset, m: u32, k: u32| {
+        let at = QuantRowsFp8 {
+            x: a,
+            q: a,
+            rows: m,
+            cols: k,
+        }
+        .scale_at()
+        .unwrap();
+        (off(a).cast_const(), off(ArenaOffset(a.0 + at)).cast_const())
+    };
+    let [
+        CudaStep::GateUpTcFp8(t),
+        CudaStep::ActQuantFp8(q),
+        CudaStep::GemvTcFp8(d),
+    ] = *steps
+    else {
+        unreachable!("an MLP's steps")
+    };
+    let (g, u) = (t.fold.gate, t.fold.up);
+    let (gate, up) = (slot(MLP_GATE_F32), slot(MLP_UP_F32));
+    let (x, xs) = rows(g.a, g.m, g.k);
+    let (qa, sa) = rows(q.q, q.rows, q.cols);
+    let (dx, ds) = rows(d.a, d.m, d.k);
+    let res = d.residual.map(|r| [off(r).cast_const()]);
+    // SAFETY: every pointer is the arena's or a weight's, each slot wider than its operand at
+    // m = 64; the launches are the worker's legacy arms on the default stream.
+    unsafe {
+        kernels::gemv_fp8_b8(
+            (x, xs, g.m),
+            &[
+                (weight(g.b, g.n, g.k), gate, g.n),
+                (weight(u.b, u.n, u.k), up, u.n),
+            ],
+            g.k,
+            (g.m, 1, None),
+            B8Store::F32,
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy gate/up");
+        kernels::act_quant_fp8(
+            (gate.cast_const(), up.cast_const()),
+            (qa.cast_mut(), sa.cast_mut(), off(t.fold.out)),
+            (q.rows, q.cols),
+            t.fold.act.code(),
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy act + quantize");
+        kernels::gemv_fp8_b8(
+            (dx, ds, d.m),
+            &[(weight(d.b, d.n, d.k), off(d.c), d.n)],
+            d.k,
+            (d.m, 1, None),
+            B8Store::Bf16 {
+                residual: res.as_ref().map(|r| &r[..]),
+            },
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy down");
+    }
+}
+
+/// The MLPs of the FP8 decode tapes: the 27B's SwiGLU (its down's residual), the 35B's shared
+/// expert, Gemma's GeGLU.
+const MLPS: [Mlp; 3] = [
+    Mlp {
+        name: "27b",
+        hidden: 5120,
+        inter: 17_408,
+        act: GatedOp::Silu,
+        residual: true,
+    },
+    Mlp {
+        name: "35b-shared",
+        hidden: 2048,
+        inter: 512,
+        act: GatedOp::Silu,
+        residual: false,
+    },
+    Mlp {
+        name: "gemma",
+        hidden: 2816,
+        inter: 2112,
+        act: GatedOp::Gelu,
+        residual: false,
+    },
+];
+
+/// The bucket sizes #69 measures.
+const MLP_MS: [u32; 4] = [8, 16, 32, 64];
+
+#[test]
+fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
+    let device = h100();
+    let mut failed = 0;
+    for mlp in &MLPS {
+        let weights = mlp.weights();
+        for m in [1].into_iter().chain(MLP_MS) {
+            let steps = mlp.steps(m);
+            let seg = segment(&steps);
+            assert_eq!(seg.steps.len(), 3, "{}: one segment of the MLP", mlp.name);
+            assert_eq!(
+                seg.steps[1].waits,
+                &[0],
+                "the quantization waits on the gate/up"
+            );
+            assert_eq!(
+                seg.steps[2].waits,
+                &[1],
+                "the down waits on the quantization"
+            );
+            let theirs = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
+            {
+                let _bound = device.bind().unwrap();
+                mlp_legacy_async(&theirs, &steps);
+                sync(&device);
+            }
+            let ours = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
+            let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
+            play(&device, &dev, Entry::Executor);
+            let (h, i, mm) = (mlp.hidden as usize, mlp.inter as usize, m as usize);
+            let q_bytes = QuantRowsFp8 {
+                x: ArenaOffset(0),
+                q: ArenaOffset(0),
+                rows: m,
+                cols: mlp.inter,
+            }
+            .bytes()
+            .unwrap() as usize;
+            let mut line = format!("EXEC_MLP {} m={m}", mlp.name);
+            let mut ok = true;
+            for (what, at, len) in [
+                ("act", MLP_ACT, 2 * mm * i),
+                ("q_act", MLP_Q_ACT, q_bytes),
+                ("out", MLP_OUT, 2 * mm * h),
+            ] {
+                let (a, b) = (
+                    ours.read(at * MLP_SLOT, len),
+                    theirs.read(at * MLP_SLOT, len),
+                );
+                assert!(
+                    b.iter().any(|&x| x != 0xA5),
+                    "{} m={m}: the legacy chain wrote its {what}",
+                    mlp.name
+                );
+                let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                ok &= diff == 0;
+                line += &format!(" {what} {diff}");
+            }
+            println!(
+                "{line} bytes differ: {}",
+                if ok { "IDENTICAL" } else { "DIFFERS" }
+            );
+            if !ok {
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(failed, 0, "every MLP bit-identical to the legacy chain");
+}
+
+/// Every MLP layer at every m, timed by CUDA events (L2 flushed before each): the program's one
+/// launch, the legacy chain's three, and the layer's bytes floor. Recorded per layer; #69 reports
+/// them.
+#[test]
+fn every_mlp_layer_is_timed_against_its_bytes_floor() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    for mlp in &MLPS {
+        let weights = mlp.weights();
+        for m in [1].into_iter().chain(MLP_MS) {
+            let steps = mlp.steps(m);
+            let seg = segment(&steps);
+            let w = mlp_world(&device, mlp, &weights, m, 41);
+            let dev = DeviceSegment::upload(&device, seg, &steps, w.operands()).expect("upload");
+            let bound = device.bind().unwrap();
+            let ours = timed(
+                || legacy_async(&flush, &flush_step),
+                || unsafe {
+                    device
+                        .executor()
+                        .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                        .expect("the executor's launch")
+                },
+            );
+            let theirs = timed(
+                || legacy_async(&flush, &flush_step),
+                || mlp_legacy_async(&w, &steps),
+            );
+            let floor = mlp.floor_us(m);
+            println!(
+                "EXEC_MLP_TIME {} m={m} executor_us {ours:.2} legacy_us {theirs:.2} floor_us \
+                 {floor:.2} executor/floor {:.3} legacy/floor {:.3}",
+                mlp.name,
+                ours / floor,
+                theirs / floor
+            );
+        }
+    }
 }

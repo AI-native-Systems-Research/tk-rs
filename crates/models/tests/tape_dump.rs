@@ -544,8 +544,13 @@ fn step_record(s: &CudaStep) -> Value {
             g.kernel.gemv_split().map_or(Value::Null, splits),
         ),
         CudaStep::GateUpTcFp8(t) => (
-            "act_quant_fp8 + gemv_fp8_b8 (gate and up)",
-            json!({"fold": gate_up(&t.fold), "q_act": off(t.q_act)}),
+            "the megakernel's gate/up pair (gemv_fp8_b8 + act_quant_fp8's act)",
+            json!({"fold": gate_up(&t.fold)}),
+            Value::Null,
+        ),
+        CudaStep::ActQuantFp8(q) => (
+            "the megakernel's act quantization (quant_rows_fp8)",
+            json!({"x": off(q.x), "q": off(q.q), "rows": q.rows, "cols": q.cols}),
             Value::Null,
         ),
         CudaStep::QuantRowsFp8(q) => (

@@ -66,6 +66,25 @@ pub fn div(a: f32, b: f32) -> f32 {
     r
 }
 
+/// `__fdiv_rn(a, b)`, `div.rn.ftz.f32`: the IEEE division, correctly rounded (`scratchy::ops::
+/// fp8_scale`'s and `fp8_quant_pre`'s, `kernels/scratchy_ops.cuh`).
+#[inline(always)]
+pub fn div_rn(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("div.rn.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `tanhf(x)` under `--use_fast_math`, `tanh.approx.f32` (`scratchy::ops::gelu_tanh_mul`'s).
+#[inline(always)]
+pub fn tanh(x: f32) -> f32 {
+    let r: f32;
+    unsafe { ptx_asm!("tanh.approx.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)) };
+    r
+}
+
 /// `::max(a, b)`, `max.ftz.f32` (TK/common/base_ops.cuh `max::op`): a NaN operand yields the other.
 #[inline(always)]
 pub fn max(a: f32, b: f32) -> f32 {

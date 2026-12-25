@@ -1881,6 +1881,7 @@ impl CudaTape {
             | CudaStep::GemvGroupTcFp8(_) => Ok(()),
             // The quant scratch's writer and readers: `quant_region` checks them.
             CudaStep::QuantRowsFp8(_)
+            | CudaStep::ActQuantFp8(_)
             | CudaStep::GemmFp8(_)
             | CudaStep::GemmCol64Fp8(_)
             | CudaStep::GemmNarrowFp8(_)

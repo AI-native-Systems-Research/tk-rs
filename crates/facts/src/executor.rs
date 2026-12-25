@@ -9,8 +9,9 @@
 //!   entry's step, tiles and ring base itself, so the device reads no stream beside the ops.
 //! - **Lanes.** Per SM, per lane ([`LANES`] of them), the `(first op, ops)` of its program:
 //!   [`lane_slot`] is its index.
-//! - **Steps.** Per step of the segment, by its place in the segment, its template's operands: a
-//!   [`GemvTcArgs`] for [`TemplateId::GemvTc`].
+//! - **Steps.** Per step of the segment, by its place in the segment, its template's operands, one
+//!   [`STEP_BYTES`] record each, its first word its [`TemplateId`]: a [`GemvTcArgs`] for a GEMV
+//!   or a gate/up pair, a [`QuantActArgs`] for the act's quantization.
 //! - **Counters.** One `u32` grid counter per counter of the segment, never reset, and its
 //!   arrivals a launch; one epoch per SM, the launches that SM has played: a wait's target is
 //!   [`target`] of the two.
@@ -22,11 +23,19 @@
 
 use crate::counter::Target;
 use crate::machine::{BarrierClass, H100_SXM, H100_WARP_SPEC, WarpRole};
-use crate::template::{B8, B8_LANES, Footprint, SMEM_ALIGN};
+use crate::template::{
+    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, Footprint, GATE_UP_BOX_COLS,
+    GATE_UP_FOOTPRINT, GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, SMEM_ALIGN,
+};
 use crate::tma::TileBox;
 
-/// The lanes the executor runs on one SM: the most any template takes (B8's, today's only).
+/// The lanes the executor runs on one SM: every template's.
 pub const LANES: u32 = B8_LANES.get();
+
+const _: () = assert!(
+    B8_WIDE_LANES.get() == LANES && GATE_UP_LANES.get() == LANES && ACT_QUANT_LANES.get() == LANES,
+    "every template runs the executor's lanes"
+);
 
 /// The executor's CTA: every warp of [`H100_WARP_SPEC`], one CTA on each SM.
 pub const THREADS: u32 = H100_WARP_SPEC.threads(&H100_SXM);
@@ -52,8 +61,16 @@ pub const PREFETCH_LINE: usize = 128;
 /// alignment, and a whole L2 line).
 pub const MAP_BYTES: usize = 128;
 
-/// What one lane of the executor takes of its CTA: the widest template lane, B8's.
-pub const LANE_FOOTPRINT: Footprint = B8.footprint();
+/// What one lane of the executor takes of its CTA: the widest template lane, the gate/up pair's
+/// (B8's ring, then its exchange).
+pub const LANE_FOOTPRINT: Footprint = GATE_UP_FOOTPRINT;
+
+const _: () = assert!(
+    B8.footprint().smem <= LANE_FOOTPRINT.smem
+        && B8_WIDE.footprint().smem <= LANE_FOOTPRINT.smem
+        && ACT_QUANT.footprint().smem <= LANE_FOOTPRINT.smem,
+    "every template's lane fits the executor's"
+);
 
 /// The warps of the producer warpgroup that fetch a lane's ops, beside its template's producer
 /// warps: one a lane.
@@ -184,19 +201,46 @@ impl Op {
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplateId {
-    /// B8 (`template::B8`), dense, one activation row, bf16 store.
+    /// B8 (`template::B8`): dense, bf16 store, its `m` activation rows WGMMA's columns.
     GemvTc = 1,
+    /// [`Self::GemvTc`] over [`B8_WIDE`]'s box.
+    GemvTcWide = 2,
+    /// The gate/up pair over B8's box: the gate's and the up's f32 sums, then the act of the two,
+    /// rounded once to bf16.
+    GateUpTc = 3,
+    /// [`Self::GateUpTc`] over [`B8_WIDE`]'s box.
+    GateUpTcWide = 4,
+    /// The act's quantization (`template::ACT_QUANT`).
+    QuantAct = 5,
 }
+
+/// The bytes of one step's operands: every template's record is this size.
+pub const STEP_BYTES: usize = 176;
+
+/// The stages of a lane's ring: one sequence of loads over every template the lane plays (its
+/// semaphores' phases), so every ring template takes them.
+pub const RING_STAGES: u32 = B8.stages;
+
+const _: () = assert!(B8_WIDE.stages == RING_STAGES);
+
+/// The gate/up pair's act codes (`step::GatedOp::code`, which the runtime holds to them): SwiGLU's
+/// `silu(gate) · up` and GeGLU's `gelu_tanh(gate) · up`.
+pub const ACT_SILU: u32 = 0;
+pub const ACT_GELU: u32 = 1;
 
 /// The members a [`GemvTcArgs`] holds: B8's.
 pub const GEMV_TC_MEMBERS: usize = 3;
 
-/// One B8 step's operands, as the executor reads them: the activation row's tensor map and
-/// per-row scale, and per member its weight's map, its weight scales, its output and residual
-/// (`[1, n]` bf16; 0 with `add` 0) and its rows; the first tile of members 1 and 2 (the tile
-/// count for an absent one), the K steps and the K tail (`[tail_from, tail_to)` of the last
-/// step's columns, empty when `k` is a multiple of 128). Every address a device address; every
-/// map 64-aligned global memory the runtime encoded at load.
+/// One GEMV or gate/up pair step's operands, as the executor reads them: the activation rows'
+/// tensor map (`[m, k]` e4m3) and per-row scales, and per member its weight's map, its weight
+/// scales, its output and residual (`[m, n]` bf16; its output with `add` 0) and its rows; the
+/// first tile of members 1 and 2 of a block (the block's tiles for an absent one), the tiles a
+/// block of the box's activation rows takes (`blocks`, block-major: tile `t` is block
+/// `t / block_tiles`), the K steps and the K tail (`[tail_from, tail_to)` of the last step's
+/// columns, empty when `k` is a multiple of 128 bytes), the rows `m` and the gate/up's act code
+/// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's.
+/// Every address a device address; every map 64-aligned global memory the runtime encoded at
+/// load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcArgs {
@@ -207,7 +251,10 @@ pub struct GemvTcArgs {
     pub tail_from: u32,
     pub tail_to: u32,
     pub add: u32,
-    pub _pad: u32,
+    pub m: u32,
+    pub block_tiles: u32,
+    pub act: u32,
+    pub _pad: [u32; 2],
     pub x_map: u64,
     pub a_scale: u64,
     pub w_map: [u64; GEMV_TC_MEMBERS],
@@ -219,13 +266,34 @@ pub struct GemvTcArgs {
 }
 
 impl GemvTcArgs {
-    /// The K steps and the K tail of a `k`-wide row (`gemv_fp8_tc.cu`'s `b8_tail`).
-    pub const fn k_shape(k: u32) -> (u32, u32, u32) {
-        let rem = k - (k - 1) / B8.k_step * B8.k_step;
+    /// The K steps and the K tail of a `k`-wide row at `shape`'s K step (`gemv_fp8_tc.cu`'s
+    /// `b8_tail` at B8's): the last step's `[from, to)` past `k`, `to` its whole 128-byte atoms.
+    pub const fn k_shape(shape: &GemvTcShape, k: u32) -> (u32, u32, u32) {
+        let rem = k - (k - 1) / shape.k_step * shape.k_step;
         let atom = GEMV_TC_WEIGHT.swizzle_bytes / GEMV_TC_WEIGHT.elem_bytes;
-        (B8.k_steps(k), rem, rem.div_ceil(atom) * atom)
+        (shape.k_steps(k), rem, rem.div_ceil(atom) * atom)
     }
 }
+
+/// One act quantization step's operands: the bf16 activation `x [m, n]`, its e4m3 bytes `q [m, n]`
+/// and per-row f32 scales `scale [m]`, and the tiles a row takes (`template::ACT_QUANT`'s chunks).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantActArgs {
+    pub template: u32,
+    pub m: u32,
+    pub n: u32,
+    pub chunks: u32,
+    pub x: u64,
+    pub q: u64,
+    pub scale: u64,
+    pub _pad: [u64; 17],
+}
+
+const _: () = assert!(
+    size_of::<GemvTcArgs>() == STEP_BYTES && size_of::<QuantActArgs>() == STEP_BYTES,
+    "every template's operands are one record size"
+);
 
 /// B8's weight box (`st_fp8e4m3<64, 256>`, 128-byte swizzle): what the runtime encodes a weight's
 /// map by and the executor's weight tile is (`oxide/crates/executor` holds its type to it).
@@ -244,6 +312,31 @@ pub const GEMV_TC_ACT: TileBox = TileBox {
     swizzle_bytes: 128,
 };
 
+/// [`B8_WIDE`]'s weight box (`st_fp8e4m3<64, 128>`).
+pub const GEMV_TC_WIDE_WEIGHT: TileBox = TileBox {
+    elem_bytes: 1,
+    rows: B8_WIDE.rows,
+    cols: B8_WIDE.k_step,
+    swizzle_bytes: 128,
+};
+
+/// [`B8_WIDE`]'s activation box (`st_fp8e4m3<64, 128>`).
+pub const GEMV_TC_WIDE_ACT: TileBox = TileBox {
+    elem_bytes: 1,
+    rows: B8_WIDE.act_rows,
+    cols: B8_WIDE.k_step,
+    swizzle_bytes: 128,
+};
+
+/// The gate/up pair's weight box over either activation box (`st_fp8e4m3<32, 128>`): one half of
+/// one 128-byte atom of its weight tile.
+pub const GATE_UP_WEIGHT: TileBox = TileBox {
+    elem_bytes: 1,
+    rows: GATE_UP_ROWS,
+    cols: GATE_UP_BOX_COLS,
+    swizzle_bytes: 128,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,9 +345,9 @@ mod tests {
     fn two_lanes_fit_with_their_instruction_buffers() {
         assert_eq!(LANES, 2);
         assert_eq!(THREADS, 384);
-        assert_eq!(SMEM, 1024 + 2 * (98_304 + 512));
+        assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
         assert_eq!(core::mem::size_of::<Op>(), 32);
-        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 160);
+        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 176);
     }
 
     #[test]
@@ -271,9 +364,13 @@ mod tests {
 
     #[test]
     fn the_k_tail_is_b8s() {
-        assert_eq!(GemvTcArgs::k_shape(5120), (20, 256, 256));
-        assert_eq!(GemvTcArgs::k_shape(2112), (9, 64, 128));
-        assert_eq!(GemvTcArgs::k_shape(704), (3, 192, 256));
+        assert_eq!(GemvTcArgs::k_shape(&B8, 5120), (20, 256, 256));
+        assert_eq!(GemvTcArgs::k_shape(&B8, 2112), (9, 64, 128));
+        assert_eq!(GemvTcArgs::k_shape(&B8, 704), (3, 192, 256));
+        // At the wide box's 128-wide K step a tail is one atom's.
+        assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 5120), (40, 128, 128));
+        assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 2112), (17, 64, 128));
+        assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 704), (6, 64, 128));
     }
 
     #[test]

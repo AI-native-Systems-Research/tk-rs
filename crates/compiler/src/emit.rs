@@ -682,9 +682,10 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
                 },
             ..
         }) => Some((bundle, Role::Fp8ExpertBank([experts, hidden, inter]))),
-        CudaStep::QuantRowsFp8(_) | CudaStep::ExpertSortFp8(_) | CudaStep::ExpertActQuant(_) => {
-            None
-        }
+        CudaStep::QuantRowsFp8(_)
+        | CudaStep::ActQuantFp8(_)
+        | CudaStep::ExpertSortFp8(_)
+        | CudaStep::ExpertActQuant(_) => None,
         CudaStep::Add(_)
         | CudaStep::SiluMul(_)
         | CudaStep::Rope(_)
