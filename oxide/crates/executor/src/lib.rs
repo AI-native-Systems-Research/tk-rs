@@ -486,10 +486,11 @@ unsafe fn ring_consume<
         };
         let s0 = unsafe { member(&raw const (*args).w_scale, m) } as *const f32;
         let skip = NEAR && unsafe { *s0.add(first_row as usize) } == 0.0;
-        // The epilogue's scales, loaded before the K loop so their latency runs under it: the
-        // thread's two weight rows' (`16·(w % H) + g` and `+ 8`, `H` the warps a member's rows
-        // take), the up's same rows for a pair, and each of its activation columns' (clamped to
-        // the step's rows: a column past them is never stored).
+        // The epilogue's inputs, loaded before the K loop so their latency runs under it: the
+        // thread's two weight rows' scales (`16·(w % H) + g` and `+ 8`, `H` the warps a member's
+        // rows take), the up's same rows for a pair, each of its activation columns' scale and,
+        // with a residual, each value's residual; only for the step's rows (a column past them is
+        // never stored). The residual is the step's input: no step writes it while this one runs.
         let (rows, a_scale) = unsafe { ((*args).m, (*args).a_scale as *const f32) };
         let half = if PAIR { w % 2 } else { w };
         let wrow = |k: u32| first_row + 16 * half + g + 8 * (k % 2);
@@ -508,8 +509,31 @@ unsafe fn ring_consume<
             unroll!(ACC, |j| {
                 unroll!(2, |kk| {
                     unroll!(2, |e| {
-                        let c = col(j as u32, 2 * kk, e).min(rows - 1);
-                        a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                        let c = col(j as u32, 2 * kk, e);
+                        if c < rows {
+                            a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                        }
+                    });
+                });
+            });
+        }
+        let mut r = [[[0f32; 2]; 4]; ACC];
+        if !PAIR && unsafe { (*args).add } != 0 {
+            let (residual, n) = unsafe {
+                (
+                    member(&raw const (*args).residual, m) as *const Bf16,
+                    member(&raw const (*args).n, m),
+                )
+            };
+            unroll!(ACC, |j| {
+                unroll!(4, |k| {
+                    unroll!(2, |e| {
+                        let c = col(j as u32, k, e);
+                        if c < rows {
+                            let at = c as usize * n as usize + wrow(k) as usize;
+                            r[j][k as usize][e as usize] =
+                                fmath::from_bf16(unsafe { *residual.add(at) }.0);
+                        }
                     });
                 });
             });
@@ -610,21 +634,6 @@ unsafe fn ring_consume<
                     (*args).add,
                 )
             };
-            let residual = unsafe { member(&raw const (*args).residual, m) } as *const Bf16;
-            // The residual's values first, all issued before any is used (clamped as the scales).
-            let mut r = [[[0f32; 2]; 4]; ACC];
-            if add != 0 {
-                unroll!(ACC, |j| {
-                    unroll!(4, |k| {
-                        unroll!(2, |e| {
-                            let c = col(j as u32, k, e).min(rows - 1);
-                            let at = c as usize * n as usize + wrow(k) as usize;
-                            r[j][k as usize][e as usize] =
-                                fmath::from_bf16(unsafe { *residual.add(at) }.0);
-                        });
-                    });
-                });
-            }
             unroll!(ACC, |j| {
                 unroll!(4, |k| {
                     unroll!(2, |e| {
@@ -679,14 +688,25 @@ unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u3
         let tile = first + t;
         let (r, c) = (tile / chunks, tile % chunks);
         let row = unsafe { x.add(r as usize * n as usize) };
+        // Four loads in flight a round (an exact max: the order is free).
+        const STRIDE: u32 = 8 * Warpgroup::GROUP_THREADS;
         let mut amax = 0.0f32;
         let mut col = 8 * tid;
         while col < n {
-            let v = bf16s(unsafe { float4::ldg(row.add(col as usize) as *const [f32; 4]) });
-            unroll!(8, |i| {
-                amax = fmath::max(amax, fmath::abs(v[i as usize]));
+            let mut v = [[0f32; 4]; 4];
+            unroll!(4, |u| {
+                let at = col + u * STRIDE;
+                if at < n {
+                    v[u as usize] = unsafe { float4::ldg(row.add(at as usize) as *const [f32; 4]) };
+                }
             });
-            col += 8 * Warpgroup::GROUP_THREADS;
+            unroll!(4, |u| {
+                let f = bf16s(v[u as usize]);
+                unroll!(8, |i| {
+                    amax = fmath::max(amax, fmath::abs(f[i as usize]));
+                });
+            });
+            col += 4 * STRIDE;
         }
         unroll!(5, |i| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> i));
