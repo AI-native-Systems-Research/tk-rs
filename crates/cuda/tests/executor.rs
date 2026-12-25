@@ -659,6 +659,12 @@ fn mlp_world(device: &CudaDevice, mlp: &Mlp, weights: &[Vec<u8>], m: u32, seed: 
 /// the f32 gate and up rows, `act_quant_fp8` of them into the act and its quantization, B8 at
 /// `pairs = m` for the down. On the legacy default stream, not waited for.
 fn mlp_legacy_async(w: &World, steps: &[CudaStep; 3]) {
+    mlp_legacy_part_async(w, steps, 0..3);
+}
+
+/// The launches of `parts` of [`mlp_legacy_async`]'s chain: 0 the gate/up, 1 the act + quantize,
+/// 2 the down.
+fn mlp_legacy_part_async(w: &World, steps: &[CudaStep; 3], parts: std::ops::Range<usize>) {
     let slot = |s: u64| w.arena.ptr().wrapping_byte_add((s * MLP_SLOT) as usize);
     let off = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
     let weight = |b: WeightIx, n: u32, k: u32| {
@@ -694,37 +700,43 @@ fn mlp_legacy_async(w: &World, steps: &[CudaStep; 3]) {
     // SAFETY: every pointer is the arena's or a weight's, each slot wider than its operand at
     // m = 64; the launches are the worker's legacy arms on the default stream.
     unsafe {
-        kernels::gemv_fp8_b8(
-            (x, xs, g.m),
-            &[
-                (weight(g.b, g.n, g.k), gate, g.n),
-                (weight(u.b, u.n, u.k), up, u.n),
-            ],
-            g.k,
-            (g.m, 1, None),
-            B8Store::F32,
-            std::ptr::null_mut(),
-        )
-        .expect("the legacy gate/up");
-        kernels::act_quant_fp8(
-            (gate.cast_const(), up.cast_const()),
-            (qa.cast_mut(), sa.cast_mut(), off(t.fold.out)),
-            (q.rows, q.cols),
-            t.fold.act.code(),
-            std::ptr::null_mut(),
-        )
-        .expect("the legacy act + quantize");
-        kernels::gemv_fp8_b8(
-            (dx, ds, d.m),
-            &[(weight(d.b, d.n, d.k), off(d.c), d.n)],
-            d.k,
-            (d.m, 1, None),
-            B8Store::Bf16 {
-                residual: res.as_ref().map(|r| &r[..]),
-            },
-            std::ptr::null_mut(),
-        )
-        .expect("the legacy down");
+        if parts.contains(&0) {
+            kernels::gemv_fp8_b8(
+                (x, xs, g.m),
+                &[
+                    (weight(g.b, g.n, g.k), gate, g.n),
+                    (weight(u.b, u.n, u.k), up, u.n),
+                ],
+                g.k,
+                (g.m, 1, None),
+                B8Store::F32,
+                std::ptr::null_mut(),
+            )
+            .expect("the legacy gate/up");
+        }
+        if parts.contains(&1) {
+            kernels::act_quant_fp8(
+                (gate.cast_const(), up.cast_const()),
+                (qa.cast_mut(), sa.cast_mut(), off(t.fold.out)),
+                (q.rows, q.cols),
+                t.fold.act.code(),
+                std::ptr::null_mut(),
+            )
+            .expect("the legacy act + quantize");
+        }
+        if parts.contains(&2) {
+            kernels::gemv_fp8_b8(
+                (dx, ds, d.m),
+                &[(weight(d.b, d.n, d.k), off(d.c), d.n)],
+                d.k,
+                (d.m, 1, None),
+                B8Store::Bf16 {
+                    residual: res.as_ref().map(|r| &r[..]),
+                },
+                std::ptr::null_mut(),
+            )
+            .expect("the legacy down");
+        }
     }
 }
 
@@ -859,7 +871,32 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
                 || legacy_async(&flush, &flush_step),
                 || mlp_legacy_async(&w, &steps),
             );
+            // Each step alone, a one-step program, against its own legacy launch.
+            let mut parts = String::new();
+            for (i, what) in ["pair", "quant", "down"].into_iter().enumerate() {
+                let one = &steps[i..=i];
+                let seg = segment(one);
+                let dev = DeviceSegment::upload(&device, seg, one, w.operands()).expect("upload");
+                let ours = timed(
+                    || legacy_async(&flush, &flush_step),
+                    || unsafe {
+                        device
+                            .executor()
+                            .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                            .expect("the executor's launch")
+                    },
+                );
+                let theirs = timed(
+                    || legacy_async(&flush, &flush_step),
+                    || mlp_legacy_part_async(&w, &steps, i..i + 1),
+                );
+                parts += &format!(" {what} {ours:.2}/{theirs:.2}");
+            }
             let floor = mlp.floor_us(m);
+            println!(
+                "EXEC_MLP_PARTS {} m={m} executor/legacy us:{parts}",
+                mlp.name
+            );
             println!(
                 "EXEC_MLP_TIME {} m={m} executor_us {ours:.2} legacy_us {theirs:.2} floor_us \
                  {floor:.2} executor/floor {:.3} legacy/floor {:.3}",

@@ -289,11 +289,19 @@ unsafe fn member_of(args: *const GemvTcArgs, tile: u32) -> (u32, u32) {
 }
 
 /// The tile `tile` of a ring step: its block of activation rows, its member and its index in the
-/// member (a pair's member is its gate).
+/// member (a pair's member is its gate). A step on B8's box is one block (`template::wide_box`:
+/// the box takes every row of the steps it plays), so only the wide box's tiles divide.
 #[inline(always)]
-unsafe fn tile_of<const PAIR: bool>(args: *const GemvTcArgs, tile: u32) -> (u32, u32, u32) {
-    let block_tiles = unsafe { (*args).block_tiles };
-    let (block, at) = (tile / block_tiles, tile % block_tiles);
+unsafe fn tile_of<const N: u32, const PAIR: bool>(
+    args: *const GemvTcArgs,
+    tile: u32,
+) -> (u32, u32, u32) {
+    let (block, at) = if N > B8.act_rows {
+        let block_tiles = unsafe { (*args).block_tiles };
+        (tile / block_tiles, tile % block_tiles)
+    } else {
+        (0, tile)
+    };
     let (member, local) = if PAIR {
         (0, at)
     } else {
@@ -302,12 +310,62 @@ unsafe fn tile_of<const PAIR: bool>(args: *const GemvTcArgs, tile: u32) -> (u32,
     (block, member, local)
 }
 
+/// One ring stage's loads, issued by the producer's lane 0 at ring stage `st`, K step `j` of a tile
+/// of activation block `block`, index `local` in its member, whose map is `w_map`: the
+/// activation box, then the weight tile (one box, or the pair's gate and up halves of each atom).
+#[inline(always)]
+unsafe fn ring_issue<const N: u32, const C: u32, const BLOCKS: bool, const PAIR: bool>(
+    l: &Lane,
+    args: *const GemvTcArgs,
+    st: u32,
+    j: u32,
+    (block, local, w_map): (u32, u32, u64),
+) {
+    unsafe {
+        let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
+        tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
+        let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
+        let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
+        tma::load_async(xs, x, Coord::new(0, 0, block as i32, j as i32), arrived);
+        let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
+        if PAIR {
+            // The up's map is the one after the gate's (`GemvTcArgs::w_map`).
+            let gate = &*(w_map as *const TensorMap<P, 2>);
+            let up = &*((w_map + MAP_BYTES as u64) as *const TensorMap<P, 2>);
+            unroll!(C / GATE_UP_BOX_COLS, |a| {
+                let col = (j * (C / GATE_UP_BOX_COLS) + a) as i32;
+                let half = ws.base + a * 2 * P::BYTES;
+                let row = Coord::new(0, 0, local as i32, col);
+                tma::load_async(P::at(half), gate, row, arrived);
+                tma::load_async(P::at(half + P::BYTES), up, row, arrived);
+            });
+        } else {
+            let b = &*(w_map as *const TensorMap<W<C>, 2>);
+            let row = Coord::new(0, 0, local as i32, j as i32);
+            tma::load_async(ws, b, row, arrived);
+        }
+    }
+}
+
+/// A tile's activation block, its index in its member, and its member's weight map.
+#[inline(always)]
+unsafe fn tile_coords<const N: u32, const PAIR: bool>(
+    args: *const GemvTcArgs,
+    tile: u32,
+) -> (u32, u32, u64) {
+    unsafe {
+        let (block, m, local) = tile_of::<N, PAIR>(args, tile);
+        (block, local, member(&raw const (*args).w_map, m))
+    }
+}
+
 /// A ring template's producer for tiles `first .. first + count` of `args`' step, its ring's loads
-/// from the `ring_base`-th: the lane's producer warp, its lane 0 issuing. Per stage, the
-/// activation box of the tile's block, then the weight tile: one box, or the pair's gate and up
-/// halves of each atom. One load index is live across the loop and the issuing lane derives the
-/// rest from it: the producer runs at the producer role's registers. `issued` is left one past
-/// the last load issued.
+/// from the `ring_base`-th: the lane's producer warp, its lane 0 issuing ([`ring_issue`]).
+/// `issued` is left one past the last load issued.
+///
+/// The executor reads a tile's coordinates once, so a stage's refill wait is followed by its
+/// issue alone. The near-miss keeps one load index live and derives the rest at the issue: its
+/// bounded waits take the producer's registers the coordinates would hold.
 #[inline(always)]
 unsafe fn ring_produce<
     const NEAR: bool,
@@ -321,46 +379,48 @@ unsafe fn ring_produce<
     (first, count, ring_base): (u32, u32, u32),
     issued: &mut u32,
 ) {
-    let end = ring_base + count * unsafe { (*args).k_steps };
-    for at in ring_base..end {
+    let refill = |at: u32| unsafe {
+        if at < RING_STAGES {
+            return true;
+        }
         let st = GemvRing::<N, C, BLOCKS>::stage(at);
-        unsafe {
-            if at >= RING_STAGES {
-                let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
-                let ok = l.wait::<NEAR>(done, GemvRing::<N, C, BLOCKS>::refill_phase(at));
-                if !agree::<NEAR, PRODUCER>(ok, 0) {
-                    return;
-                }
+        let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
+        let ok = l.wait::<NEAR>(done, GemvRing::<N, C, BLOCKS>::refill_phase(at));
+        agree::<NEAR, PRODUCER>(ok, 0)
+    };
+    if NEAR {
+        let end = ring_base + count * unsafe { (*args).k_steps };
+        for at in ring_base..end {
+            if !refill(at) {
+                return;
             }
             if laneid() == 0 {
-                let k_steps = (*args).k_steps;
-                let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
-                let (block, m, local) = tile_of::<PAIR>(args, first + t);
-                let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
-                tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
-                let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
-                let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
-                tma::load_async(xs, x, Coord::new(0, 0, block as i32, j as i32), arrived);
-                let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
-                if PAIR {
-                    let gate = &*((*args).w_map[0] as *const TensorMap<P, 2>);
-                    let up = &*((*args).w_map[1] as *const TensorMap<P, 2>);
-                    unroll!(C / GATE_UP_BOX_COLS, |a| {
-                        let col = (j * (C / GATE_UP_BOX_COLS) + a) as i32;
-                        let half = ws.base + a * 2 * P::BYTES;
-                        let row = Coord::new(0, 0, local as i32, col);
-                        tma::load_async(P::at(half), gate, row, arrived);
-                        tma::load_async(P::at(half + P::BYTES), up, row, arrived);
-                    });
-                } else {
-                    let w_map = member(&raw const (*args).w_map, m);
-                    let b = &*(w_map as *const TensorMap<W<C>, 2>);
-                    let row = Coord::new(0, 0, local as i32, j as i32);
-                    tma::load_async(ws, b, row, arrived);
+                unsafe {
+                    let k_steps = (*args).k_steps;
+                    let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
+                    let tile = tile_coords::<N, PAIR>(args, first + t);
+                    let st = GemvRing::<N, C, BLOCKS>::stage(at);
+                    ring_issue::<N, C, BLOCKS, PAIR>(l, args, st, j, tile);
                 }
             }
+            *issued = at + 1;
         }
-        *issued = at + 1;
+        return;
+    }
+    let k_steps = unsafe { (*args).k_steps };
+    for t in 0..count {
+        let tile = unsafe { tile_coords::<N, PAIR>(args, first + t) };
+        for j in 0..k_steps {
+            let at = ring_base + t * k_steps + j;
+            if !refill(at) {
+                return;
+            }
+            if laneid() == 0 {
+                let st = GemvRing::<N, C, BLOCKS>::stage(at);
+                unsafe { ring_issue::<N, C, BLOCKS, PAIR>(l, args, st, j, tile) };
+            }
+            *issued = at + 1;
+        }
     }
 }
 
@@ -418,7 +478,7 @@ unsafe fn ring_consume<
     let (g, q) = (laneid() / 4, laneid() % 4);
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     for t in 0..count {
-        let (block, m, local) = unsafe { tile_of::<PAIR>(args, first + t) };
+        let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
         let first_row = if PAIR {
             local * GATE_UP_ROWS
         } else {
@@ -439,10 +499,12 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
-                let (tail_from, tail_to) = ((*args).tail_from, (*args).tail_to);
-                if j == k_steps - 1 && tail_from < tail_to {
+                // Read at the last step only: a load between the wait and the WGMMAs is on every
+                // stage's path.
+                if j == k_steps - 1 && (*args).tail_from < (*args).tail_to {
                     // `b8_zero_tail`: the K tail read past `k`, zeroed before the WGMMAs read it,
                     // across the stage's weight rows then its activation rows.
+                    let (tail_from, tail_to) = ((*args).tail_from, (*args).tail_to);
                     let width = tail_to - tail_from;
                     let wr = W::<C>::ROWS;
                     let mut i = tid;
@@ -838,7 +900,9 @@ unsafe fn run<const NEAR: bool>(
     if !NEAR && tid == 0 {
         unsafe { prefetch_head(head, (steps as *const u8, counters as *const u8), sm) };
     }
-    let epoch = unsafe { *epochs.add(sm as usize) };
+    // Read through a volatile load, so the end's bump below re-derives its address instead of
+    // keeping this one live across the play.
+    let epoch = unsafe { epochs.add(sm as usize).read_volatile() };
     let smem = DynamicSharedArray::<u8, 1024>::get_raw();
     let base = unsafe { cvta_generic_to_shared_u32(smem) };
     let lane_of = |lane: u32| Lane {
@@ -891,10 +955,12 @@ unsafe fn run<const NEAR: bool>(
             play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
         }
         thread::sync_threads();
-        if tid == 0 {
-            // Re-read, not held across the play: only this store writes it, after every read.
-            let epoch = *epochs.add(sm as usize);
-            *epochs.add(sm as usize) = epoch.wrapping_add(1);
+        // The first consumer thread bumps the epoch: it holds `epochs` across the play at the
+        // consumer role's registers, not the producer's. Re-read, not held across the play: only
+        // this store writes it, after every read.
+        if tid == PRODUCER_WARPS * WARP {
+            let at = epochs.add(thread::blockIdx_x() as usize);
+            at.write_volatile(at.read_volatile().wrapping_add(1));
             if NEAR {
                 *stalls.add(sm as usize) = i32::lds(stalled) as u32;
             }
