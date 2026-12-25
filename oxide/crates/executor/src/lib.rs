@@ -486,6 +486,34 @@ unsafe fn ring_consume<
         };
         let s0 = unsafe { member(&raw const (*args).w_scale, m) } as *const f32;
         let skip = NEAR && unsafe { *s0.add(first_row as usize) } == 0.0;
+        // The epilogue's scales, loaded before the K loop so their latency runs under it: the
+        // thread's two weight rows' (`16·(w % H) + g` and `+ 8`, `H` the warps a member's rows
+        // take), the up's same rows for a pair, and each of its activation columns' (clamped to
+        // the step's rows: a column past them is never stored).
+        let (rows, a_scale) = unsafe { ((*args).m, (*args).a_scale as *const f32) };
+        let half = if PAIR { w % 2 } else { w };
+        let wrow = |k: u32| first_row + 16 * half + g + 8 * (k % 2);
+        let col = |j: u32, k: u32, e: u32| block * N + 16 * j + 8 * (k / 2) + 2 * q + e;
+        let mut w_s = [0f32; 2];
+        let mut a_s = [[[0f32; 2]; 2]; ACC];
+        unsafe {
+            let s = if PAIR && w >= 2 {
+                (*args).w_scale[1] as *const f32
+            } else {
+                s0
+            };
+            unroll!(2, |k| {
+                w_s[k as usize] = *s.add(wrow(k) as usize);
+            });
+            unroll!(ACC, |j| {
+                unroll!(2, |kk| {
+                    unroll!(2, |e| {
+                        let c = col(j as u32, 2 * kk, e).min(rows - 1);
+                        a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                    });
+                });
+            });
+        }
         let mut acc = RtFl::<1, ACC>::new();
         Warp::zero(&mut acc);
         for j in 0..k_steps {
@@ -528,35 +556,24 @@ unsafe fn ring_consume<
                 }
             }
         }
-        let (rows, a_scale) = unsafe { ((*args).m, (*args).a_scale as *const f32) };
-        // Each value's activation row, its scale, and whether it is a row of the step.
-        let row_of = |j: usize, k: usize, e: usize| {
-            block * N + 16 * j as u32 + 8 * (k as u32 / 2) + 2 * q + e as u32
-        };
-        let scaled = |v: f32, s: *const f32, wrow: u32, c: u32| unsafe {
-            fmath::mul(
-                fmath::mul(column(v), *s.add(wrow as usize)),
-                *a_scale.add(c as usize),
-            )
+        // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
+        // legacy order of its two scales.
+        let scaled = |j: usize, k: u32, e: u32| {
+            let v = column(acc.tiles[0][j].data[k as usize].0[e as usize]);
+            let a = a_s[j][(k / 2) as usize][e as usize];
+            fmath::mul(fmath::mul(v, w_s[(k % 2) as usize]), a)
         };
         if PAIR {
-            // Warps 0–1 the gate's rows `16w + g (+ 8)`, warps 2–3 the same rows of the up.
-            let half = w % 2;
-            let up = unsafe { (*args).w_scale[1] } as *const f32;
+            // Warps 0–1 the gate's rows, warps 2–3 the same rows of the up: the up's scaled values
+            // through the exchange, the gate's warps the act and the store.
+            let slot = |j: usize, k: u32, e: u32| {
+                l.exchange() + 4 * ((j as u32 * 8 + k * 2 + e) * 64 + half * 32 + laneid())
+            };
             if w >= 2 {
                 unroll!(ACC, |j| {
                     unroll!(4, |k| {
                         unroll!(2, |e| {
-                            let c = row_of(j, k as usize, e);
-                            let wrow = local * GATE_UP_ROWS + 16 * half + g + 8 * (k % 2);
-                            let v = acc.tiles[0][j].data[k as usize].0[e];
-                            let u = if c < rows {
-                                scaled(v, up, wrow, c)
-                            } else {
-                                0.0
-                            };
-                            let i = (j as u32 * 8 + k * 2 + e as u32) * 64 + half * 32 + laneid();
-                            unsafe { f32::sts(l.exchange() + 4 * i, u) };
+                            unsafe { f32::sts(slot(j, k, e), scaled(j, k, e)) };
                         });
                     });
                 });
@@ -568,19 +585,16 @@ unsafe fn ring_consume<
                 unroll!(ACC, |j| {
                     unroll!(4, |k| {
                         unroll!(2, |e| {
-                            let c = row_of(j, k as usize, e);
-                            let wrow = local * GATE_UP_ROWS + 16 * half + g + 8 * (k % 2);
-                            let i = (j as u32 * 8 + k * 2 + e as u32) * 64 + half * 32 + laneid();
-                            let u = unsafe { f32::lds(l.exchange() + 4 * i) };
+                            let u = unsafe { f32::lds(slot(j, k, e)) };
+                            let c = col(j as u32, k, e);
                             if c < rows {
-                                let v = acc.tiles[0][j].data[k as usize].0[e];
-                                let gv = scaled(v, s0, wrow, c);
+                                let gv = scaled(j, k, e);
                                 let a = if act == ACT_GELU {
                                     gelu_tanh_mul(gv, u)
                                 } else {
                                     silu_mul(gv, u)
                                 };
-                                let at = c as usize * n as usize + wrow as usize;
+                                let at = c as usize * n as usize + wrow(k) as usize;
                                 unsafe { *out.add(at) = Bf16(fmath::to_bf16(a)) };
                             }
                         });
@@ -589,25 +603,37 @@ unsafe fn ring_consume<
             }
             unsafe { Warpgroup::sync(barrier) };
         } else {
-            let (out, n) = unsafe {
+            let (out, n, add) = unsafe {
                 (
                     member(&raw const (*args).out, m) as *mut Bf16,
                     member(&raw const (*args).n, m),
+                    (*args).add,
                 )
             };
             let residual = unsafe { member(&raw const (*args).residual, m) } as *const Bf16;
-            let add = unsafe { (*args).add };
+            // The residual's values first, all issued before any is used (clamped as the scales).
+            let mut r = [[[0f32; 2]; 4]; ACC];
+            if add != 0 {
+                unroll!(ACC, |j| {
+                    unroll!(4, |k| {
+                        unroll!(2, |e| {
+                            let c = col(j as u32, k, e).min(rows - 1);
+                            let at = c as usize * n as usize + wrow(k) as usize;
+                            r[j][k as usize][e as usize] =
+                                fmath::from_bf16(unsafe { *residual.add(at) }.0);
+                        });
+                    });
+                });
+            }
             unroll!(ACC, |j| {
                 unroll!(4, |k| {
                     unroll!(2, |e| {
-                        let c = row_of(j, k as usize, e);
+                        let c = col(j as u32, k, e);
                         if c < rows {
-                            let wrow = local * B8.rows + 16 * w + g + 8 * (k % 2);
-                            let at = c as usize * n as usize + wrow as usize;
-                            let mut v = scaled(acc.tiles[0][j].data[k as usize].0[e], s0, wrow, c);
+                            let at = c as usize * n as usize + wrow(k) as usize;
+                            let mut v = scaled(j, k, e);
                             if add != 0 {
-                                let r = unsafe { *residual.add(at) };
-                                v = fmath::add(fmath::round_bf16(v), fmath::from_bf16(r.0));
+                                v = fmath::add(fmath::round_bf16(v), r[j][k as usize][e as usize]);
                             }
                             unsafe { *out.add(at) = Bf16(fmath::to_bf16(v)) };
                         }
