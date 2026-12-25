@@ -15,7 +15,7 @@
 pub mod chains;
 
 use scratchy_target_cuda_models::gemma4_moe::gemma_4_26b_a4b_it_fp8_dynamic_per_channel::{
-    CUDA_PROGRAMS, CUDA_TAPES, CUDA_UNLOWERED, CUDA_WEIGHTS,
+    CUDA_TAPES, CUDA_UNLOWERED, CUDA_WEIGHTS,
 };
 
 include!("common/cuda_tapes_fp8_body.rs");

@@ -14,6 +14,8 @@
 //! - The template ABI's near-miss (E5): the executor whose B8 skips its internal ring release on a
 //!   data predicate reports the hang that skip causes, on the SMs it hits only, and the correct
 //!   executor plays the same data to the legacy bits.
+//! - Every B8 shape the FP8 decode tapes play, timed by CUDA events against its legacy launch with
+//!   L2 flushed before each (#68's per-step time).
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -28,13 +30,13 @@ use std::time::Instant;
 use common::fp8::quantize_rows;
 use common::numerics::bf16_inputs;
 use scratchy_target_cuda::kernels::{self, B8Store};
-use scratchy_target_cuda::program::{MegaSegment, Segment};
+use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
     CudaStep, GemmBf16, GemmGroupBf16, GroupMember, QuantRowsFp8, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda_compiler::sm_assign::{program, static_program};
+use scratchy_target_cuda_compiler::sm_assign::{program, sm_run, static_program};
 
 fn h100() -> CudaDevice {
     common::watchdog::arm();
@@ -145,6 +147,14 @@ fn world(device: &CudaDevice, weights: &[Vec<u8>], k: u32, seed: u64) -> World {
 /// The legacy B8 launch of `step` into the world (`worker.rs`'s `GemvTcFp8`/`GemvGroupTcFp8`
 /// arms), synchronized.
 fn legacy(device: &CudaDevice, w: &World, step: &CudaStep) {
+    let _bound = device.bind().unwrap();
+    legacy_async(w, step);
+    sync(device);
+}
+
+/// [`legacy`]'s launch on the legacy default stream, not waited for. The caller's context is
+/// current.
+fn legacy_async(w: &World, step: &CudaStep) {
     let slot = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
     let weight = |b: WeightIx, n: u32, k: u32| {
         let p = w.weights[b.0 as usize].ptr();
@@ -165,7 +175,6 @@ fn legacy(device: &CudaDevice, w: &World, step: &CudaStep) {
             slot(ArenaOffset(a.0 + at)).cast_const(),
         )
     };
-    let _bound = device.bind().unwrap();
     let r = match *step {
         CudaStep::GemvTcFp8(g) => {
             let (q, s) = rows(g.a, g.k);
@@ -202,7 +211,6 @@ fn legacy(device: &CudaDevice, w: &World, step: &CudaStep) {
         _ => unreachable!("a B8 step"),
     };
     r.expect("the legacy B8 launch");
-    sync(device);
 }
 
 fn sync(device: &CudaDevice) {
@@ -213,9 +221,8 @@ fn sync(device: &CudaDevice) {
 fn segment(steps: &[CudaStep]) -> &'static MegaSegment {
     let levels: Vec<u32> = (0..steps.len() as u32).collect();
     let built = program(steps, &levels).expect("the compiler builds the program");
-    let p = Box::leak(Box::new(static_program(&built)));
-    match p.segments {
-        [Segment::Mega(m)] => m,
+    match static_program(&built) {
+        [m] => m,
         s => panic!("one megakernel segment, got {}", s.len()),
     }
 }
@@ -399,11 +406,14 @@ fn the_template_near_miss_skipping_an_internal_arrive_is_caught() {
         .filter(|(_, s)| **s != 0)
         .map(|(sm, _)| sm)
         .collect();
-    // Tile 5 is SM 5's (64 tiles over 132 SMs, one each, on lane 0).
+    // Tile 5's SM (64 tiles over 132 SMs, one each, on lane 0): stage 4's.
+    let sm = (0..PROGRAM_SMS as u32)
+        .find(|&sm| sm_run(64, sm) == (5, 1))
+        .expect("tile 5 runs alone on one SM") as usize;
     println!("EXEC near-miss stalled SMs {hit:?}");
     assert_eq!(
         hit,
-        vec![5],
+        vec![sm],
         "the skip hangs its own SM's ring, and only it"
     );
     // The correct executor plays the same data, the zero scale included, to the legacy bits.
@@ -418,29 +428,98 @@ fn the_template_near_miss_skipping_an_internal_arrive_is_caught() {
     println!("EXEC near-miss OBSERVED, executor IDENTICAL");
 }
 
+unsafe extern "C" {
+    fn cudaEventCreate(event: *mut CudaEvent) -> i32;
+    fn cudaEventRecord(event: CudaEvent, stream: *mut std::ffi::c_void) -> i32;
+    fn cudaEventSynchronize(event: CudaEvent) -> i32;
+    fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
+    fn cudaEventDestroy(event: CudaEvent) -> i32;
+}
+
+type CudaEvent = *mut std::ffi::c_void;
+
+/// The median µs of 20 launches of `launch` after 3 warm-ups, each between two CUDA events on the
+/// legacy default stream, `before` run (untimed, on the same stream) before each.
+fn timed(mut before: impl FnMut(), mut launch: impl FnMut()) -> f64 {
+    let (mut start, mut end): (CudaEvent, CudaEvent) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: plain runtime calls on the default stream with out-pointers to locals; each event is
+    // destroyed below.
+    unsafe {
+        assert_eq!(cudaEventCreate(&mut start), 0, "cudaEventCreate");
+        assert_eq!(cudaEventCreate(&mut end), 0, "cudaEventCreate");
+    }
+    let mut times = Vec::new();
+    for i in 0..23 {
+        let mut ms = 0.0f32;
+        before();
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(cudaEventRecord(start, std::ptr::null_mut()), 0, "record");
+            launch();
+            assert_eq!(cudaEventRecord(end, std::ptr::null_mut()), 0, "record");
+            assert_eq!(cudaEventSynchronize(end), 0, "synchronize");
+            assert_eq!(cudaEventElapsedTime(&mut ms, start, end), 0, "elapsed");
+        }
+        if i >= 3 {
+            times.push(f64::from(ms) * 1e3);
+        }
+    }
+    // SAFETY: both events were created above and are no longer used.
+    unsafe {
+        cudaEventDestroy(start);
+        cudaEventDestroy(end);
+    }
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// Every B8 step the three FP8 models' decode tapes play (`tape_dump`'s `m1.jsonl`, by shape),
+/// each as the executor's one-step program against its legacy launch, timed by CUDA events with
+/// L2 flushed of the weight before each (a 120 MiB B8 over other bytes), so both read the
+/// weight from HBM as the decode does. Each executor launch is one cooperative launch of 132
+/// CTAs; the legacy one a grid of the step's tiles. Recorded per step here; the PR gates on it.
 #[test]
-fn the_executor_is_no_slower_than_the_legacy_b8_on_the_27bs_gate_up() {
-    // Recorded, not gated here (#68 gates the per-step time): one launch each, back to back.
+fn every_decode_b8_step_is_timed_against_its_legacy_launch() {
     let device = h100();
-    let (k, ns) = (5120, [17_408u32, 17_408]);
-    let step = group(k, &ns);
-    let weights: Vec<Vec<u8>> = (0..2)
-        .map(|i| weight(ns[i], k, 9 + i as u64, &[]))
-        .collect();
-    let w = world(&device, &weights, k, 17);
-    let seg = segment(&[step]);
-    let dev = DeviceSegment::upload(&device, seg, &[step], w.operands()).expect("upload");
-    let time = |f: &dyn Fn()| {
-        for _ in 0..10 {
-            f();
-        }
-        let t = Instant::now();
-        for _ in 0..100 {
-            f();
-        }
-        t.elapsed().as_secs_f64() * 1e6 / 100.0
-    };
-    let ours = time(&|| play(&device, &dev, Entry::Executor));
-    let theirs = time(&|| legacy(&device, &w, &step));
-    println!("EXEC_TIME gate-up executor_us {ours:.1} legacy_us {theirs:.1} (each with a sync)");
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    let shapes: &[(&str, u32, u32, bool)] = &[
+        ("27b o/out (residual)", 5120, 6144, true),
+        ("27b down (residual)", 5120, 17_408, true),
+        ("35b shared down", 2048, 512, false),
+        ("35b o/out (residual)", 2048, 4096, true),
+        ("gemma 2112", 2816, 2112, false),
+        ("gemma 4096", 2816, 4096, false),
+        ("gemma 8192", 2816, 8192, false),
+    ];
+    let mut worst = 0f64;
+    for &(name, n, k, residual) in shapes {
+        let step = gemv(0, 0, 2, n, k, residual.then_some(1));
+        let w = world(&device, &[weight(n, k, 21, &[])], k, 23);
+        let seg = segment(&[step]);
+        let dev = DeviceSegment::upload(&device, seg, &[step], w.operands()).expect("upload");
+        let bound = device.bind().unwrap();
+        let ours = timed(
+            || legacy_async(&flush, &flush_step),
+            || unsafe {
+                device
+                    .executor()
+                    .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            },
+        );
+        let theirs = timed(
+            || legacy_async(&flush, &flush_step),
+            || legacy_async(&w, &step),
+        );
+        worst = worst.max(ours / theirs);
+        println!(
+            "EXEC_TIME {name} n={n} k={k} executor_us {ours:.2} legacy_us {theirs:.2} ratio {:.3}",
+            ours / theirs
+        );
+    }
+    println!("EXEC_TIME worst ratio {worst:.3}");
 }

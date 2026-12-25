@@ -531,57 +531,56 @@ fn only_the_decode_tape_runs_the_greedy_argmax() {
     assert_eq!(got, want, "{STEM}: the buckets with a greedy argmax");
 }
 
-/// Stage 4 (#63) on the emitted programs: one per tape; its segments cover every step once, in
-/// order; a step is in a megakernel segment exactly when its opcode has a template; every tile of
-/// a megakernel step runs once, on contiguous runs whose SMs differ by at most one tile; and every
-/// counter's arrivals are its producer's tiles, waited on only by later steps of its segment.
+/// Stage 4 (#63) on the emitted tapes' megakernel segments: they cover every ported step once, in
+/// order, and no other step (`validate`'s one lowering per opcode); every tile of a megakernel
+/// step runs once, on contiguous runs whose SMs differ by at most one tile; and a step has a
+/// counter exactly when a later step of its segment waits on it, its arrivals the step's tiles.
 #[test]
 fn every_program_covers_its_tape_and_balances_its_tiles() {
-    use scratchy_target_cuda::program::{PROGRAM_SMS, Segment};
-    use scratchy_target_cuda_compiler::sm_assign::template_of;
-    assert_eq!(CUDA_PROGRAMS.len(), CUDA_TAPES.len(), "a program per tape");
-    for (tape, program) in CUDA_TAPES.iter().zip(CUDA_PROGRAMS) {
+    use scratchy_target_cuda::program::{PROGRAM_SMS, template_of};
+    for tape in CUDA_TAPES {
         let m = tape.bucket_m;
-        let mut next = 0u32;
-        for segment in program.segments {
-            match segment {
-                Segment::Legacy { first, count } => {
-                    assert_eq!(*first, next, "m={m}: a legacy run starts where the last ended");
-                    for s in *first..first + count {
-                        assert!(
-                            template_of(&tape.steps[s as usize]).is_none(),
-                            "m={m}: step {s} is ported but legacy"
-                        );
-                    }
-                    next += count;
+        let mut played = vec![false; tape.steps.len()];
+        for mega in tape.mega {
+            assert_eq!(mega.streams.len(), PROGRAM_SMS, "m={m}: a stream per SM");
+            for (i, s) in mega.steps.iter().enumerate() {
+                assert_eq!(s.step, mega.steps[0].step + i as u32, "m={m}: consecutive steps");
+                played[s.step as usize] = true;
+                let ported = template_of(&tape.steps[s.step as usize])
+                    .unwrap_or_else(|| panic!("m={m}: step {} has no template", s.step));
+                assert_eq!(s.tiles, ported.tiles, "m={m}: step {}'s tiles", s.step);
+                assert_eq!(s.stages, ported.stages, "m={m}: step {}'s stages", s.step);
+                let waited = (mega.steps.iter()).any(|x| x.waits.contains(&(i as u32)));
+                assert_eq!(
+                    s.arrives.is_some(),
+                    waited,
+                    "m={m}: step {} has a counter exactly when a step waits on it",
+                    s.step
+                );
+                if let Some(a) = s.arrives {
+                    let c = mega.counters[a as usize];
+                    assert_eq!((c.producer, c.arrivals), (s.step, s.tiles));
                 }
-                Segment::Mega(mega) => {
-                    assert_eq!(mega.streams.len(), PROGRAM_SMS, "m={m}: a stream per SM");
-                    for (i, s) in mega.steps.iter().enumerate() {
-                        assert_eq!(s.step, next, "m={m}: the segment's steps in tape order");
-                        let ported = template_of(&tape.steps[s.step as usize])
-                            .unwrap_or_else(|| panic!("m={m}: step {} has no template", s.step));
-                        assert_eq!(s.tiles, ported.tiles, "m={m}: step {}'s tiles", s.step);
-                        assert_eq!(s.stages, ported.stages, "m={m}: step {}'s stages", s.step);
-                        let c = mega.counters[s.arrives as usize];
-                        assert_eq!((c.producer, c.arrivals), (s.step, s.tiles));
-                        assert!(
-                            s.waits.iter().all(|&w| (w as usize) < i),
-                            "m={m}: step {} waits only on earlier steps of its segment",
-                            s.step
-                        );
-                        let runs: Vec<u32> = (mega.streams.iter())
-                            .map(|st| st.iter().filter(|e| e.step == s.step).map(|e| e.count).sum())
-                            .collect();
-                        assert_eq!(runs.iter().sum::<u32>(), s.tiles, "m={m}: every tile once");
-                        let (most, least) = (runs.iter().max(), runs.iter().min());
-                        assert!(most.unwrap() - least.unwrap() <= 1, "m={m}: balanced");
-                        next += 1;
-                    }
-                }
+                assert!(
+                    s.waits.iter().all(|&w| (w as usize) < i),
+                    "m={m}: step {} waits only on earlier steps of its segment",
+                    s.step
+                );
+                let runs: Vec<u32> = (mega.streams.iter())
+                    .map(|st| st.iter().filter(|e| e.step == s.step).map(|e| e.count).sum())
+                    .collect();
+                assert_eq!(runs.iter().sum::<u32>(), s.tiles, "m={m}: every tile once");
+                let (most, least) = (runs.iter().max(), runs.iter().min());
+                assert!(most.unwrap() - least.unwrap() <= 1, "m={m}: balanced");
             }
         }
-        assert_eq!(next as usize, tape.steps.len(), "m={m}: every step in a segment");
+        for (step, s) in tape.steps.iter().enumerate() {
+            assert_eq!(
+                template_of(s).is_some(),
+                played[step],
+                "m={m}: step {step} is played by the megakernel exactly when it is ported"
+            );
+        }
     }
 }
 
@@ -590,13 +589,9 @@ fn every_program_covers_its_tape_and_balances_its_tiles() {
 /// a step's run within one tile of each other.
 #[test]
 fn every_program_is_coloured_within_the_executors_lanes() {
-    use scratchy_target_cuda::program::Segment;
-    for (tape, program) in CUDA_TAPES.iter().zip(CUDA_PROGRAMS) {
+    for tape in CUDA_TAPES {
         let m = tape.bucket_m;
-        for segment in program.segments {
-            let Segment::Mega(mega) = segment else {
-                continue;
-            };
+        for mega in tape.mega {
             let step = |s: u32| (mega.steps.iter()).find(|x| x.step == s).expect("in segment");
             for (sm, stream) in mega.streams.iter().enumerate() {
                 for (n, e) in stream.iter().enumerate() {
@@ -639,13 +634,10 @@ fn every_program_is_coloured_within_the_executors_lanes() {
 /// counter by its tile count; and every counter's arrivals over every lane are its target.
 #[test]
 fn every_program_is_synced_and_every_counter_reaches_its_target() {
-    use scratchy_target_cuda::program::{PROGRAM_SMS, Segment, SyncOp};
-    for (tape, program) in CUDA_TAPES.iter().zip(CUDA_PROGRAMS) {
+    use scratchy_target_cuda::program::{PROGRAM_SMS, SyncOp};
+    for tape in CUDA_TAPES {
         let m = tape.bucket_m;
-        for segment in program.segments {
-            let Segment::Mega(mega) = segment else {
-                continue;
-            };
+        for mega in tape.mega {
             assert_eq!(mega.lanes.len(), PROGRAM_SMS, "m={m}: a program per SM");
             let mut arrivals = vec![0u32; mega.counters.len()];
             for (sm, (stream, lanes)) in mega.streams.iter().zip(mega.lanes).enumerate() {

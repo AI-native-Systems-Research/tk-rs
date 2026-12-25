@@ -15,8 +15,10 @@
 //!   lane already covers it (the counter's target is per forward: one acquire sees every arrival).
 //!   A role whose TMA load reads another SM's stores takes a [`SyncOp::FenceProxyAsync`] after its
 //!   acquire (rule 2).
-//! - **Arrives.** After a lane plays an entry, the storer role releases one arrival a tile on the
-//!   step's counter, unconditionally; a TMA store drains first (rule 3).
+//! - **Arrives.** After a lane plays an entry of a step a later step waits on, the storer role
+//!   releases one arrival a tile on the step's counter, whatever the data; a TMA store drains
+//!   first (rule 3). A step no step waits on releases nothing: a release nothing acquires is a
+//!   gpu-scope fence on the critical path for nothing.
 //! - **Ring parity.** Each [`SyncOp::Play`] carries its ring's first load index, derived once here
 //!   from the lane's earlier entries' stages, so the stage and phase parity are consts.
 //!
@@ -45,6 +47,10 @@ pub enum SyncError {
     Undrained { sm: u32, lane: u32, step: u32 },
     /// A lane's tiles of a step are not released, or released by a count other than its tiles.
     Unreleased { sm: u32, lane: u32, step: u32 },
+    /// A lane releases its tiles of a step no step waits on: a release nothing acquires.
+    DeadRelease { sm: u32, lane: u32, step: u32 },
+    /// A step waits on a step that has no counter.
+    NoCounter { step: u32 },
     /// A counter's arrivals over every lane are not its target.
     Arrivals {
         counter: u32,
@@ -85,6 +91,13 @@ impl std::fmt::Display for SyncError {
                 f,
                 "SM {sm} lane {lane} does not release its tiles of step {step}, once each"
             ),
+            Self::DeadRelease { sm, lane, step } => write!(
+                f,
+                "SM {sm} lane {lane} releases its tiles of step {step}, which no step waits on"
+            ),
+            Self::NoCounter { step } => {
+                write!(f, "step {step} waits on a step with no counter")
+            }
             Self::Arrivals {
                 counter,
                 arrivals,
@@ -159,7 +172,7 @@ pub fn counter_classes(mega: &BuiltMega, ops: TileOpsOf) -> Vec<BarrierClass> {
                 let w = &mega.steps[w as usize];
                 let placed = placement(mega, w.step, lanes);
                 let c = crossing(ops, &placed, w, reader, sm, e.lane as usize);
-                let at = w.arrives as usize;
+                let at = w.arrives.expect("a waited step has a counter") as usize;
                 widest[at] = widest[at].max(c);
                 waited[at] = true;
             }
@@ -226,7 +239,7 @@ fn lane_program(
         let s = step_of(mega, e.step);
         let tile = ops_of(s.template);
         for &w in &s.waits {
-            let counter = mega.steps[w as usize].arrives;
+            let counter = (mega.steps[w as usize].arrives).expect("a waited step has a counter");
             let class = classes[counter as usize];
             // A wait on a lane's own role's store is program order: no op.
             if class == BarrierClass::Named {
@@ -253,15 +266,16 @@ fn lane_program(
             ring_base: ring,
         });
         ring += e.count * s.stages;
+        let Some(counter) = s.arrives else { continue };
         let role = tile.storer().expect("a template stores its tile");
         if tile.runs(DeviceOp::TmaStore) {
             ops.push(SyncOp::DrainStores { role });
         }
         ops.push(SyncOp::Arrive {
             role,
-            counter: s.arrives,
+            counter,
             count: e.count,
-            class: classes[s.arrives as usize],
+            class: classes[counter as usize],
         });
     }
     ops
@@ -283,6 +297,14 @@ pub fn check_with(
     programs: &[Vec<Vec<SyncOp>>],
     ops_of: TileOpsOf,
 ) -> Result<(), SyncError> {
+    for s in &mega.steps {
+        if s.waits
+            .iter()
+            .any(|&w| mega.steps[w as usize].arrives.is_none())
+        {
+            return Err(SyncError::NoCounter { step: s.step });
+        }
+    }
     let classes = counter_classes(mega, ops_of);
     let mut arrivals = vec![0u32; mega.counters.len()];
     for (sm, (stream, lanes)) in mega.streams.iter().zip(programs).enumerate() {
@@ -314,7 +336,7 @@ pub fn check_with(
                 ring += e.count * s.stages;
                 let before = &ops[..at];
                 for &w in &s.waits {
-                    let counter = mega.steps[w as usize].arrives;
+                    let counter = (mega.steps[w as usize].arrives).expect("checked above");
                     let class = classes[counter as usize];
                     if class == BarrierClass::Named {
                         continue;
@@ -344,13 +366,24 @@ pub fn check_with(
                         }
                     }
                 }
-                // The release: the next arrive before the next play, on the step's counter.
+                // The release: the next arrive before the next play, on the step's counter; none
+                // for a step no step waits on.
                 let end = plays.get(p + 1).map_or(ops.len(), |&(i, _, _)| i);
                 let after = &ops[at + 1..end];
+                let Some(arrives) = s.arrives else {
+                    if after.iter().any(|op| matches!(op, SyncOp::Arrive { .. })) {
+                        return Err(SyncError::DeadRelease {
+                            sm,
+                            lane,
+                            step: e.step,
+                        });
+                    }
+                    continue;
+                };
                 let role = tile.storer().expect("a template stores its tile");
                 let release = (after.iter()).position(|op| {
                     matches!(*op, SyncOp::Arrive { role: r, counter, count, .. }
-                        if r == role && counter == s.arrives && count == e.count)
+                        if r == role && counter == arrives && count == e.count)
                 });
                 let Some(release) = release else {
                     return Err(SyncError::Unreleased {

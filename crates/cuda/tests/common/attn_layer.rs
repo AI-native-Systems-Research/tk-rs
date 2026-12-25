@@ -413,6 +413,7 @@ pub static ATTN_LAYER_M128: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };
 
 /// [`attn_layer`]`(256)`: `x` 0, `n` (then `o`) 524288, `qg` 1048576, `k` (then `kr`) 3145728, `v`
@@ -456,4 +457,5 @@ pub static ATTN_LAYER_M256: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };

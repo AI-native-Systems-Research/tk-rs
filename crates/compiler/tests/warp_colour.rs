@@ -8,7 +8,9 @@ use scratchy_target_cuda::program::{DeviceOp, Entry, PROGRAM_SMS, Template};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::{B8, B8_LANES};
-use scratchy_target_cuda_compiler::sm_assign::{BuiltMega, BuiltSegment, BuiltStep, program};
+use scratchy_target_cuda_compiler::sm_assign::{
+    BuiltMega, BuiltSegment, BuiltStep, program, sm_run,
+};
 use scratchy_target_cuda_compiler::warp_colour::{ColourError, check, play_order};
 
 /// A fixture's arena slots, by number: 64 KiB apart, wider than any operand here.
@@ -69,10 +71,14 @@ fn b8_takes_two_lanes_as_its_two_ctas_to_an_sm_do_today() {
 fn an_sms_tiles_split_evenly_over_its_lanes() {
     // 272 tiles over 132 SMs: 8 SMs take 3 and the rest 2. Two lanes: 2 and 1, or 1 and 1.
     let m = mega(&[gemv(0, 1, 17_408, 5120)], &[0]);
+    let mut threes = 0;
     for (sm, lanes) in per_lane(&m, 0).into_iter().enumerate() {
-        let want = if sm < 8 { [2, 1] } else { [1, 1] };
+        let three = sm_run(272, sm as u32).1 == 3;
+        threes += usize::from(three);
+        let want = if three { [2, 1] } else { [1, 1] };
         assert_eq!(lanes, want, "SM {sm}");
     }
+    assert_eq!(threes, 8);
     // Every entry's tiles are contiguous, the lanes' in lane order.
     for s in &m.streams {
         for pair in s.windows(2) {

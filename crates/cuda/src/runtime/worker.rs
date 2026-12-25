@@ -33,6 +33,7 @@ use cuda_core::{CudaContext, CudaStream, DriverError, IntoResult, sys};
 
 use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
+use super::executor::{DeviceSegment, Entry, Executor, Operands, UploadError};
 use super::{CudaError, check};
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
@@ -173,6 +174,8 @@ pub enum WorkerError {
     /// Creating the stream or allocating the arena or a pool failed, or recording a tape's
     /// graph did.
     Cuda(CudaError),
+    /// A tape's megakernel segment could not be uploaded (a tensor map the driver refused).
+    Upload(UploadError),
     /// Recording the tape at `bucket` into its graph, the launcher of its step `step` refused
     /// (`error`): the shape `validate` passed is one the kernel does not take. Nothing ran.
     Launch {
@@ -230,6 +233,7 @@ impl fmt::Display for WorkerError {
                 "a GDN pool of {num_slots} slots overflows u64 bytes for the tapes' GDN geometry"
             ),
             Self::Cuda(e) => write!(f, "cannot build the CUDA worker: {e}"),
+            Self::Upload(e) => write!(f, "cannot upload a megakernel segment: {e}"),
             Self::Launch {
                 bucket,
                 step,
@@ -769,7 +773,21 @@ pub struct CudaWorker<'a, W: AsRef<[DeviceBuffer]> = &'a [DeviceBuffer]> {
     gdn: Option<GdnPool>,
     /// The greedy argmax's buffers, when a tape runs it ([`CudaTape::greedy`]).
     greedy: Option<Greedy>,
+    /// Per tape, its megakernel segments ([`CudaTape::mega`]) on the device, uploaded once over
+    /// the worker's arena and weights, and the executor that plays them. Declared after `graphs`,
+    /// so the graphs that launch them drop first.
+    mega: Mega,
 }
+
+/// The worker's megakernel segments: per tape, each [`CudaTape::mega`] segment's
+/// [`DeviceSegment`], and the device's executor.
+struct Mega {
+    executor: Executor,
+    segments: Vec<Vec<DeviceSegment>>,
+}
+
+/// One tape's megakernel segments on the device and the executor that plays them.
+type MegaOf<'m> = (&'m Executor, &'m [DeviceSegment]);
 
 /// The greedy argmax's device buffers (W7, `kernels::argmax_bf16`): the f32 iota `0 ..
 /// ARGMAX_CHUNK` it reads, and the one i32 it writes, the token a [`CudaWorker::forward_greedy`]
@@ -1011,6 +1029,21 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             }
             false => None,
         };
+        let operands = Operands {
+            arena: arena.ptr(),
+            weights: weights.as_ref(),
+        };
+        let mega = Mega {
+            executor: device.executor().clone(),
+            segments: (tapes.iter())
+                .map(|t| {
+                    (t.mega.iter())
+                        .map(|m| DeviceSegment::upload(device, m, t.steps, operands))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(WorkerError::Upload)?,
+        };
         let queue = stream.bind().map_err(WorkerError::Cuda)?;
         let graphs = (tapes.iter().enumerate())
             .map(|(bucket, tape)| {
@@ -1019,8 +1052,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 }
                 Self::capture(
                     &queue,
-                    &arena,
-                    weights.as_ref(),
+                    (&arena, weights.as_ref(), &mega),
                     (kv.as_ref(), gdn.as_ref(), greedy.as_ref()),
                     (bucket, tape),
                 )
@@ -1039,6 +1071,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             kv,
             gdn,
             greedy,
+            mega,
         })
     }
 
@@ -1390,8 +1423,11 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
         let enqueued = Self::enqueue(
             &stream,
-            &self.arena,
-            self.weights.as_ref(),
+            (
+                &self.arena,
+                self.weights.as_ref(),
+                (&self.mega.executor, &self.mega.segments[bucket]),
+            ),
             (self.kv.as_ref(), self.gdn.as_ref(), self.greedy.as_ref()),
             (tape, steps),
             Uploads {
@@ -1498,8 +1534,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// one returned, and `cuStreamEndCapture`'s (the capture it invalidated) is dropped.
     fn capture(
         stream: &Queue<'_>,
-        arena: &DeviceBuffer,
-        weights: &[DeviceBuffer],
+        (arena, weights, mega): (&DeviceBuffer, &[DeviceBuffer], &Mega),
         (kv, gdn, greedy): (Option<&KvPool>, Option<&GdnPool>, Option<&Greedy>),
         (bucket, tape): (usize, &CudaTape),
     ) -> Result<Graph, WorkerError> {
@@ -1514,7 +1549,14 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             "cuStreamBeginCapture",
         )
         .map_err(WorkerError::Cuda)?;
-        let played = Self::play_greedy(stream, arena, weights, (kv, gdn), tape, greedy);
+        let segments = &mega.segments[bucket];
+        let played = Self::play_greedy(
+            stream,
+            (arena, weights, (&mega.executor, segments)),
+            (kv, gdn),
+            tape,
+            greedy,
+        );
         // SAFETY: the stream is capturing; the capture ends here, whether `play` succeeded or not,
         // so the stream is never left capturing.
         let ended = check(unsafe { stream.1.end_capture() }, "cuStreamEndCapture");
@@ -1548,13 +1590,12 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// one. An argmax refusal is reported at step `steps.len()`, one past the tape's last.
     fn play_greedy(
         stream: &Queue<'_>,
-        arena: &DeviceBuffer,
-        weights: &[DeviceBuffer],
+        (arena, weights, mega): (&DeviceBuffer, &[DeviceBuffer], MegaOf<'_>),
         pools: (Option<&KvPool>, Option<&GdnPool>),
         tape: &CudaTape,
         greedy: Option<&Greedy>,
     ) -> Result<(), (usize, KernelError)> {
-        Self::play(stream, arena, weights, pools, tape)?;
+        Self::play(stream, (arena, weights, mega), pools, tape)?;
         let (Some(GreedyArgmax { width: vocab }), Some(g)) = (tape.greedy, greedy) else {
             return Ok(());
         };
@@ -1573,13 +1614,15 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     }
 
     /// Every step of `tape`, launched in tape order on `stream`, stopping at the first launcher
-    /// that refuses: the work [`Self::capture`] records into the bucket's graph. It reads only
-    /// fixed device addresses (the arena's spans, the weights, the pools' bases) and each step's
-    /// constant shape, so the recording is the forward's for every input.
+    /// that refuses: the work [`Self::capture`] records into the bucket's graph. A megakernel
+    /// segment's steps ([`CudaTape::mega`]) are one cooperative launch of the executor over the
+    /// segment's [`DeviceSegment`] (`mega`, the tape's), at its first step; every other step is
+    /// its own launch of the legacy chain. It reads only fixed device addresses (the arena's
+    /// spans, the weights, the pools' bases, the segments' buffers) and each step's constant
+    /// shape, so the recording is the forward's for every input.
     fn play(
         stream: &Queue<'_>,
-        arena: &DeviceBuffer,
-        weights: &[DeviceBuffer],
+        (arena, weights, (executor, segments)): (&DeviceBuffer, &[DeviceBuffer], MegaOf<'_>),
         (kv, gdn): (Option<&KvPool>, Option<&GdnPool>),
         tape: &CudaTape,
     ) -> Result<(), (usize, KernelError)> {
@@ -1598,10 +1641,33 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // is live. A KV step's layer is one of the tape's (`validate`), so of the pool's (`new`
         // checked every KV tape has the pool's geometry), and every block a kernel touches is one
         // `forward` checked is inside the pool.
+        // Each segment's first step and its last's successor, in step order (`validate`).
+        let mut next = (tape.mega.iter().zip(segments)).map(|(m, d)| {
+            let first = m.steps[0].step as usize;
+            (first, first + m.steps.len(), d)
+        });
+        let mut segment = next.next();
         for (step, s) in tape.steps.iter().enumerate() {
             // The step's launches inside one NVTX range, `step` with the index as its payload,
-            // which `scripts/join.sh` reads.
+            // which `scripts/join.sh` reads: a segment's one launch is its first step's.
             let _range = kernels::NvtxRange::step(step);
+            if let Some((first, end, device)) = segment
+                && (first..end).contains(&step)
+            {
+                if step + 1 == end {
+                    segment = next.next();
+                }
+                if step != first {
+                    continue;
+                }
+                // SAFETY: the stream is the bound context's (`stream`); the segment was uploaded
+                // against this worker's arena and weights, which outlive every launch on it.
+                unsafe {
+                    executor.launch(&stream.2, Entry::Executor, device, stream.1.cu_stream())
+                }
+                .map_err(|e| (step, KernelError::Cuda(e.code as i32)))?;
+                continue;
+            }
             let launched = 'launch: {
                 match *s {
                     CudaStep::GemvFp8(GemvBf16 {
@@ -2679,8 +2745,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// result copy. The caller drains the stream whatever this returns.
     fn enqueue(
         stream: &Queue<'_>,
-        arena: &DeviceBuffer,
-        weights: &[DeviceBuffer],
+        (arena, weights, mega): (&DeviceBuffer, &[DeviceBuffer], MegaOf<'_>),
         (kv, gdn, greedy): (Option<&KvPool>, Option<&GdnPool>, Option<&Greedy>),
         (tape, steps): (&CudaTape, Steps<'_>),
         uploads: Uploads<'_>,
@@ -2793,8 +2858,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 "cuGraphLaunch",
             )
             .map_err(ForwardError::Cuda)?,
-            Steps::Launches => Self::play_greedy(stream, arena, weights, (kv, gdn), tape, greedy)
-                .map_err(|(step, error)| ForwardError::Launch { step, error })?,
+            Steps::Launches => {
+                Self::play_greedy(stream, (arena, weights, mega), (kv, gdn), tape, greedy)
+                    .map_err(|(step, error)| ForwardError::Launch { step, error })?
+            }
         }
         // The result span, or the greedy token the graph's argmax wrote (`forward_as` checked
         // that this tape has one).

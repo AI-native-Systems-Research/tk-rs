@@ -54,13 +54,13 @@ fn a_reader_of_another_sms_tiles_acquires_on_both_roles_and_fences_its_tma_loads
     let m = chain();
     assert_eq!(
         counter_classes(&m, Template::tile_ops),
-        [BarrierClass::GridCounter; 2]
+        [BarrierClass::GridCounter]
     );
     // SM 0 takes 3 gate tiles (2 on lane 0, 1 on lane 1) and the down's first tile, on lane 1,
     // the lane that finishes its gate tiles first.
     let ops = &m.lanes[0][1];
-    let down = m.steps[1].arrives;
-    let gate = m.steps[0].arrives;
+    let gate = m.steps[0].arrives.expect("the down waits on the gate");
+    assert_eq!(m.steps[1].arrives, None, "no step waits on the down");
     let want = [
         SyncOp::Play {
             entry: 1,
@@ -88,12 +88,6 @@ fn a_reader_of_another_sms_tiles_acquires_on_both_roles_and_fences_its_tma_loads
         SyncOp::Play {
             entry: 2,
             ring_base: B8.k_steps(5120),
-        },
-        SyncOp::Arrive {
-            role: WarpRole::Consumer,
-            counter: down,
-            count: 1,
-            class: BarrierClass::GridCounter,
         },
     ];
     assert_eq!(ops.as_slice(), want);
@@ -185,7 +179,7 @@ fn rule_1_a_read_with_no_acquire_is_refused() {
             sm: 0,
             lane: 1,
             step: 1,
-            counter: m.steps[0].arrives
+            counter: m.steps[0].arrives.unwrap()
         })
     );
 }
@@ -254,10 +248,55 @@ fn an_unreleased_play_and_a_short_counter_are_refused() {
     assert_eq!(
         check(&m, &over),
         Err(SyncError::Arrivals {
-            counter: m.steps[0].arrives,
+            counter: m.steps[0].arrives.unwrap(),
             arrivals: m.steps[0].tiles + 2,
             target: m.steps[0].tiles
         })
+    );
+}
+
+#[test]
+fn a_step_no_step_waits_on_releases_nothing_and_a_release_of_it_is_refused() {
+    let m = chain();
+    let down = (m.lanes.iter().flatten().flatten())
+        .filter(|op| matches!(op, SyncOp::Arrive { counter, .. } if Some(*counter) != m.steps[0].arrives))
+        .count();
+    assert_eq!(down, 0, "the down's tiles release nothing");
+    // A release after SM 0 lane 1's down play, on the gate's counter: nothing waits for it.
+    let mut dead = m.lanes.clone();
+    let ops = &mut dead[0][1];
+    let play = ops
+        .iter()
+        .rposition(|op| matches!(op, SyncOp::Play { .. }))
+        .unwrap();
+    ops.insert(
+        play + 1,
+        SyncOp::Arrive {
+            role: WarpRole::Consumer,
+            counter: m.steps[0].arrives.unwrap(),
+            count: 1,
+            class: BarrierClass::GridCounter,
+        },
+    );
+    assert_eq!(
+        check(&m, &dead),
+        Err(SyncError::DeadRelease {
+            sm: 0,
+            lane: 1,
+            step: 1
+        })
+    );
+    // A wait on a step with no counter: the down's counter taken away from a reader of it.
+    let three = mega(&[
+        gemv(0, 1, 17_408, 5120),
+        gemv(1, 2, 5120, 17_408),
+        gemv(2, 3, 1024, 5120),
+    ]);
+    let mut lost = three.clone();
+    lost.steps[1].arrives = None;
+    assert_eq!(
+        check(&lost, &three.lanes),
+        Err(SyncError::NoCounter { step: 2 })
     );
 }
 
@@ -271,7 +310,7 @@ fn a_wrong_class_and_a_wrong_ring_index_are_refused() {
     assert_eq!(
         check(&m, &class),
         Err(SyncError::Class {
-            counter: m.steps[0].arrives
+            counter: m.steps[0].arrives.unwrap()
         })
     );
     let mut ring = m.lanes.clone();

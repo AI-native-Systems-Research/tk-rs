@@ -59,15 +59,19 @@ fn the_passes_programs_are_accepted() {
 
 #[test]
 fn property_1_a_wait_no_arrival_can_meet_is_refused() {
-    // A down tile's release dropped on one lane: the counter never reaches its target, and a later
-    // reader would wait forever. Here: a lane waits on the down's own counter before playing it.
-    let m = chain();
+    // A lane waits on a step's own counter before playing it: the counter never reaches its
+    // target. gate → down → out: the down's counter is the out's.
+    let m = mega(&[
+        gemv(0, 1, 17_408, 5120),
+        gemv(1, 2, 5120, 17_408),
+        gemv(2, 3, 1024, 5120),
+    ]);
     let mut lanes = m.lanes.clone();
-    let down = m.steps[1].arrives;
+    let down = m.steps[1].arrives.expect("the out waits on the down");
     let ops = &mut lanes[0][1];
     let play = (ops.iter())
-        .rposition(|op| matches!(op, SyncOp::Play { .. }))
-        .unwrap();
+        .position(|op| matches!(*op, SyncOp::Play { entry, .. } if m.streams[0][entry as usize].step == 1))
+        .expect("SM 0 plays the down's first tile on lane 1");
     ops.insert(
         play,
         SyncOp::Wait {

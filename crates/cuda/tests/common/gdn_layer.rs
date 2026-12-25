@@ -301,6 +301,7 @@ pub static GDN_LAYER_M128: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };
 
 /// [`gdn_layer`]`(256)`: every colour of [`GDN_LAYER_M128`] doubled. `x` 0, `n` (then `o`) 524288,
@@ -345,4 +346,5 @@ pub static GDN_LAYER_M256: CudaTape = CudaTape {
     rotary_local: None,
     gemv_scratch: None,
     greedy: None,
+    mega: &[],
 };

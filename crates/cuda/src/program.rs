@@ -2,9 +2,11 @@
 //! ONE BUCKET'S MEGAKERNEL PROGRAM, AS STATIC DATA (#62 §2, §6; #15 stage 4, E2).
 //!
 //! A tape's steps split into segments (#15 T1, the segment rule): each maximal run of steps whose
-//! opcode has a megakernel template is one [`Segment::Mega`], one persistent cooperative launch of
-//! one CTA per SM; each other step stays a [`Segment::Legacy`] launch of today's chain. A
-//! segment's boundary is a kernel boundary, so it brings the visibility rules for free.
+//! opcode has a megakernel template ([`template_of`]) is one [`MegaSegment`], one persistent
+//! cooperative launch of one CTA per SM; each other step stays a launch of today's chain. A
+//! segment's boundary is a kernel boundary, so it brings the visibility rules for free. The tape
+//! holds its megakernel segments (`CudaTape::mega`), and `CudaTape::validate` refuses a tape that
+//! plays a ported step any other way.
 //!
 //! Inside a megakernel segment, the program is E2's encoding: one stream per SM of run-length
 //! [`Entry`]s, `(step, tile range)`, in the order that SM plays them, and one [`Counter`] per
@@ -23,6 +25,7 @@ use serde::Serialize;
 
 use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
+use crate::step::CudaStep;
 use crate::template::{B8, B8_LANES, Lanes};
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -63,6 +66,39 @@ impl Template {
         match self {
             Self::GemvTc => B8.k_steps(k),
         }
+    }
+}
+
+/// A ported step's template, its tiles and each tile's ring stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ported {
+    pub template: Template,
+    pub tiles: u32,
+    pub stages: u32,
+}
+
+/// The template a step plays in the megakernel, its tile count and a tile's stages; `None` for a
+/// step whose opcode is not ported (a legacy step). The one place an opcode joins the megakernel:
+/// one lowering per opcode (#15), so a step is ported or legacy by its opcode, never by its shape.
+/// The compiler's segment rule reads it, and so does [`crate::tape::CudaTape::validate`], which
+/// refuses a tape whose program plays a step the other way.
+pub fn template_of(step: &CudaStep) -> Option<Ported> {
+    let gemv = |tiles, k| {
+        let template = Template::GemvTc;
+        let stages = template.stages(k);
+        Ported {
+            template,
+            tiles,
+            stages,
+        }
+    };
+    match *step {
+        CudaStep::GemvTcFp8(g) => Some(gemv(B8.tiles(g.n), g.k)),
+        CudaStep::GemvGroupTcFp8(g) => {
+            let tiles = (g.members().iter().flatten()).map(|m| B8.tiles(m.n)).sum();
+            Some(gemv(tiles, g.k))
+        }
+        _ => None,
     }
 }
 
@@ -170,8 +206,9 @@ pub struct MegaStep {
     /// Its wave level (scratchy's `wave_levels`, `CudaCanonical::levels`): the warp colouring's
     /// priority.
     pub level: u32,
-    /// The index of the counter this step's tiles arrive on (in [`MegaSegment::counters`]).
-    pub arrives: u32,
+    /// The index of the counter this step's tiles arrive on (in [`MegaSegment::counters`]); none
+    /// when no later step of the segment waits on it.
+    pub arrives: Option<u32>,
     /// The counters it waits for, by index; at most [`MAX_WAITS`].
     pub waits: &'static [u32],
 }
@@ -299,31 +336,4 @@ fn serialize_class<S: serde::Serializer>(class: &BarrierClass, s: S) -> Result<S
         BarrierClass::PeerFlag => (3, "PeerFlag"),
     };
     s.serialize_unit_variant("BarrierClass", index, variant)
-}
-
-/// One segment of a forward.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum Segment {
-    /// Steps `first .. first + count`, each its own launch of today's chain.
-    Legacy { first: u32, count: u32 },
-    /// A run of megakernel steps, one launch.
-    Mega(MegaSegment),
-}
-
-/// A tape's program: its segments in order, covering every step once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Program {
-    pub segments: &'static [Segment],
-}
-
-impl Program {
-    /// The run-length entries over every SM's stream of every megakernel segment.
-    pub fn entries(&self) -> usize {
-        (self.segments.iter())
-            .map(|s| match s {
-                Segment::Legacy { .. } => 0,
-                Segment::Mega(m) => m.streams.iter().map(|s| s.len()).sum(),
-            })
-            .sum()
-    }
 }

@@ -1530,7 +1530,7 @@ fn a_one_row_attention_lowers_to_the_decode_attention() {
             }
         }
     }
-    let tape = static_tape(&c);
+    let tape = static_tape(&c).expect("the passes build its program");
     tape.validate().expect("the one-row layer validates");
 }
 
@@ -2900,7 +2900,7 @@ fn vnorm_shape(l: &LoweredDecode, facts: LoweringFacts) -> (u32, u32) {
         rows: scratchy_subtile::sample_rows::ResultRows::Every,
     };
     let c = lower_canonical(l, facts, at).unwrap_or_else(|e| panic!("the v_norm lowers: {e}"));
-    match static_tape(&c).steps {
+    match static_tape(&c).expect("the passes build its program").steps {
         [CudaStep::RmsNormUnit(n)] => (n.rows, n.cols),
         other => panic!("one RmsNormUnit step: {other:?}"),
     }

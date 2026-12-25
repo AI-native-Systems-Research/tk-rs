@@ -164,7 +164,11 @@ fn a_reader_waits_on_its_producer_for_every_tile_and_an_unrelated_step_does_not(
     let m = megas(&segments)[0];
     assert!(m.steps[0].waits.is_empty());
     assert_eq!(m.steps[1].waits, [0]);
+    // One counter, the gate's: no step waits on the down or the third.
+    assert_eq!(m.counters.len(), 1);
+    assert_eq!(m.steps[0].arrives, Some(0));
     assert_eq!(m.counters[0].arrivals, B8.tiles(1024));
+    assert_eq!((m.steps[1].arrives, m.steps[2].arrives), (None, None));
     assert!(
         m.steps[2].waits.is_empty(),
         "reads only the segment's input"
@@ -199,6 +203,21 @@ fn a_step_of_fewer_tiles_than_sms_touches_only_its_tiles_sms() {
     let touched: Vec<&Vec<Entry>> = m.streams.iter().filter(|s| !s.is_empty()).collect();
     assert_eq!(touched.len(), 16);
     assert!(touched.iter().all(|s| s.len() == 1 && s[0].count == 1));
+}
+
+#[test]
+fn a_steps_tiles_spread_evenly_over_the_grid() {
+    // 16 tiles: tile j on SM ⌊132 j / 16⌋, never packed onto SMs 0..16 (which share TPCs).
+    let sms: Vec<u32> = (0..SMS).filter(|&sm| sm_run(16, sm).1 > 0).collect();
+    let want: Vec<u32> = (0..16).map(|j| j * SMS / 16).collect();
+    assert_eq!(sms, want);
+    // 136 tiles: the 4 SMs of two tiles a third of the grid apart, not SMs 0..4.
+    let twos: Vec<u32> = (0..SMS).filter(|&sm| sm_run(136, sm).1 == 2).collect();
+    assert_eq!(twos.len(), 4);
+    assert!(
+        twos.windows(2).all(|w| w[1] - w[0] >= SMS / 4 - 1),
+        "{twos:?}"
+    );
 }
 
 #[test]
