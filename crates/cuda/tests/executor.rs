@@ -959,3 +959,73 @@ fn scratch_wide_group() {
         );
     }
 }
+
+/// SCRATCH (not for merge): per-tile consumer stamps (start, first stage in, K loop done, stored)
+/// of the 27B gate/up pair, a B8 group of the same weights, and the down, on one launch after a
+/// warm one; per lane, the medians over SMs of each phase, µs from the earliest stamp.
+#[test]
+fn scratch_stamps() {
+    let device = h100();
+    let mlp = &MLPS[0];
+    let weights = mlp.weights();
+    let w = mlp_world(&device, mlp, &weights, 1, 41);
+    let steps = mlp.steps(1);
+    let grp = CudaStep::GemvGroupTcFp8(GemmGroupBf16 {
+        a: ArenaOffset(MLP_IN * MLP_SLOT),
+        m: 1,
+        k: mlp.hidden,
+        first: GroupMember {
+            b: WeightIx(0),
+            c: ArenaOffset(MLP_GATE_F32 * MLP_SLOT),
+            n: mlp.inter,
+        },
+        second: GroupMember {
+            b: WeightIx(1),
+            c: ArenaOffset(MLP_UP_F32 * MLP_SLOT),
+            n: mlp.inter,
+        },
+        third: None,
+    });
+    for (what, one) in [
+        ("pair", vec![steps[0]]),
+        ("group", vec![grp]),
+        ("down", vec![steps[2]]),
+    ] {
+        let seg = segment(&one);
+        let dev = DeviceSegment::upload(&device, seg, &one, w.operands()).expect("upload");
+        play(&device, &dev, Entry::Executor);
+        play(&device, &dev, Entry::Executor);
+        let st = dev.stamps().unwrap();
+        let t0 = st.iter().filter(|&&v| v != 0).min().copied().unwrap_or(0);
+        let mut line = format!("SCRATCH_STAMP {what}");
+        for lane in 0..2usize {
+            for t in 0..3usize {
+                let mut ph = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                for sm in 0..PROGRAM_SMS {
+                    let b = (sm * 2 + lane) * 64 + 4 * t;
+                    if st[b] != 0 && st[b + 3] != 0 {
+                        for p in 0..4 {
+                            ph[p].push(st[b + p].wrapping_sub(t0) as f64 / 1e3);
+                        }
+                    }
+                }
+                if ph[0].is_empty() {
+                    continue;
+                }
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    v[v.len() / 2]
+                };
+                let n = ph[0].len();
+                let m: Vec<f64> = ph.iter_mut().map(med).collect();
+                line += &format!(
+                    " | l{lane}t{t} n={n} {:.2} {:.2} {:.2} {:.2}",
+                    m[0], m[1], m[2], m[3]
+                );
+            }
+        }
+        let last = st.iter().filter(|&&v| v != 0).max().copied().unwrap_or(0);
+        line += &format!(" | span {:.2}", last.wrapping_sub(t0) as f64 / 1e3);
+        println!("{line}");
+    }
+}

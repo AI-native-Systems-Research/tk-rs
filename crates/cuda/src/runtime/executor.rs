@@ -205,7 +205,7 @@ impl Layout {
         let lanes = part(lanes * 4, 16);
         let counters = part(counters * 4, 16);
         let epochs = part(PROGRAM_SMS * 4, 16);
-        let stalls = part(PROGRAM_SMS * 4, 16);
+        let stalls = part(PROGRAM_SMS * 4 * 2 * 64, 16);
         let amax = part(amax * 4, 16);
         Self {
             args,
@@ -330,6 +330,15 @@ impl DeviceSegment {
 
     /// Each SM's stall flag from the last [`Entry::NearMiss`] launch: 1 where a wait ran past its
     /// bound. Synchronous: it waits for the legacy default stream.
+    /// SCRATCH: the stamps, per SM per lane 64 words (16 tiles × 4 phases).
+    pub fn stamps(&self) -> Result<Vec<u32>, CudaError> {
+        let host = self.buffer.download()?;
+        let at = (self.at.stalls / 2) as usize;
+        Ok((host[at..at + 2 * PROGRAM_SMS * 2 * 64].chunks(2))
+            .map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16))
+            .collect())
+    }
+
     pub fn stalls(&self) -> Result<Vec<u32>, CudaError> {
         let host = self.buffer.download()?;
         let at = (self.at.stalls / 2) as usize;

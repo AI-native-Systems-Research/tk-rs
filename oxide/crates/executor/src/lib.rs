@@ -165,6 +165,18 @@ const _: () = assert!(OP_WORDS == 8);
 /// program makes on a ring or a counter.
 const BOUND_NS: u64 = 20_000_000;
 
+/// SCRATCH: stamp `phase` of the lane's tile `t` (the first 16 tiles, 4 phases each).
+#[inline(always)]
+unsafe fn stamp(l: &Lane, t: u32, phase: u32) {
+    if t < 16 {
+        unsafe {
+            l.stamps
+                .add((4 * t + phase) as usize)
+                .write_volatile(now_ns() as u32)
+        };
+    }
+}
+
 #[inline(always)]
 fn now_ns() -> u64 {
     let t: u64;
@@ -186,6 +198,7 @@ struct Lane {
     ring_ptr: *mut u8,
     stalled: u32,
     epoch: u32,
+    stamps: *mut u32,
 }
 
 impl Lane {
@@ -480,6 +493,10 @@ unsafe fn ring_consume<
     let (g, q) = (laneid() / 4, laneid() % 4);
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     for t in 0..count {
+        let lt = t + ring_base / k_steps;
+        if tid == 0 && !NEAR {
+            unsafe { stamp(l, lt, 0) };
+        }
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
         let first_row = if PAIR {
             local * GATE_UP_ROWS
@@ -553,6 +570,9 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
+                if j == 0 && tid == 0 && !NEAR {
+                    stamp(l, lt, 1);
+                }
                 // Read at the last step only: a load between the wait and the WGMMAs is on every
                 // stage's path.
                 if j == k_steps - 1 && (*args).tail_from < (*args).tail_to {
@@ -581,6 +601,9 @@ unsafe fn ring_consume<
                     sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
                 }
             }
+        }
+        if tid == 0 && !NEAR {
+            unsafe { stamp(l, lt, 2) };
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
         // legacy order of its two scales.
@@ -674,6 +697,9 @@ unsafe fn ring_consume<
                     });
                 });
             });
+        }
+        if tid == 0 && !NEAR {
+            unsafe { stamp(l, lt, 3) };
         }
     }
 }
@@ -989,6 +1015,7 @@ unsafe fn run<const NEAR: bool>(
         ring_ptr: unsafe { smem.add((LANE_FOOTPRINT.smem * lane) as usize) },
         stalled,
         epoch,
+        stamps: unsafe { stalls.add(((sm * LANES + lane) * 64) as usize) },
     };
     // Each warp's lane and that lane's program, read before the setup below so the read's latency
     // runs under it: the warp's first op fetch waits on nothing else.
