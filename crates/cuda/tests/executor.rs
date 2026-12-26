@@ -990,6 +990,7 @@ fn scratch_stamps() {
     for (what, one) in [
         ("pair", vec![steps[0]]),
         ("mlp", steps.to_vec()),
+        ("pq", steps[..2].to_vec()),
         ("pair2", vec![steps[0]]),
         ("mlp2", steps.to_vec()),
     ] {
