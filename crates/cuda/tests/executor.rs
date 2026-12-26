@@ -986,10 +986,12 @@ fn scratch_stamps() {
         },
         third: None,
     });
+    let _ = grp;
     for (what, one) in [
         ("pair", vec![steps[0]]),
-        ("group", vec![grp]),
-        ("down", vec![steps[2]]),
+        ("mlp", steps.to_vec()),
+        ("pair2", vec![steps[0]]),
+        ("mlp2", steps.to_vec()),
     ] {
         let seg = segment(&one);
         let dev = DeviceSegment::upload(&device, seg, &one, w.operands()).expect("upload");
@@ -1017,7 +1019,11 @@ fn scratch_stamps() {
                     v[v.len() / 2]
                 };
                 let n = ph[0].len();
+                let mx: Vec<f64> = (ph.iter())
+                    .map(|v| v.iter().cloned().fold(0.0, f64::max))
+                    .collect();
                 let m: Vec<f64> = ph.iter_mut().map(med).collect();
+                line += &format!(" [max {:.2} {:.2} {:.2} {:.2}]", mx[0], mx[1], mx[2], mx[3]);
                 line += &format!(
                     " | l{lane}t{t} n={n} {:.2} {:.2} {:.2} {:.2}",
                     m[0], m[1], m[2], m[3]

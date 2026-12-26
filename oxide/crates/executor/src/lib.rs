@@ -494,7 +494,7 @@ unsafe fn ring_consume<
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     for t in 0..count {
         let lt = t + ring_base / k_steps;
-        if tid == 0 && !NEAR {
+        if PAIR && tid == 0 && !NEAR {
             unsafe { stamp(l, lt, 0) };
         }
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
@@ -570,7 +570,7 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
-                if j == 0 && tid == 0 && !NEAR {
+                if PAIR && j == 0 && tid == 0 && !NEAR {
                     stamp(l, lt, 1);
                 }
                 // Read at the last step only: a load between the wait and the WGMMAs is on every
@@ -602,7 +602,7 @@ unsafe fn ring_consume<
                 }
             }
         }
-        if tid == 0 && !NEAR {
+        if PAIR && tid == 0 && !NEAR {
             unsafe { stamp(l, lt, 2) };
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
@@ -698,7 +698,7 @@ unsafe fn ring_consume<
                 });
             });
         }
-        if tid == 0 && !NEAR {
+        if PAIR && tid == 0 && !NEAR {
             unsafe { stamp(l, lt, 3) };
         }
     }
