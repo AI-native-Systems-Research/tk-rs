@@ -167,11 +167,11 @@ const BOUND_NS: u64 = 20_000_000;
 
 /// SCRATCH: stamp `phase` of the lane's tile `t` (the first 16 tiles, 4 phases each).
 #[inline(always)]
-unsafe fn stamp(l: &Lane, t: u32, phase: u32) {
-    if t < 16 {
+unsafe fn stamp<const ROLE: u32>(l: &Lane, i: u32) {
+    if i < 31 {
         unsafe {
             l.stamps
-                .add((4 * t + phase) as usize)
+                .add((32 * ROLE + i) as usize)
                 .write_volatile(now_ns() as u32)
         };
     }
