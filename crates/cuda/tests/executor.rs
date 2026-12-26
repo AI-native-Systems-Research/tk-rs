@@ -983,6 +983,20 @@ fn scratch_stamps() {
         play(&device, &dev, Entry::Executor);
         let st = dev.stamps().unwrap();
         let t0 = st.iter().filter(|&&v| v != 0).min().copied().unwrap_or(0);
+        let col = |i: usize| {
+            let mut v: Vec<f64> = (0..PROGRAM_SMS)
+                .map(|sm| st[sm * 2 * 64 + i].wrapping_sub(t0) as f64 / 1e3)
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (v[0], v[v.len() / 2], v[v.len() - 1])
+        };
+        println!(
+            "SCRATCH_RUN {} entry {:?} setup {:?} played {:?}",
+            mlp.name,
+            col(0),
+            col(1),
+            col(2)
+        );
         let (ops, _) = seg.device_program();
         let _ = ops;
         for lane in 0..2usize {

@@ -993,6 +993,11 @@ unsafe fn run<const NEAR: bool>(
     stalls: *mut u32,
 ) {
     let (tid, sm) = (thread::threadIdx_x(), thread::blockIdx_x());
+    // SCRATCH: entry / setup done / play done stamps, words 0..3 of the SM's lane-0 block.
+    let st0 = unsafe { stalls.add((sm * LANES * 64) as usize) };
+    if !NEAR && tid == 0 {
+        unsafe { st0.write_volatile(now_ns() as u32) };
+    }
     // The near-miss takes no prefetch: a speed hint its hang does not depend on, and the
     // registers its bounded waits need.
     if !NEAR && tid == 0 {
@@ -1042,6 +1047,9 @@ unsafe fn run<const NEAR: bool>(
             i32::sts(stalled, 0);
         }
         thread::sync_threads();
+        if !NEAR && tid == 0 {
+            st0.add(1).write_volatile(now_ns() as u32);
+        }
         if w < PRODUCER_WARPS {
             Warpgroup::decrease_registers::<PRODUCER_REGS>();
             if w < LANES {
@@ -1057,6 +1065,11 @@ unsafe fn run<const NEAR: bool>(
         // The first consumer thread bumps the epoch: it holds `epochs` across the play at the
         // consumer role's registers, not the producer's. Re-read, not held across the play: only
         // this store writes it, after every read.
+        if !NEAR && tid == PRODUCER_WARPS * WARP {
+            stalls
+                .add((sm * LANES * 64 + 2) as usize)
+                .write_volatile(now_ns() as u32);
+        }
         if tid == PRODUCER_WARPS * WARP {
             let at = epochs.add(thread::blockIdx_x() as usize);
             at.write_volatile(at.read_volatile().wrapping_add(1));
