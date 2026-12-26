@@ -90,7 +90,7 @@ impl Template {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
-            // The row's amax and its chunk's bytes, from ordinary loads of the act.
+            // The row's amax (its pair's row maxima) and its chunk's bytes, from ordinary loads.
             Self::QuantAct => TileOps {
                 per_stage: &[],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],

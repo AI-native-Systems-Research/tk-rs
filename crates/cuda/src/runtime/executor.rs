@@ -18,9 +18,9 @@ use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
-    ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
-    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
-    SMEM, STEP_BYTES, THREADS, TemplateId,
+    AMAX_SLOTS, ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT,
+    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op,
+    PREFETCH_LINE, QuantActArgs, SMEM, STEP_BYTES, THREADS, TemplateId,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
@@ -177,14 +177,22 @@ struct Layout {
     counters: u64,
     epochs: u64,
     stalls: u64,
+    amax: u64,
     bytes: u64,
 }
 
 impl Layout {
     /// `maps` tensor maps first (each 64-aligned), then `steps` operands, `ops` ops and `lanes`
     /// lane words, the read-only head the executor prefetches (`executor::PREFETCH_LINE`), then
-    /// `counters` counters, the epochs and the stall flags, a u32 a SM each.
-    fn new(maps: usize, steps: usize, ops: usize, lanes: usize, counters: usize) -> Self {
+    /// `counters` counters, the epochs and the stall flags, a u32 a SM each, then `amax` words of
+    /// the gate/up pairs' row maxima.
+    fn new(
+        maps: usize,
+        steps: usize,
+        ops: usize,
+        lanes: usize,
+        (counters, amax): (usize, usize),
+    ) -> Self {
         let mut end = 0u64;
         let mut part = |bytes: usize, align: u64| {
             let at = end.next_multiple_of(align);
@@ -198,6 +206,7 @@ impl Layout {
         let counters = part(counters * 4, 16);
         let epochs = part(PROGRAM_SMS * 4, 16);
         let stalls = part(PROGRAM_SMS * 4, 16);
+        let amax = part(amax * 4, 16);
         Self {
             args,
             ops,
@@ -205,6 +214,7 @@ impl Layout {
             counters,
             epochs,
             stalls,
+            amax,
             bytes: end,
         }
     }
@@ -232,12 +242,24 @@ impl DeviceSegment {
             })
             .collect();
         let maps = steps.iter().map(StepArgs::maps).sum();
+        // Each pair's row maxima, its first word in the region: `AMAX_SLOTS` slots of its rows.
+        let mut amax_words = 0usize;
+        let amax_at: Vec<Option<u64>> = (steps.iter())
+            .map(|s| match s {
+                StepArgs::Gemv(g) if g.pair() => {
+                    let at = amax_words as u64;
+                    amax_words += (AMAX_SLOTS * g.m) as usize;
+                    Some(at)
+                }
+                _ => None,
+            })
+            .collect();
         let layout = Layout::new(
             maps,
             steps.len(),
             ops.len(),
             lanes.len(),
-            segment.counters.len(),
+            (segment.counters.len(), amax_words),
         );
         let bound = device.bind().map_err(UploadError::Cuda)?;
         let buffer =
@@ -247,6 +269,7 @@ impl DeviceSegment {
         let mut put = |offset: u64, bytes: &[u8]| {
             host[offset as usize..][..bytes.len()].copy_from_slice(bytes);
         };
+        let amax = |i: usize| base + layout.amax + 4 * amax_at[i].expect("a pair's row maxima");
         let mut map_at = 0u64;
         for (i, (s, step)) in segment.steps.iter().zip(&steps).enumerate() {
             let map = |b: TileBox, ptr: u64, rows: u32, cols: u32| {
@@ -258,7 +281,11 @@ impl DeviceSegment {
             let record = layout.args + (i * STEP_BYTES) as u64;
             let g = match step {
                 StepArgs::Quant(q) => {
-                    put(record, bytes_of(&[quant_args(q, at)]));
+                    // Its pair: the segment's gate/up writing its act (`sm_assign` holds it there).
+                    let pair = (steps[..i].iter())
+                        .rposition(|p| matches!(p, StepArgs::Gemv(g) if g.pair() && g.out() == q.x))
+                        .expect("`sm_assign`: a quantization's pair is in its segment");
+                    put(record, bytes_of(&[quant_args(q, at, amax(pair))]));
                     continue;
                 }
                 StepArgs::Gemv(g) => g,
@@ -274,7 +301,10 @@ impl DeviceSegment {
                 let (w, _) = at.weight(m.b, m.n, g.k);
                 push(map(w_box, w, m.n, g.k)?);
             }
-            let args = g.args(at, |j| base + first + (j * size_of::<MapBytes>()) as u64);
+            let args = GemvTcArgs {
+                amax: amax_at[i].map_or(0, |_| amax(i)),
+                ..g.args(at, |j| base + first + (j * size_of::<MapBytes>()) as u64)
+            };
             put(record, bytes_of(&[args]));
         }
         put(layout.ops, bytes_of(&ops));
@@ -424,8 +454,8 @@ fn scales(at: Operands<'_>, a: ArenaOffset, rows: u32, cols: u32) -> u64 {
     at.slot(a) + scale
 }
 
-/// The act quantization's operands.
-fn quant_args(q: &QuantRowsFp8, at: Operands<'_>) -> QuantActArgs {
+/// The act quantization's operands, its pair's row maxima at `amax`.
+fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
     QuantActArgs {
         template: TemplateId::QuantAct as u32,
         m: q.rows,
@@ -434,13 +464,19 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>) -> QuantActArgs {
         x: at.slot(q.x),
         q: at.slot(q.q),
         scale: scales(at, q.q, q.rows, q.cols),
-        _pad: [0; 17],
+        amax,
+        _pad: [0; 16],
     }
 }
 
 impl Gemv {
     fn pair(&self) -> bool {
         matches!(self.template, Template::GateUpTc | Template::GateUpTcWide)
+    }
+
+    /// Its first member's output: a pair's act.
+    fn out(&self) -> ArenaOffset {
+        self.members.0[0].expect("a ring step has a first member").c
     }
 
     fn shape(&self) -> &'static GemvTcShape {
@@ -504,7 +540,7 @@ impl Gemv {
             m: self.m,
             block_tiles,
             act: self.act,
-            _pad: [0; 2],
+            amax: 0,
             x_map: map(0),
             a_scale: scales(at, self.a, self.m, self.k),
             w_map: [0, 1, 2].map(|i| map(1 + i.min(last))),

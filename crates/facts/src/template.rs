@@ -101,9 +101,9 @@ pub const GATE_UP_ROWS: u32 = B8.rows / 2;
 pub const GATE_UP_BOX_COLS: u32 = 128;
 
 /// The quantization of a tensor-core gate/up's activation (`Template::QuantAct`): a tile is `cols`
-/// columns of one activation row. Each of a lane's 128 consumer threads takes its share of the
-/// whole row's amax (a max, exact in any order), then quantizes `cols / 128` consecutive columns
-/// of the tile's, 16 bytes of bf16 at a time.
+/// columns of one activation row. The row's amax is its pair's row maxima (`executor::amax_slot`:
+/// the pair's tiles raise it, a max exact in any order); each of a lane's 128 consumer threads
+/// quantizes `cols / 128` consecutive columns of the tile's, 16 bytes of bf16 at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActQuantShape {
     pub cols: u32,
@@ -129,8 +129,7 @@ impl ActQuantShape {
     }
 
     /// What one lane holds: its consumer warpgroup (its producer warp idle) and no ring: its
-    /// values move through registers, its warps' maxima through the executor's static shared
-    /// memory. One alignment unit stands for its dynamic share.
+    /// values move through registers. One alignment unit stands for its dynamic share.
     pub const fn footprint(&self) -> Footprint {
         Footprint {
             producer_warps: 1,

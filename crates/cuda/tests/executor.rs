@@ -797,7 +797,11 @@ fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
             }
             let ours = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
             let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
-            play(&device, &dev, Entry::Executor);
+            // Three launches: the pair's row maxima alternate between two slots a launch, each
+            // zeroed by the launch before (`executor::amax_slot`); the last launch's bits are read.
+            for _ in 0..3 {
+                play(&device, &dev, Entry::Executor);
+            }
             let (h, i, mm) = (mlp.hidden as usize, mlp.inter as usize, m as usize);
             let q_bytes = QuantRowsFp8 {
                 x: ArenaOffset(0),
@@ -871,10 +875,11 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
                 || legacy_async(&flush, &flush_step),
                 || mlp_legacy_async(&w, &steps),
             );
-            // Each step alone, a one-step program, against its own legacy launch.
+            // The pair, the pair and its quantization (which takes the pair's row maxima, so
+            // never runs alone), and the down, each a program, against the same legacy launches.
             let mut parts = String::new();
-            for (i, what) in ["pair", "quant", "down"].into_iter().enumerate() {
-                let one = &steps[i..=i];
+            for (range, what) in [(0..1, "pair"), (0..2, "pair+quant"), (2..3, "down")] {
+                let one = &steps[range.clone()];
                 let seg = segment(one);
                 let dev = DeviceSegment::upload(&device, seg, one, w.operands()).expect("upload");
                 let ours = timed(
@@ -888,7 +893,7 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
                 );
                 let theirs = timed(
                     || legacy_async(&flush, &flush_step),
-                    || mlp_legacy_part_async(&w, &steps, i..i + 1),
+                    || mlp_legacy_part_async(&w, &steps, range.clone()),
                 );
                 parts += &format!(" {what} {ours:.2}/{theirs:.2}");
             }

@@ -247,6 +247,48 @@ fn the_mlp_is_one_segment_each_step_waiting_on_the_last() {
 }
 
 #[test]
+fn an_act_quantization_takes_its_pairs_row_maxima_from_its_segment() {
+    // Its amax is the pair's row maxima: a quantization with no pair of its act before it in its
+    // segment does not compile.
+    let t = gate_up(8, 17_408, 5120);
+    let q = t.act_quant(ArenaOffset(2 * MLP_SLOT));
+    let pair = CudaStep::GateUpTcFp8(t);
+    let quant = CudaStep::ActQuantFp8(q);
+    assert!(program(&[pair, quant], &flat(&[pair, quant])).is_ok());
+    // Near-misses: no pair; the pair in another segment (a legacy step between); a pair of other
+    // rows; a later write of the act between the pair and the quantization.
+    let alone = [quant];
+    assert_eq!(
+        program(&alone, &flat(&alone)),
+        Err(ProgramError::Unpaired { step: 0 })
+    );
+    let split = [pair, norm(9, 10), quant];
+    assert_eq!(
+        program(&split, &flat(&split)),
+        Err(ProgramError::Unpaired { step: 2 })
+    );
+    let other_rows = [CudaStep::GateUpTcFp8(gate_up(16, 17_408, 5120)), quant];
+    assert_eq!(
+        program(&other_rows, &flat(&other_rows)),
+        Err(ProgramError::Unpaired { step: 1 })
+    );
+    let overwrite = CudaStep::GemvTcFp8(GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(3),
+        c: ArenaOffset(MLP_SLOT),
+        m: 8,
+        n: 17_408,
+        k: 5120,
+        residual: None,
+    });
+    let overwritten = [pair, overwrite, quant];
+    assert_eq!(
+        program(&overwritten, &flat(&overwritten)),
+        Err(ProgramError::Unpaired { step: 2 })
+    );
+}
+
+#[test]
 fn a_step_with_no_template_is_legacy_whatever_its_shape() {
     // Near-misses: a norm, and the fp8 GEMV on the CUDA cores (B8's operands, another kernel).
     assert_eq!(template_of(&norm(0, 1)), None);

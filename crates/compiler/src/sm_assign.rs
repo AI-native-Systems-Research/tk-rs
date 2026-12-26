@@ -39,7 +39,7 @@ use scratchy_target_cuda::program::{
     Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, SyncOp, Template,
 };
 pub use scratchy_target_cuda::program::{Ported, template_of};
-use scratchy_target_cuda::step::CudaStep;
+use scratchy_target_cuda::step::{CudaStep, QuantRowsFp8};
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
 
 /// The arena spans a step reads and writes (`CudaStep::extents`, every part's through
@@ -73,6 +73,9 @@ pub enum ProgramError {
     /// A sync op of the segment takes a barrier class the executor does not play
     /// (`executor::plays`).
     Unplayable { counter: u32, class: BarrierClass },
+    /// An act quantization with no gate/up pair of its act earlier in its segment: its amax is
+    /// the pair's row maxima (`executor::amax_slot`), which only its segment's pair raises.
+    Unpaired { step: u32 },
 }
 
 impl std::fmt::Display for ProgramError {
@@ -93,6 +96,10 @@ impl std::fmt::Display for ProgramError {
                 f,
                 "counter {counter}'s sync ops are a {class:?} barrier, which the executor does not \
                  play"
+            ),
+            Self::Unpaired { step } => write!(
+                f,
+                "act quantization {step} has no gate/up pair of its act earlier in its segment"
             ),
         }
     }
@@ -165,7 +172,7 @@ fn mega(
         lanes: Vec::new(),
     };
     let mut touched: Vec<(Vec<ArenaSpan>, Vec<ArenaSpan>)> = Vec::new();
-    for i in run {
+    for i in run.clone() {
         let step = i as u32;
         let Ported {
             template,
@@ -174,6 +181,11 @@ fn mega(
         } = template_of(&steps[i]).expect("a megakernel run's steps are ported");
         if tiles == 0 {
             return Err(ProgramError::NoTiles { step });
+        }
+        if let CudaStep::ActQuantFp8(q) = steps[i]
+            && !paired(&steps[run.start..i], q)
+        {
+            return Err(ProgramError::Unpaired { step });
         }
         let (reads, writes) = spans(&steps[i]);
         // Every earlier step of the segment this one must follow on every SM: one whose write it
@@ -226,6 +238,16 @@ fn mega(
     crate::deadlock::check(&mega).map_err(ProgramError::Deadlock)?;
     playable(&mega)?;
     Ok(mega)
+}
+
+/// Whether `before` (the earlier steps of a segment) holds the gate/up pair `q` quantizes: the last
+/// write of `q.x` a pair's act of `q`'s rows and columns.
+fn paired(before: &[CudaStep], q: QuantRowsFp8) -> bool {
+    let writes_x = |s: &CudaStep| spans(s).1.iter().any(|w| w.offset == q.x);
+    match before.iter().rev().find(|s| writes_x(s)) {
+        Some(CudaStep::GateUpTcFp8(t)) => t.act_quant(q.q) == q,
+        _ => false,
+    }
 }
 
 /// Every sync op's class one the executor plays (`executor::plays`): a segment the executor could
