@@ -742,11 +742,18 @@ fn mlp_legacy_part_async(w: &World, steps: &[CudaStep; 3], parts: std::ops::Rang
 
 /// The MLPs of the FP8 decode tapes: the 27B's SwiGLU (its down's residual), the 35B's shared
 /// expert, Gemma's GeGLU.
-const MLPS: [Mlp; 3] = [
+const MLPS: [Mlp; 4] = [
     Mlp {
         name: "27b",
         hidden: 5120,
         inter: 17_408,
+        act: GatedOp::Silu,
+        residual: true,
+    },
+    Mlp {
+        name: "27b-bal528",
+        hidden: 5120,
+        inter: 16_896,
         act: GatedOp::Silu,
         residual: true,
     },
