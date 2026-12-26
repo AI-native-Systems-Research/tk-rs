@@ -493,10 +493,6 @@ unsafe fn ring_consume<
     let (g, q) = (laneid() / 4, laneid() % 4);
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     for t in 0..count {
-        let lt = t + ring_base / k_steps;
-        if tid == 0 && !NEAR {
-            unsafe { stamp(l, lt, 0) };
-        }
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
         let first_row = if PAIR {
             local * GATE_UP_ROWS
@@ -570,9 +566,6 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
-                if j == 0 && tid == 0 && !NEAR {
-                    stamp(l, lt, 1);
-                }
                 // Read at the last step only: a load between the wait and the WGMMAs is on every
                 // stage's path.
                 if j == k_steps - 1 && (*args).tail_from < (*args).tail_to {
@@ -601,9 +594,6 @@ unsafe fn ring_consume<
                     sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
                 }
             }
-        }
-        if tid == 0 && !NEAR {
-            unsafe { stamp(l, lt, 2) };
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
         // legacy order of its two scales.
@@ -697,9 +687,6 @@ unsafe fn ring_consume<
                     });
                 });
             });
-        }
-        if tid == 0 && !NEAR {
-            unsafe { stamp(l, lt, 3) };
         }
     }
 }
@@ -879,7 +866,13 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
         }
     };
     let mut issued = 0u32;
+    if elected && !NEAR {
+        unsafe { stamp::<ROLE>(l, 0) };
+    }
     for i in 0..count {
+        if elected && !NEAR {
+            unsafe { stamp::<ROLE>(l, i + 1) };
+        }
         let (c, k) = (i / CHUNK, i % CHUNK);
         let s = OpRing::stage(c);
         unsafe {
@@ -940,6 +933,9 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 }
             }
         }
+    }
+    if elected && !NEAR {
+        unsafe { stamp::<ROLE>(l, count.min(29) + 1) };
     }
     // The near-miss's producer stops issuing at a hang: its loads in flight land before the CTA
     // exits (one a stage, each the latest of its stage).
