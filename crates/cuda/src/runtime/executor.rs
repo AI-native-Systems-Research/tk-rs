@@ -18,9 +18,9 @@ use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
-    AMAX_SLOTS, ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT,
-    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op,
-    PREFETCH_LINE, QuantActArgs, SMEM, STEP_BYTES, THREADS, TemplateId,
+    ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
+    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
+    SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
@@ -242,13 +242,13 @@ impl DeviceSegment {
             })
             .collect();
         let maps = steps.iter().map(StepArgs::maps).sum();
-        // Each pair's row maxima, its first word in the region: `AMAX_SLOTS` slots of its rows.
+        // Each pair's partial row maxima, its first word in the region: `amax_parts` a row.
         let mut amax_words = 0usize;
         let amax_at: Vec<Option<u64>> = (steps.iter())
             .map(|s| match s {
                 StepArgs::Gemv(g) if g.pair() => {
                     let at = amax_words as u64;
-                    amax_words += (AMAX_SLOTS * g.m) as usize;
+                    amax_words += (g.m * amax_parts(g.out_rows())) as usize;
                     Some(at)
                 }
                 _ => None,
@@ -464,8 +464,10 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
         x: at.slot(q.x),
         q: at.slot(q.q),
         scale: scales(at, q.q, q.rows, q.cols),
+        parts: amax_parts(q.cols),
+        _pad0: 0,
         amax,
-        _pad: [0; 16],
+        _pad: [0; 15],
     }
 }
 
@@ -477,6 +479,11 @@ impl Gemv {
     /// Its first member's output: a pair's act.
     fn out(&self) -> ArenaOffset {
         self.members.0[0].expect("a ring step has a first member").c
+    }
+
+    /// Its first member's rows: a pair's act's columns.
+    fn out_rows(&self) -> u32 {
+        self.members.0[0].expect("a ring step has a first member").n
     }
 
     fn shape(&self) -> &'static GemvTcShape {

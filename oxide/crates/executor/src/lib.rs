@@ -32,10 +32,10 @@
 //!   0–1 hold the gate's sums, warps 2–3 the up's. The up warps hand their scaled sums through the
 //!   lane's exchange to the gate warps, which apply `act_quant_fp8.cu`'s act on the two f32 values
 //!   and store it rounded once to bf16: the legacy B8 f32 store then act, bit for bit.
-//!   Each gate warp raises its activation rows' `|act|` maxima in the step's row maxima by an
-//!   atomic max (exact in any order): the row's amax `act_quant_fp8.cu` takes.
+//!   Each gate warp stores its activation rows' `|act|` maxima over its 16 columns, partials of
+//!   the row's amax `act_quant_fp8.cu` takes (a max, exact in any order).
 //! - **The quantization** (`Template::QuantAct`): `quant_rows_fp8` of the act's rows, as
-//!   `act_quant_fp8.cu` computes it: every tile reads its row's amax from its pair's row maxima,
+//!   `act_quant_fp8.cu` computes it: every tile takes its row's amax from its pair's partials,
 //!   then `fp8_scale` and each element's `fp8_quant_pre` and e4m3 cast over its 2,048 columns.
 //!
 //! [`executor_near_miss`] is the template ABI's near-miss (E5): the same executor whose B8 skips
@@ -51,7 +51,7 @@ use scratchy_target_cuda_facts::executor::{
     ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_WEIGHT,
     GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, MAP_BYTES,
     OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM, STEP_BYTES,
-    THREADS, TemplateId, amax_slot, lane_slot, target,
+    THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
@@ -632,8 +632,9 @@ unsafe fn ring_consume<
                         });
                     });
                 });
-                let amax =
-                    unsafe { ((*args).amax as *mut u32).add(amax_slot(l.epoch, rows).0 as usize) };
+                // Warp `half` of tile `local`'s partial for each of its activation rows.
+                let (amax, parts) = unsafe { ((*args).amax as *mut f32, amax_parts(n)) };
+                let part = 2 * local + half;
                 unroll!(ACC, |j| {
                     unroll!(2, |kk| {
                         unroll!(2, |e| {
@@ -643,7 +644,7 @@ unsafe fn ring_consume<
                             });
                             let c = col(j as u32, 2 * kk, e);
                             if g == 0 && c < rows {
-                                unsafe { red_max(amax.add(c as usize), v.to_bits()) };
+                                unsafe { *amax.add((c * parts + part) as usize) = v };
                             }
                         });
                     });
@@ -682,23 +683,25 @@ const MIN_SCALE: f32 = f32::from_bits(0x3692_4925);
 const E4M3_MAX: f32 = 448.0;
 
 /// The quantization's consumer for tiles `first .. first + count` of `args`' step: tile `t` is
-/// chunk `t % chunks` of row `t / chunks`. The row's amax is its gate/up pair's (raised by the
-/// pair's tiles into this launch's slot, `executor::amax_slot`); each thread quantizes its 16
-/// columns of the chunk; the chunk-0 tile's thread 0 writes the row's scale and zeroes the row's
-/// slot for the next launch.
+/// chunk `t % chunks` of row `t / chunks`. The row's amax is the max of its gate/up pair's
+/// partials (`executor::amax_parts` a row, each one gate warp's: an exact max, in any order), the
+/// warps' maxima meeting through the lane's exchange (two slots of four by the tile's parity, so
+/// one barrier a tile orders them); then each thread quantizes its 16 columns of the chunk, and the
+/// chunk-0 tile's thread 0 writes the row's scale.
 #[inline(always)]
 unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u32, u32)) {
-    let (m, n, chunks) = unsafe { ((*args).m, (*args).n, (*args).chunks) };
+    let (n, chunks, parts) = unsafe { ((*args).n, (*args).chunks, (*args).parts) };
     let (x, q, scale_of, amax_of) = unsafe {
         (
             (*args).x as *const Bf16,
             (*args).q as *mut u8,
             (*args).scale as *mut f32,
-            (*args).amax as *mut u32,
+            (*args).amax as *const f32,
         )
     };
-    let (now, next) = amax_slot(l.epoch, m);
     let tid = Warpgroup::laneid();
+    let w = Warpgroup::warpid();
+    let barrier = named_barrier(l.lane, WarpRole::Consumer);
     let bf16s = |v: [f32; 4]| {
         let mut f = [0f32; 8];
         unroll!(4, |i| {
@@ -720,13 +723,39 @@ unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u3
                     unsafe { float4::ldg(x.add(at + 8 * h as usize) as *const [f32; 4]) };
             });
         }
-        let amax = f32::from_bits(unsafe { amax_of.add((now + r) as usize).read_volatile() });
+        // The row's partials, four in flight a round.
+        let row = unsafe { amax_of.add((r * parts) as usize) };
+        let mut amax = 0.0f32;
+        let mut p = tid;
+        while p < parts {
+            let mut a = [0f32; 4];
+            unroll!(4, |u| {
+                let at = p + u * Warpgroup::GROUP_THREADS;
+                if at < parts {
+                    a[u as usize] = unsafe { *row.add(at as usize) };
+                }
+            });
+            unroll!(4, |u| {
+                amax = fmath::max(amax, a[u as usize]);
+            });
+            p += 4 * Warpgroup::GROUP_THREADS;
+        }
+        unroll!(5, |i| {
+            amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> i));
+        });
+        let slots = l.exchange() + 16 * (t % 2);
+        unsafe {
+            if laneid() == 0 {
+                f32::sts(slots + 4 * w, amax);
+            }
+            Warpgroup::sync(barrier);
+            unroll!(4, |i| {
+                amax = fmath::max(amax, f32::lds(slots + 4 * i));
+            });
+        }
         let scale = fmath::max(fmath::div_rn(amax, E4M3_MAX), MIN_SCALE);
         if c == 0 && tid == 0 {
-            unsafe {
-                *scale_of.add(r as usize) = scale;
-                amax_of.add((next + r) as usize).write_volatile(0);
-            }
+            unsafe { *scale_of.add(r as usize) = scale };
         }
         if col < n {
             let mut bytes = [0f32; 4];
@@ -744,20 +773,10 @@ unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u3
             unsafe { float4::stg(q.add(at) as *mut [f32; 4], bytes) };
         }
     }
-}
-
-/// `red.relaxed.gpu.global.max.u32`: `*at = max(*at, v)`. On non-negative f32 bits it is the f32
-/// max, exact in any order; the step's release (its arrive, after the role's barrier) publishes it.
-#[inline(always)]
-unsafe fn red_max(at: *mut u32, v: u32) {
-    unsafe {
-        ptx_asm!(
-            "red.relaxed.gpu.global.max.u32 [%0], %1;",
-            in("l") at,
-            in("r") v,
-            clobber("memory"),
-        )
-    };
+    // The exchange is free again before the lane's next tile writes it.
+    if count > 0 {
+        unsafe { Warpgroup::sync(barrier) };
+    }
 }
 
 /// A ring template's side for `ROLE`.

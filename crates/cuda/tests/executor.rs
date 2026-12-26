@@ -797,8 +797,8 @@ fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
             }
             let ours = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
             let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
-            // Three launches: the pair's row maxima alternate between two slots a launch, each
-            // zeroed by the launch before (`executor::amax_slot`); the last launch's bits are read.
+            // Three launches, the last's bits read: every launch writes each of the pair's partial
+            // row maxima again (`executor::amax_parts`).
             for _ in 0..3 {
                 play(&device, &dev, Entry::Executor);
             }

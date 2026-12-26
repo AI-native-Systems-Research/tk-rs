@@ -74,7 +74,7 @@ pub enum ProgramError {
     /// (`executor::plays`).
     Unplayable { counter: u32, class: BarrierClass },
     /// An act quantization with no gate/up pair of its act earlier in its segment: its amax is
-    /// the pair's row maxima (`executor::amax_slot`), which only its segment's pair raises.
+    /// the pair's partial row maxima (`executor::amax_parts`), which only its segment's pair writes.
     Unpaired { step: u32 },
 }
 

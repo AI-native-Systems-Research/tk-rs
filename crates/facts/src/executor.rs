@@ -228,15 +228,12 @@ const _: () = assert!(B8_WIDE.stages == RING_STAGES);
 pub const ACT_SILU: u32 = 0;
 pub const ACT_GELU: u32 = 1;
 
-/// The slots of a gate/up pair's row maxima: each row's `|act|` maximum as f32 bits, which the
-/// pair's tiles raise by an atomic max (exact in any order) and its quantization reads. Launch `e`
-/// (an SM's epoch, every SM's the same) raises slot `e % 2` and its quantization zeroes slot
-/// `(e + 1) % 2` for the next launch; the upload zeroes both.
-pub const AMAX_SLOTS: u32 = 2;
-
-/// The first word of launch `epoch`'s slot of `m` row maxima, and of the next launch's.
-pub const fn amax_slot(epoch: u32, m: u32) -> (u32, u32) {
-    (epoch % AMAX_SLOTS * m, (epoch + 1) % AMAX_SLOTS * m)
+/// The partial row maxima of a gate/up pair over `n` columns: one per gate warp of each of its
+/// tiles a block (`template::GemvTcShape::pair_tiles`, two gate warps a tile), each a row's `|act|`
+/// maximum over the warp's 16 columns. Each is written once a launch, so none is reset; the
+/// quantization takes their max (exact in any order). Row `r`'s are `[r · parts, (r + 1) · parts)`.
+pub const fn amax_parts(n: u32) -> u32 {
+    2 * B8.pair_tiles(n)
 }
 
 /// The members a [`GemvTcArgs`] holds: B8's.
@@ -250,8 +247,7 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// `t / block_tiles`), the K steps and the K tail (`[tail_from, tail_to)` of the last step's
 /// columns, empty when `k` is a multiple of 128 bytes), the rows `m` and the gate/up's act code
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
-/// its `amax` is its act's row maxima ([`AMAX_SLOTS`] slots of `m`, see [`amax_slot`]), unread by a
-/// GEMV. Every address a device address; every map 64-aligned global memory the runtime encoded at
+/// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows), unread by a GEMV. Every address a device address; every map 64-aligned global memory the runtime encoded at
 /// load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +285,7 @@ impl GemvTcArgs {
 
 /// One act quantization step's operands: the bf16 activation `x [m, n]`, its e4m3 bytes `q [m, n]`
 /// and per-row f32 scales `scale [m]`, the tiles a row takes (`template::ACT_QUANT`'s chunks), and
-/// its gate/up pair's row maxima (the pair's [`GemvTcArgs::amax`]).
+/// its gate/up pair's partial row maxima (the pair's [`GemvTcArgs::amax`], `parts` a row).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuantActArgs {
@@ -297,11 +293,13 @@ pub struct QuantActArgs {
     pub m: u32,
     pub n: u32,
     pub chunks: u32,
+    pub parts: u32,
+    pub _pad0: u32,
     pub x: u64,
     pub q: u64,
     pub scale: u64,
     pub amax: u64,
-    pub _pad: [u64; 16],
+    pub _pad: [u64; 15],
 }
 
 const _: () = assert!(
