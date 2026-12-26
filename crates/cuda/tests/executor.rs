@@ -912,3 +912,50 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
         }
     }
 }
+
+/// SCRATCH (not for merge): a 544-tile two-member B8 group (the 27B gate/up shape) and the 27B
+/// down, one-step programs against the legacy launch, L2 flushed.
+#[test]
+fn scratch_wide_group() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    for (name, ns, k) in [
+        ("group-2x17408", &[17_408u32, 17_408][..], 5120u32),
+        ("group-2x2112", &[2112, 2112][..], 2816),
+        ("one-17408", &[17_408][..], 5120),
+    ] {
+        let weights: Vec<Vec<u8>> = (ns.iter().enumerate())
+            .map(|(i, &n)| weight(n, k, 0x5EED ^ i as u64, &[]))
+            .collect();
+        let step = if ns.len() == 1 {
+            gemv(0, 0, 2, ns[0], k, None)
+        } else {
+            group(k, ns)
+        };
+        let w = world(&device, &weights, k, 7);
+        let seg = segment(&[step]);
+        let dev = DeviceSegment::upload(&device, seg, &[step], w.operands()).expect("upload");
+        let bound = device.bind().unwrap();
+        let ours = timed(
+            || legacy_async(&flush, &flush_step),
+            || unsafe {
+                device
+                    .executor()
+                    .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                    .expect("launch")
+            },
+        );
+        let theirs = timed(
+            || legacy_async(&flush, &flush_step),
+            || legacy_async(&w, &step),
+        );
+        println!(
+            "SCRATCH_WIDE {name} executor_us {ours:.2} legacy_us {theirs:.2} ratio {:.3}",
+            ours / theirs
+        );
+    }
+}
