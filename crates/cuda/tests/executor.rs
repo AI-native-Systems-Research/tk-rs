@@ -979,7 +979,7 @@ fn scratch_stamps() {
         let (ops, _) = seg.device_program();
         let _ = ops;
         for lane in 0..2usize {
-            for role in 0..2usize {
+            for role in 1..2usize {
                 // Group SMs by their op count, report the largest group.
                 let mut by: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
                 for sm in 0..PROGRAM_SMS {

@@ -866,11 +866,11 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
         }
     };
     let mut issued = 0u32;
-    if elected && !NEAR {
+    if ROLE == CONSUMER && elected && !NEAR {
         unsafe { stamp::<ROLE>(l, 0) };
     }
     for i in 0..count {
-        if elected && !NEAR {
+        if ROLE == CONSUMER && elected && !NEAR {
             unsafe { stamp::<ROLE>(l, i + 1) };
         }
         let (c, k) = (i / CHUNK, i % CHUNK);
@@ -934,7 +934,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
             }
         }
     }
-    if elected && !NEAR {
+    if ROLE == CONSUMER && elected && !NEAR {
         unsafe { stamp::<ROLE>(l, count.min(29) + 1) };
     }
     // The near-miss's producer stops issuing at a hang: its loads in flight land before the CTA
