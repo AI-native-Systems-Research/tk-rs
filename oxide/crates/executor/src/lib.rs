@@ -15,8 +15,8 @@
 //! - **Rings.** Every semaphore is initialized once, before the task loop (E5): a lane's ring is
 //!   one sequence of loads across its plays, load `j` its `ring_base + tile · stages + step`-th,
 //!   and the deadlock check proved its phases (#66).
-//! - **Sync ops** run on the role they name: a wait's elected thread spins on the grid counter's
-//!   acquire to the launch's target (`executor::target`), then the role's named barrier passes its
+//! - **Sync ops** run on the role they name: a wait's elected thread polls the grid counter to the
+//!   launch's target (`executor::target`) and acquires, then the role's named barrier passes its
 //!   warps; an arrive drains the role through the same barrier, then its elected thread releases.
 //!   Every arrive runs whatever the data says.
 //! - **B8** (`Template::GemvTc`) is `gemv_fp8_tc.cu`'s `gemv_fp8_b8_ker` for one tile (the
@@ -62,7 +62,7 @@ use scratchy_target_cuda_tiles::convert::e4m3x4_from_f32x4;
 use scratchy_target_cuda_tiles::dtype::Bf16;
 use scratchy_target_cuda_tiles::fmath;
 use scratchy_target_cuda_tiles::gl::Coord;
-use scratchy_target_cuda_tiles::grid_sync::{GridCounter, fence_proxy_async_global};
+use scratchy_target_cuda_tiles::grid_sync::{GridCounter, acquire, fence_proxy_async_global};
 use scratchy_target_cuda_tiles::group::{Group, Warp, Warpgroup, laneid, warpid};
 use scratchy_target_cuda_tiles::mma::{mma_abt, mma_async_wait, mma_fence};
 use scratchy_target_cuda_tiles::ring::Ring;
@@ -249,7 +249,8 @@ impl Lane {
             }
             let t0 = now_ns();
             while !self.stalled::<NEAR>() {
-                if t.reached(c.load()) {
+                if t.reached(c.poll()) {
+                    acquire();
                     return;
                 }
                 if now_ns() - t0 > BOUND_NS {

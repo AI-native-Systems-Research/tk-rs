@@ -264,8 +264,8 @@ pub enum BarrierClass {
     Named,
     /// An mbarrier in shared memory: two warp roles of one CTA, phase-tracked; TMA completes on it.
     Mbarrier,
-    /// A counter in global memory, release-ordered add and acquire-ordered spin at gpu scope:
-    /// two SMs. Not in vendored TK.
+    /// A counter in global memory, a release-ordered add, then a relaxed poll and an acquire fence,
+    /// at gpu scope: two SMs. Not in vendored TK.
     GridCounter,
     /// TK's `signal`/`wait` over a `barrier_t` at sys scope: two GPUs (phase 5).
     PeerFlag,
