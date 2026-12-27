@@ -97,6 +97,15 @@ const WN: u32 = B8_WIDE.act_rows;
 const WC: u32 = B8_WIDE.k_step;
 const WACC: usize = (WN / 16) as usize;
 
+/// Where a folded quantization's stage lands its bf16 chunk of the row, in the stage's activation
+/// box: rows 8.. of its first swizzle atom's columns, WGMMA columns no store reads at one row
+/// (`step::act_quant_fold_takes`). The tile writes its quantized row 0 beside it.
+const FOLD_STAGING: u32 = 8 * X::<B8N, B8C>::SWIZZLE_BYTES;
+const _: () = assert!(
+    FOLD_STAGING + 2 * B8C <= X::<B8N, B8C>::ROWS * X::<B8N, B8C>::SWIZZLE_BYTES,
+    "a stage's bf16 chunk lies inside the box's first atom's rows past row 7"
+);
+
 /// The gate/up pair's weight box: half an atom of its weight tile (`executor::GATE_UP_WEIGHT`).
 type P = StFp8e4m3<GATE_UP_ROWS, GATE_UP_BOX_COLS>;
 
@@ -315,8 +324,9 @@ unsafe fn tile_of<const N: u32, const PAIR: bool>(
 
 /// One ring stage's loads, issued by the producer's lane 0 at ring stage `st`, K step `j` of a tile
 /// of activation block `block`, index `local` in its member, whose map is `w_map`: the
-/// activation box (none when the consumer quantizes it, `FOLD`), then the weight tile (one box, or
-/// the pair's gate and up halves of each atom).
+/// activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer
+/// quantizes into the box: its columns to `k`), then the weight tile (one box, or the pair's gate
+/// and up halves of each atom).
 #[inline(always)]
 unsafe fn ring_issue<
     const N: u32,
@@ -334,7 +344,12 @@ unsafe fn ring_issue<
     unsafe {
         let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
         if FOLD {
-            tma::expect_bytes(arrived, W::<C>::BYTES);
+            let k = (*args).k;
+            let cols = if k - j * C < C { k - j * C } else { C };
+            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols);
+            let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
+            let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
+            tma::load_async_bytes(xs.base + FOLD_STAGING, src, 2 * cols, arrived);
         } else {
             tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
             let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
@@ -496,20 +511,10 @@ unsafe fn ring_consume<
     // A folded quantization's row scale, once a play: its pair's partial row maxima's max (exact
     // in any order), as `quant_consume` makes it. Every thread reads the exchange before its
     // first stage's barrier, so the exchange is free again past it.
-    let x_bf16 = unsafe { (*args).x_bf16 } as *const u32;
     let fold_scale = if FOLD && count > 0 {
         unsafe { fold_scale(l, args, barrier) }
     } else {
         0.0
-    };
-    // A folded stage's two columns of the row a thread quantizes (0 past `k`).
-    let fold_cols = |j: u32| {
-        let col = j * C + 2 * tid;
-        if col < unsafe { (*args).k } {
-            unsafe { *x_bf16.add((col / 2) as usize) }
-        } else {
-            0
-        }
     };
     for t in 0..count {
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
@@ -578,47 +583,47 @@ unsafe fn ring_consume<
         }
         let mut acc = RtFl::<1, ACC>::new();
         Warp::zero(&mut acc);
-        // A folded stage's columns, read a stage ahead so their latency runs under the last one.
-        let mut next = if FOLD { fold_cols(0) } else { 0 };
         for j in 0..k_steps {
             let at = ring_base + t * k_steps + j;
             let st = GemvRing::<N, C, BLOCKS>::stage(at);
             let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
             unsafe {
+                let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
+                let ok = l.wait::<NEAR>(arrived, GemvRing::<N, C, BLOCKS>::phase(at));
+                if !agree::<NEAR, CONSUMER>(ok, barrier) {
+                    return;
+                }
                 if FOLD {
-                    // The stage's activation row 0, quantized into its box before the weight's
-                    // wait: the box's last reader is this warpgroup's WGMMA of the stage's last
-                    // load, waited for before its release. Rows 1.. are WGMMA columns no store
+                    // The stage's activation row 0: its two columns of the landed bf16 chunk,
+                    // quantized into the box (0 past `k`). Rows 1.. are WGMMA columns no store
                     // reads (`m` is 1, `act_quant_fold_takes`).
-                    let v = next;
-                    if j + 1 < k_steps {
-                        next = fold_cols(j + 1);
-                    }
+                    let col = j * C + 2 * tid;
+                    let v = if col < (*args).k {
+                        i32::lds(xs.base + FOLD_STAGING + 4 * tid) as u32
+                    } else {
+                        0
+                    };
                     let q = |b: u32| {
                         let d = fmath::div_rn(fmath::from_bf16(b as u16), fold_scale);
                         fmath::max(-E4M3_MAX, fmath::min(d, E4M3_MAX))
                     };
                     let pair = e4m3x2_from_f32x2([q(v), q(v >> 16)]).0;
                     Bf16::sts(xs.idx(0, 2 * tid), Bf16(pair));
-                    mma_fence(&mut acc);
-                    Warpgroup::sync(barrier);
-                }
-                let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
-                let ok = l.wait::<NEAR>(arrived, GemvRing::<N, C, BLOCKS>::phase(at));
-                if !agree::<NEAR, CONSUMER>(ok, barrier) {
-                    return;
                 }
                 // Read at the last step only: a load between the wait and the WGMMAs is on every
                 // stage's path.
-                if j == k_steps - 1 && (*args).tail_from < (*args).tail_to {
+                let tail = j == k_steps - 1 && (*args).tail_from < (*args).tail_to;
+                if tail {
                     // `b8_zero_tail`: the K tail read past `k`, zeroed before the WGMMAs read it,
-                    // across the stage's weight rows then its activation rows.
+                    // across the stage's weight rows then its activation rows (a folded stage's
+                    // row 0 is zero there already, its other rows unstored, its chunk unread).
                     let (tail_from, tail_to) = ((*args).tail_from, (*args).tail_to);
                     let width = tail_to - tail_from;
                     let wr = W::<C>::ROWS;
+                    let rows = if FOLD { wr } else { wr + X::<N, C>::ROWS };
                     let mut i = tid;
-                    while i < (wr + X::<N, C>::ROWS) * width {
+                    while i < rows * width {
                         let (row, col) = (i / width, tail_from + i % width);
                         let at = if row < wr {
                             ws.idx(row, col)
@@ -628,6 +633,8 @@ unsafe fn ring_consume<
                         *l.ring_ptr.add((at - l.ring) as usize) = 0;
                         i += Warpgroup::GROUP_THREADS;
                     }
+                }
+                if FOLD || tail {
                     mma_fence(&mut acc);
                     Warpgroup::sync(barrier);
                 }

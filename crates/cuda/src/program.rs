@@ -51,7 +51,8 @@ pub enum Template {
     /// The act's quantization (`template::ACT_QUANT`): a tile is 2,048 columns of one row.
     QuantAct,
     /// [`Self::GemvTc`] of one row whose tile quantizes its input, a gate/up pair's act, into its
-    /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight alone.
+    /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight and the
+    /// stage's bf16 chunk of the act.
     GemvQuantTc,
 }
 
@@ -89,7 +90,8 @@ impl Template {
         match self {
             // A ring stage per K step: its TMA load, then the WGMMA over it; then the epilogue (the
             // scales, the residual or the act) and the store of the tile's outputs. A folded
-            // quantization's stage writes its activation box on the WGMMA's warps.
+            // quantization's TMA load brings its stage's chunk of the pair's bf16 act, which the
+            // WGMMA's warps quantize into the activation box.
             Self::GemvTc
             | Self::GemvTcWide
             | Self::GateUpTc

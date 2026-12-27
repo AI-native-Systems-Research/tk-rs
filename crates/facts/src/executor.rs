@@ -213,8 +213,8 @@ pub enum TemplateId {
     /// The act's quantization (`template::ACT_QUANT`).
     QuantAct = 5,
     /// [`Self::GemvTc`] of one row whose input is a gate/up pair's bf16 act, quantized by the
-    /// tile itself: each stage's chunk of the row into the activation box, at the scale of the
-    /// pair's partial row maxima.
+    /// tile itself: each stage's chunk of the row, loaded beside its weight, into the activation
+    /// box, at the scale of the pair's partial row maxima.
     GemvQuantTc = 6,
 }
 
