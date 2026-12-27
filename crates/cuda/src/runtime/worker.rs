@@ -1800,7 +1800,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     }
                     // One lowering per opcode: `validate` (`check_mega`) holds every ported step to
                     // its megakernel segment, which the arm above launches.
-                    CudaStep::GateUpTcFp8(_) | CudaStep::ActQuantFp8(_) => {
+                    CudaStep::GateUpTcFp8(_)
+                    | CudaStep::ActQuantFp8(_)
+                    | CudaStep::GemvQuantTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
                     }
                     CudaStep::ExpertGemvTcFp8(g) => Self::expert_gemv_tc(&g, slot, weights, stream),

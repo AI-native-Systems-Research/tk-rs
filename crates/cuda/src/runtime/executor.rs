@@ -279,13 +279,16 @@ impl DeviceSegment {
                 })
             };
             let record = layout.args + (i * STEP_BYTES) as u64;
+            // A step reading a pair's row maxima: the segment's gate/up writing its act
+            // (`sm_assign` holds it there).
+            let pair = |x: ArenaOffset| {
+                (steps[..i].iter())
+                    .rposition(|p| matches!(p, StepArgs::Gemv(g) if g.pair() && g.out() == x))
+                    .expect("`sm_assign`: a quantization's pair is in its segment")
+            };
             let g = match step {
                 StepArgs::Quant(q) => {
-                    // Its pair: the segment's gate/up writing its act (`sm_assign` holds it there).
-                    let pair = (steps[..i].iter())
-                        .rposition(|p| matches!(p, StepArgs::Gemv(g) if g.pair() && g.out() == q.x))
-                        .expect("`sm_assign`: a quantization's pair is in its segment");
-                    put(record, bytes_of(&[quant_args(q, at, amax(pair))]));
+                    put(record, bytes_of(&[quant_args(q, at, amax(pair(q.x)))]));
                     continue;
                 }
                 StepArgs::Gemv(g) => g,
@@ -296,13 +299,19 @@ impl DeviceSegment {
                 map_at += size_of::<MapBytes>() as u64;
             };
             let (x_box, w_box) = g.boxes();
-            push(map(x_box, at.slot(g.a), g.m, g.k)?);
+            if !g.folds() {
+                push(map(x_box, at.slot(g.a), g.m, g.k)?);
+            }
             for m in &g.members {
                 let (w, _) = at.weight(m.b, m.n, g.k);
                 push(map(w_box, w, m.n, g.k)?);
             }
+            let amax = match g.folds() {
+                true => amax(pair(g.a)),
+                false => amax_at[i].map_or(0, |_| amax(i)),
+            };
             let args = GemvTcArgs {
-                amax: amax_at[i].map_or(0, |_| amax(i)),
+                amax,
                 ..g.args(at, |j| base + first + (j * size_of::<MapBytes>()) as u64)
             };
             put(record, bytes_of(&[args]));
@@ -396,14 +405,27 @@ impl StepArgs {
                 }))
             }
             (Template::QuantAct, CudaStep::ActQuantFp8(q)) => Some(Self::Quant(q)),
+            (
+                Template::GemvQuantTc,
+                CudaStep::GemvQuantTcFp8(GemmBf16 {
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    residual,
+                }),
+            ) => gemv(template, a, (m, k), [member(b, c, n), None, None], residual),
             _ => None,
         }
     }
 
-    /// The tensor maps its operands point at: a ring step's activation map and a map a member.
+    /// The tensor maps its operands point at: a ring step's activation map (none for a step that
+    /// quantizes its own input) and a map a member.
     fn maps(&self) -> usize {
         match self {
-            Self::Gemv(g) => 1 + g.members.into_iter().count(),
+            Self::Gemv(g) => usize::from(!g.folds()) + g.members.into_iter().count(),
             Self::Quant(_) => 0,
         }
     }
@@ -467,13 +489,18 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
         parts: amax_parts(q.cols),
         _pad0: 0,
         amax,
-        _pad: [0; 15],
+        _pad: [0; 17],
     }
 }
 
 impl Gemv {
     fn pair(&self) -> bool {
         matches!(self.template, Template::GateUpTc | Template::GateUpTcWide)
+    }
+
+    /// Whether it quantizes its input, its pair's bf16 act, itself: no activation map.
+    fn folds(&self) -> bool {
+        self.template == Template::GemvQuantTc
     }
 
     /// Its first member's output: a pair's act.
@@ -495,7 +522,7 @@ impl Gemv {
     /// The activation box its map is encoded by, and a member's weight box.
     fn boxes(&self) -> (TileBox, TileBox) {
         match self.template {
-            Template::GemvTc => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
+            Template::GemvTc | Template::GemvQuantTc => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
             Template::GateUpTc => (GEMV_TC_ACT, GATE_UP_WEIGHT),
             _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
@@ -507,13 +534,17 @@ impl Gemv {
             Template::GemvTc => TemplateId::GemvTc,
             Template::GemvTcWide => TemplateId::GemvTcWide,
             Template::GateUpTc => TemplateId::GateUpTc,
+            Template::GemvQuantTc => TemplateId::GemvQuantTc,
             _ => TemplateId::GateUpTcWide,
         }
     }
 
     /// The step's operands, its maps at `map(0)` (the activation's) then `map(1 + i)` (member
-    /// `i`'s weight). Absent members repeat the last (never read: their tiles are none).
+    /// `i`'s weight), or member `i`'s at `map(i)` for a step that quantizes its input (whose input
+    /// is its pair's bf16 act, its scale the pair's row maxima: `amax`, which the caller sets).
+    /// Absent members repeat the last (never read: their tiles are none).
     fn args(&self, at: Operands<'_>, map: impl Fn(usize) -> u64) -> GemvTcArgs {
+        let x_maps = usize::from(!self.folds());
         let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.shape(), self.k);
         let present: Vec<&Member> = self.members.into_iter().collect();
         let last = present.len() - 1;
@@ -548,9 +579,13 @@ impl Gemv {
             block_tiles,
             act: self.act,
             amax: 0,
-            x_map: map(0),
-            a_scale: scales(at, self.a, self.m, self.k),
-            w_map: [0, 1, 2].map(|i| map(1 + i.min(last))),
+            x_map: if self.folds() { 0 } else { map(0) },
+            a_scale: if self.folds() {
+                0
+            } else {
+                scales(at, self.a, self.m, self.k)
+            },
+            w_map: [0, 1, 2].map(|i| map(x_maps + i.min(last))),
             w_scale: [0, 1, 2].map(|i| at.weight(pick(i).b, pick(i).n, self.k).1),
             out: [0, 1, 2].map(|i| at.slot(pick(i).c)),
             residual: [0, 1, 2].map(|i| match self.residual {
@@ -558,7 +593,10 @@ impl Gemv {
                 None => at.slot(pick(i).c),
             }),
             n: [0, 1, 2].map(|i| pick(i).n),
-            _pad2: 0,
+            parts: if self.folds() { amax_parts(self.k) } else { 0 },
+            x_bf16: if self.folds() { at.slot(self.a) } else { 0 },
+            k: self.k,
+            _pad: 0,
         }
     }
 }

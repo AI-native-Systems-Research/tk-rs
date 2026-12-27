@@ -73,8 +73,9 @@ pub enum ProgramError {
     /// A sync op of the segment takes a barrier class the executor does not play
     /// (`executor::plays`).
     Unplayable { counter: u32, class: BarrierClass },
-    /// An act quantization with no gate/up pair of its act earlier in its segment: its amax is
-    /// the pair's partial row maxima (`executor::amax_parts`), which only its segment's pair writes.
+    /// An act quantization, or a GEMV that quantizes its input, with no gate/up pair of its act
+    /// earlier in its segment: its amax is the pair's partial row maxima (`executor::amax_parts`),
+    /// which only its segment's pair writes.
     Unpaired { step: u32 },
 }
 
@@ -99,7 +100,7 @@ impl std::fmt::Display for ProgramError {
             ),
             Self::Unpaired { step } => write!(
                 f,
-                "act quantization {step} has no gate/up pair of its act earlier in its segment"
+                "step {step} quantizes a gate/up act with no pair of it earlier in its segment"
             ),
         }
     }
@@ -182,7 +183,7 @@ fn mega(
         if tiles == 0 {
             return Err(ProgramError::NoTiles { step });
         }
-        if let CudaStep::ActQuantFp8(q) = steps[i]
+        if let Some(q) = amax_reader(&steps[i])
             && !paired(&steps[run.start..i], q)
         {
             return Err(ProgramError::Unpaired { step });
@@ -240,12 +241,31 @@ fn mega(
     Ok(mega)
 }
 
-/// Whether `before` (the earlier steps of a segment) holds the gate/up pair `q` quantizes: the last
-/// write of `q.x` a pair's act of `q`'s rows and columns.
+/// The act a step quantizes at its gate/up pair's row maxima, as the quantization of it: an act
+/// quantization's own, a folded GEMV's input (`CudaStep::GemvQuantTcFp8`); `None` for every other
+/// step.
+fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
+    match *step {
+        CudaStep::ActQuantFp8(q) => Some(q),
+        CudaStep::GemvQuantTcFp8(g) => Some(QuantRowsFp8 {
+            x: g.a,
+            q: g.a,
+            rows: g.m,
+            cols: g.k,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `before` (the earlier steps of a segment) holds the gate/up pair whose act `q`
+/// quantizes: the last write of `q.x` a pair's act of `q`'s rows and columns.
 fn paired(before: &[CudaStep], q: QuantRowsFp8) -> bool {
     let writes_x = |s: &CudaStep| spans(s).1.iter().any(|w| w.offset == q.x);
     match before.iter().rev().find(|s| writes_x(s)) {
-        Some(CudaStep::GateUpTcFp8(t)) => t.act_quant(q.q) == q,
+        Some(CudaStep::GateUpTcFp8(t)) => {
+            let a = t.act_quant(q.q);
+            (a.x, a.rows, a.cols) == (q.x, q.rows, q.cols)
+        }
         _ => false,
     }
 }

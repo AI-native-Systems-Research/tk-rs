@@ -1811,6 +1811,7 @@ impl CudaTape {
             CudaStep::Gemv(_)
             | CudaStep::GemvFp8(_)
             | CudaStep::GemvTcFp8(_)
+            | CudaStep::GemvQuantTcFp8(_)
             | CudaStep::RmsNormQuantFp8(_)
             | CudaStep::AddRmsNormQuantFp8(_) => self.one_row(step, s),
             // Gemma's router norm writes the scratch's router-norm region, whole.
@@ -2449,7 +2450,8 @@ impl CudaTape {
                 gemm: GemmBf16 { m, .. },
                 ..
             })
-            | CudaStep::GemvTcFp8(GemmBf16 { m, .. }) => m,
+            | CudaStep::GemvTcFp8(GemmBf16 { m, .. })
+            | CudaStep::GemvQuantTcFp8(GemmBf16 { m, .. }) => m,
             CudaStep::AttnDecode(AttnDecodeBf16 {
                 attn: AttnPrefillBf16 { rows, .. },
                 ..

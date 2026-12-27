@@ -42,6 +42,7 @@ use scratchy_target_cuda::step::{
     GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
+use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::sm_assign::{program, sm_run, static_program};
 
 fn h100() -> CudaDevice {
@@ -613,6 +614,13 @@ impl Mlp {
         ]
     }
 
+    /// The steps the program plays at `m` rows: [`Self::steps`] under the lowering's fold, which
+    /// at one row folds the quantization into the down (`fold_act_quants`).
+    fn program(&self, m: u32) -> Vec<CudaStep> {
+        let steps = self.steps(m);
+        fold_act_quants(steps.to_vec(), vec![0, 1, 2]).0
+    }
+
     fn weights(&self) -> [Vec<u8>; 3] {
         [
             weight(self.inter, self.hidden, 0x6A7E, &[]),
@@ -777,18 +785,18 @@ fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
         let weights = mlp.weights();
         for m in [1].into_iter().chain(MLP_MS) {
             let steps = mlp.steps(m);
-            let seg = segment(&steps);
-            assert_eq!(seg.steps.len(), 3, "{}: one segment of the MLP", mlp.name);
-            assert_eq!(
-                seg.steps[1].waits,
-                &[0],
-                "the quantization waits on the gate/up"
-            );
-            assert_eq!(
-                seg.steps[2].waits,
-                &[1],
-                "the down waits on the quantization"
-            );
+            let ours_steps = mlp.program(m);
+            let folded = ours_steps.len() == 2;
+            assert_eq!(folded, m == 1, "{} m={m}: the fold takes one row", mlp.name);
+            let seg = segment(&ours_steps);
+            let waits: Vec<&[u32]> = seg.steps.iter().map(|s| s.waits).collect();
+            let want: &[&[u32]] = match folded {
+                // The down quantizes the pair's act itself: it waits on the pair.
+                true => &[&[], &[0]],
+                // The quantization waits on the gate/up, the down on the quantization.
+                false => &[&[], &[0], &[1]],
+            };
+            assert_eq!(waits, want, "{} m={m}: one segment of the MLP", mlp.name);
             let theirs = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
             {
                 let _bound = device.bind().unwrap();
@@ -796,7 +804,8 @@ fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
                 sync(&device);
             }
             let ours = mlp_world(&device, mlp, &weights, m, 31 + u64::from(m));
-            let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
+            let dev =
+                DeviceSegment::upload(&device, seg, &ours_steps, ours.operands()).expect("upload");
             // Three launches, the last's bits read: every launch writes each of the pair's partial
             // row maxima again (`executor::amax_parts`).
             for _ in 0..3 {
@@ -813,11 +822,21 @@ fn the_mlp_program_plays_the_legacy_chains_bits_at_every_m() {
             .unwrap() as usize;
             let mut line = format!("EXEC_MLP {} m={m}", mlp.name);
             let mut ok = true;
-            for (what, at, len) in [
+            // A folded program writes no quantization: its slot is left as it was poisoned.
+            if folded {
+                let q = ours.read(MLP_Q_ACT * MLP_SLOT, q_bytes);
+                assert!(
+                    q.iter().all(|&x| x == 0xA5),
+                    "{} m={m}: the folded down writes no quantization",
+                    mlp.name
+                );
+            }
+            let compared = [
                 ("act", MLP_ACT, 2 * mm * i),
                 ("q_act", MLP_Q_ACT, q_bytes),
                 ("out", MLP_OUT, 2 * mm * h),
-            ] {
+            ];
+            for &(what, at, len) in compared.iter().filter(|c| !folded || c.0 != "q_act") {
                 let (a, b) = (
                     ours.read(at * MLP_SLOT, len),
                     theirs.read(at * MLP_SLOT, len),
@@ -858,9 +877,11 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
         let weights = mlp.weights();
         for m in [1].into_iter().chain(MLP_MS) {
             let steps = mlp.steps(m);
-            let seg = segment(&steps);
+            let ours_steps = mlp.program(m);
+            let seg = segment(&ours_steps);
             let w = mlp_world(&device, mlp, &weights, m, 41);
-            let dev = DeviceSegment::upload(&device, seg, &steps, w.operands()).expect("upload");
+            let dev =
+                DeviceSegment::upload(&device, seg, &ours_steps, w.operands()).expect("upload");
             let bound = device.bind().unwrap();
             let ours = timed(
                 || legacy_async(&flush, &flush_step),
@@ -876,9 +897,14 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
                 || mlp_legacy_async(&w, &steps),
             );
             // The pair, the pair and its quantization (which takes the pair's row maxima, so
-            // never runs alone), and the down, each a program, against the same legacy launches.
+            // never runs alone), and the down, each a program, against the same legacy launches;
+            // a folded down takes the pair's row maxima too, so it is timed only in the whole.
             let mut parts = String::new();
-            for (range, what) in [(0..1, "pair"), (0..2, "pair+quant"), (2..3, "down")] {
+            let split: &[(std::ops::Range<usize>, &str)] = match ours_steps.len() {
+                2 => &[(0..1, "pair")],
+                _ => &[(0..1, "pair"), (0..2, "pair+quant"), (2..3, "down")],
+            };
+            for (range, what) in split {
                 let one = &steps[range.clone()];
                 let seg = segment(one);
                 let dev = DeviceSegment::upload(&device, seg, one, w.operands()).expect("upload");

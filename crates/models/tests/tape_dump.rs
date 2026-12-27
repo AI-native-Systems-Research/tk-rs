@@ -316,6 +316,11 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::GemmNarrowFp8(g) => ("gemm_narrow_fp8_abt", gemm(g), Value::Null),
         CudaStep::GemvFp8(g) => ("gemv_fp8_residual", gemm(&g.gemm), splits(g.split)),
         CudaStep::GemvTcFp8(g) => ("gemv_fp8_b8", gemm(g), Value::Null),
+        CudaStep::GemvQuantTcFp8(g) => (
+            "the megakernel's down with its act quantization (quant_rows_fp8 + gemv_fp8_b8)",
+            gemm(g),
+            Value::Null,
+        ),
         CudaStep::GemmGroup(g) => ("gemm_group_bf16_abt", group(g), Value::Null),
         CudaStep::GemmNarrowGroup(g) => ("gemm_narrow_group_bf16_abt", group(g), Value::Null),
         CudaStep::GemmGroupFp8(g) => ("gemm_group_fp8_abt", group(g), Value::Null),

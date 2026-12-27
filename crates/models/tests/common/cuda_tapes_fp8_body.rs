@@ -125,6 +125,7 @@ fn histogram(tape: &CudaTape) -> BTreeMap<&'static str, usize> {
             CudaStep::GemmNarrowGroupFp8(_) => "GemmNarrowGroupFp8",
             CudaStep::GemvGroupFp8(_) => "GemvGroupFp8",
             CudaStep::GemvTcFp8(_) => "GemvTcFp8",
+            CudaStep::GemvQuantTcFp8(_) => "GemvQuantTcFp8",
             CudaStep::GemvGroupTcFp8(_) => "GemvGroupTcFp8",
             CudaStep::GateUpTcFp8(_) => "GateUpTcFp8",
             CudaStep::ExpertGemvTcFp8(_) => "ExpertGemvTcFp8",

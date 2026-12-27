@@ -718,7 +718,9 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
         // The tensor-core decode GEMVs (FP8 S8 T2) read their weights as their CUDA-core twins
         // do; a tensor-core gate/up's first part is itself, so it names its gate's (its second
         // part, the up's GEMV, the up's).
-        CudaStep::GemvTcFp8(g) => role(&CudaStep::GemvFp8(GemvBf16::of(g))),
+        CudaStep::GemvTcFp8(g) | CudaStep::GemvQuantTcFp8(g) => {
+            role(&CudaStep::GemvFp8(GemvBf16::of(g)))
+        }
         CudaStep::GateUpTcFp8(t) => role(&CudaStep::GemvFp8(GemvBf16::of(t.fold.gate))),
         CudaStep::ExpertGemvTcFp8(g) => role(&CudaStep::ExpertGemv(ExpertGemvSplitBf16::of(g))),
         CudaStep::ExpertGateUpTcFp8(t) => {

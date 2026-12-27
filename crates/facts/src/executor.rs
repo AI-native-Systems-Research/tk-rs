@@ -212,10 +212,14 @@ pub enum TemplateId {
     GateUpTcWide = 4,
     /// The act's quantization (`template::ACT_QUANT`).
     QuantAct = 5,
+    /// [`Self::GemvTc`] of one row whose input is a gate/up pair's bf16 act, quantized by the
+    /// tile itself: each stage's chunk of the row into the activation box, at the scale of the
+    /// pair's partial row maxima.
+    GemvQuantTc = 6,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
-pub const STEP_BYTES: usize = 176;
+pub const STEP_BYTES: usize = 192;
 
 /// The stages of a lane's ring: one sequence of loads over every template the lane plays (its
 /// semaphores' phases), so every ring template takes them.
@@ -247,8 +251,10 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// `t / block_tiles`), the K steps and the K tail (`[tail_from, tail_to)` of the last step's
 /// columns, empty when `k` is a multiple of 128 bytes), the rows `m` and the gate/up's act code
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
-/// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows), unread by a GEMV. Every address a device address; every map 64-aligned global memory the runtime encoded at
-/// load.
+/// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows). A
+/// [`TemplateId::GemvQuantTc`] reads its pair's: `parts` of them, and its input row as the pair's
+/// bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
+/// 64-aligned global memory the runtime encoded at load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcArgs {
@@ -270,7 +276,10 @@ pub struct GemvTcArgs {
     pub out: [u64; GEMV_TC_MEMBERS],
     pub residual: [u64; GEMV_TC_MEMBERS],
     pub n: [u32; GEMV_TC_MEMBERS],
-    pub _pad2: u32,
+    pub parts: u32,
+    pub x_bf16: u64,
+    pub k: u32,
+    pub _pad: u32,
 }
 
 impl GemvTcArgs {
@@ -299,7 +308,7 @@ pub struct QuantActArgs {
     pub q: u64,
     pub scale: u64,
     pub amax: u64,
-    pub _pad: [u64; 15],
+    pub _pad: [u64; 17],
 }
 
 const _: () = assert!(
@@ -359,7 +368,7 @@ mod tests {
         assert_eq!(THREADS, 384);
         assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
         assert_eq!(core::mem::size_of::<Op>(), 32);
-        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 176);
+        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 192);
     }
 
     #[test]

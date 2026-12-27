@@ -9,6 +9,7 @@ use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::deadlock::{
     Blocked, Deadlock, check, check_with, template_stages,
 };
@@ -60,7 +61,8 @@ fn the_passes_programs_are_accepted() {
 #[test]
 fn the_mlp_programs_are_accepted_at_every_box() {
     // gate/up → act quantization → down: the pair and the down over B8's box to 32 rows and the
-    // wide box past them, the quantization with no ring between them on the same lanes.
+    // wide box past them, the quantization with no ring between them on the same lanes; and at
+    // one row the pair → the down that quantizes its input.
     use scratchy_target_cuda::step::{
         GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemvSplit,
     };
@@ -93,12 +95,16 @@ fn the_mlp_programs_are_accepted_at_every_box() {
             k: 17_408,
             residual: None,
         });
-        let mlp = mega(&[
+        let steps = [
             CudaStep::GateUpTcFp8(t),
             CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
             down,
-        ]);
-        assert_eq!(check(&mlp), Ok(()), "m={m}");
+        ];
+        assert_eq!(check(&mega(&steps)), Ok(()), "m={m}");
+        // The one-row down with the quantization folded in: the pair, then the down.
+        let (folded, _) = fold_act_quants(steps.to_vec(), vec![0, 1, 2]);
+        assert_eq!(folded.len(), 3 - usize::from(m == 1), "m={m}");
+        assert_eq!(check(&mega(&folded)), Ok(()), "m={m}: folded");
     }
 }
 

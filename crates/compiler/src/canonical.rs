@@ -41,8 +41,9 @@ use scratchy_target_cuda::step::{
     EXPERT_GATE_UP_FP8_INTER_MULTIPLE, EXPERT_GATE_UP_FP8_K_MULTIPLE, ExpertActQuantFp8,
     ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
     ExpertGemvSplitBf16, ExpertProjection, GDN_SEQUENCE_BYTES, GateUpKernel, GateUpTcFp8, GatedOp,
-    GdnPrefillBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8, RmsNormBf16,
-    RmsNormQuantFp8, RopeLanes, gdn_scratch, gemv_tc_takes, norm_row_takes, quant_chain,
+    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8,
+    RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes,
+    norm_row_takes, quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, GreedyArgmax, KvClass, MoeSortTape,
@@ -1933,6 +1934,7 @@ fn quantize_fp8_inputs(
     }
     let (out, out_levels) = fold_norm_quants(out, out_levels);
     quant_chain(&out).map_err(CanonicalRefusal::QuantChain)?;
+    let (out, out_levels) = fold_act_quants(out, out_levels);
     let end = match most {
         [0, 0] => total,
         [_, b] => (slots[1].0.checked_add(align(b)?)).ok_or_else(too_large)?,
@@ -2082,6 +2084,60 @@ fn fold_norm_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>, V
         *out.last_mut().expect("a fold follows its norm") = fused;
     }
     (out, out_levels)
+}
+
+/// A tensor-core GEMV right after the act quantization it reads, the quantization right after
+/// its gate/up pair, with the quantization folded into the GEMV ([`act_quant_fold_takes`],
+/// [`CudaStep::GemvQuantTcFp8`]): the GEMV reads the pair's bf16 act and quantizes it itself, one
+/// step fewer. Matched on the three steps' operands alone: the quantization's `x` is the pair's
+/// act and its rows and columns the pair's (`GateUpTcFp8::act_quant`), the GEMV's input is the
+/// quantization's `q` at its rows and columns, and no other step reads the quantization (the
+/// slot's next write, or the tape's end, comes before any other reader). Every other step is as it
+/// was. Runs after [`quant_chain`] has held the chain the fold leaves out.
+pub fn fold_act_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>, Vec<u32>) {
+    let mut out: Vec<CudaStep> = Vec::with_capacity(steps.len());
+    let mut out_levels = Vec::with_capacity(levels.len());
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some(g) = act_quant_fold(&steps, i) {
+            // The pair, then the GEMV at the quantization's level (its earliest reader's).
+            out.push(steps[i]);
+            out_levels.push(levels[i]);
+            out.push(CudaStep::GemvQuantTcFp8(g));
+            out_levels.push(levels[i + 1]);
+            i += 3;
+            continue;
+        }
+        out.push(steps[i]);
+        out_levels.push(levels[i]);
+        i += 1;
+    }
+    (out, out_levels)
+}
+
+/// The folded GEMV of the gate/up pair at `steps[i]`, its quantization and its GEMV after it, when
+/// [`fold_act_quants`] folds them.
+fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<GemmBf16> {
+    let (
+        Some(&CudaStep::GateUpTcFp8(t)),
+        Some(&CudaStep::ActQuantFp8(q)),
+        Some(&CudaStep::GemvTcFp8(g)),
+    ) = (steps.get(i), steps.get(i + 1), steps.get(i + 2))
+    else {
+        return None;
+    };
+    let reads_q = |s: &CudaStep| s.quantized_input().is_some_and(|(a, _, _)| a == q.q);
+    let rewrites_q = |s: &CudaStep| s.quant_write().is_some_and(|w| w.q == q.q);
+    let later = &steps[i + 3..];
+    let other_reader = match later.iter().position(rewrites_q) {
+        Some(end) => later[..end].iter().any(reads_q),
+        None => later.iter().any(reads_q),
+    };
+    let folds = t.act_quant(q.q) == q
+        && (g.a, g.m, g.k) == (q.q, q.rows, q.cols)
+        && act_quant_fold_takes(g.m)
+        && !other_reader;
+    folds.then_some(GemmBf16 { a: q.x, ..g })
 }
 
 /// The KV pool of one canonical: its layers, ascending, its geometry (class 0's), and each

@@ -234,6 +234,12 @@ pub enum CudaStep {
     /// (`program::Template::QuantAct`): `quant_rows_fp8` of its `x` (the gate/up's `out`) bit for
     /// bit, at `q`, the quant scratch's second slot, which the down reads.
     ActQuantFp8(QuantRowsFp8),
+    /// [`Self::GemvTcFp8`] of one row with the [`Self::ActQuantFp8`] of its input folded in
+    /// ([`act_quant_fold_takes`]), a megakernel step (`program::Template::GemvQuantTc`): `a` is its
+    /// gate/up pair's bf16 act, which each tile quantizes as `quant_rows_fp8` does, at the scale of
+    /// the pair's row maxima, into its activation box. The same bits as the quantization and the
+    /// GEMV, one step and one cross-SM wait fewer.
+    GemvQuantTcFp8(GemmBf16),
     /// [`Self::ExpertGemv`] over an fp8 bank on the tensor cores (B8's expert form): `a` the
     /// quant scratch's rows, as [`Self::GemvTcFp8`]'s.
     ExpertGemvTcFp8(ExpertGemvBf16),
@@ -284,6 +290,14 @@ impl AddRmsNormQuantFp8 {
         }
         .quant_write()
     }
+}
+
+/// Whether a tensor-core GEMV reading a gate/up pair's act quantization of `rows` rows takes it
+/// folded in ([`CudaStep::GemvQuantTcFp8`]): one row. Each tile quantizes its K step's two columns
+/// a thread each stage and the row's scale once a play; at `rows` rows each is `rows` times that,
+/// and every tile of the GEMV reads the whole act again.
+pub const fn act_quant_fold_takes(rows: u32) -> bool {
+    rows == 1
 }
 
 /// Whether a norm, add-norm or norm-add of `rows` × `cols` plays the one-row norm (FP8 S8 N3):
@@ -2208,6 +2222,7 @@ impl CudaStep {
             | Self::GemvGroupTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
+            | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
@@ -2273,6 +2288,7 @@ impl CudaStep {
             | Self::GemvGroupTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
+            | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
@@ -2293,6 +2309,7 @@ impl CudaStep {
             Self::GemvTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
+            | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::QuantRowsFp8(_)
@@ -2807,6 +2824,17 @@ impl CudaStep {
                     kv: None,
                     gdn: None,
                     in_place: false,
+                })
+            }
+            // The GEMV's, its input the bf16 act it quantizes.
+            Self::GemvQuantTcFp8(g) => {
+                let (Some(e), Some(ab)) = (Self::GemvTcFp8(g).extents(), bf16_bytes(g.m, g.k))
+                else {
+                    return None;
+                };
+                Some(StepExtents {
+                    reads: [Some(span(g.a, ab)), e.reads[1], None, None],
+                    ..e
                 })
             }
             // The quantized rows and the gate's weight; the activation (the up's weight is its
@@ -3623,7 +3651,8 @@ impl CudaStep {
                 gemm: GemmBf16 { b, .. },
                 ..
             })
-            | Self::GemvTcFp8(GemmBf16 { b, .. }) => Some(b),
+            | Self::GemvTcFp8(GemmBf16 { b, .. })
+            | Self::GemvQuantTcFp8(GemmBf16 { b, .. }) => Some(b),
             Self::RmsNorm(RmsNormBf16 { gain, .. })
             | Self::RouterNorm(RmsNormBf16 { gain, .. })
             | Self::AddRmsNorm(AddRmsNormBf16 {

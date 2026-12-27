@@ -50,6 +50,9 @@ pub enum Template {
     GateUpTcWide,
     /// The act's quantization (`template::ACT_QUANT`): a tile is 2,048 columns of one row.
     QuantAct,
+    /// [`Self::GemvTc`] of one row whose tile quantizes its input, a gate/up pair's act, into its
+    /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight alone.
+    GemvQuantTc,
 }
 
 impl Template {
@@ -75,7 +78,7 @@ impl Template {
     /// The GEMV shape a ring template's tile plays; `None` for the quantization.
     pub const fn shape(self) -> Option<&'static GemvTcShape> {
         match self {
-            Self::GemvTc | Self::GateUpTc => Some(&B8),
+            Self::GemvTc | Self::GateUpTc | Self::GemvQuantTc => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::QuantAct => None,
         }
@@ -85,8 +88,13 @@ impl Template {
     pub const fn tile_ops(self) -> TileOps {
         match self {
             // A ring stage per K step: its TMA load, then the WGMMA over it; then the epilogue (the
-            // scales, the residual or the act) and the store of the tile's outputs.
-            Self::GemvTc | Self::GemvTcWide | Self::GateUpTc | Self::GateUpTcWide => TileOps {
+            // scales, the residual or the act) and the store of the tile's outputs. A folded
+            // quantization's stage writes its activation box on the WGMMA's warps.
+            Self::GemvTc
+            | Self::GemvTcWide
+            | Self::GateUpTc
+            | Self::GateUpTcWide
+            | Self::GemvQuantTc => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
@@ -102,7 +110,7 @@ impl Template {
     /// executor's warp roles and shared memory where it is declared).
     pub const fn lanes(self) -> Lanes {
         match self {
-            Self::GemvTc => B8_LANES,
+            Self::GemvTc | Self::GemvQuantTc => B8_LANES,
             Self::GemvTcWide => B8_WIDE_LANES,
             Self::GateUpTc | Self::GateUpTcWide => GATE_UP_LANES,
             Self::QuantAct => ACT_QUANT_LANES,
@@ -152,6 +160,7 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             let g = t.fold.gate;
             Some(ring(Template::gate_up(g.m), B8.pair_tiles(g.n), g.m, g.k))
         }
+        CudaStep::GemvQuantTcFp8(g) => Some(ring(Template::GemvQuantTc, B8.tiles(g.n), g.m, g.k)),
         CudaStep::ActQuantFp8(q) => Some(Ported {
             template: Template::QuantAct,
             tiles: ACT_QUANT.tiles(q.rows, q.cols),

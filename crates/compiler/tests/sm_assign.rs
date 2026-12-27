@@ -10,6 +10,7 @@ use scratchy_target_cuda::step::{
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
+use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::sm_assign::{
     BuiltMega, BuiltSegment, Ported, ProgramError, program, sm_run, template_of,
 };
@@ -433,5 +434,150 @@ fn the_levels_are_one_per_step() {
             steps: 1,
             levels: 0
         })
+    );
+}
+
+/// The MLP's down of `m` rows reading the quantization at MLP slot 2, writing slot 3.
+fn mlp_down(m: u32) -> GemmBf16 {
+    GemmBf16 {
+        a: ArenaOffset(2 * MLP_SLOT),
+        b: WeightIx(2),
+        c: ArenaOffset(3 * MLP_SLOT),
+        m,
+        n: 5120,
+        k: 17_408,
+        residual: None,
+    }
+}
+
+/// The MLP at `m` rows as `quantize_fp8_inputs` emits it: the pair, its act's quantization into
+/// MLP slot 2, the down.
+fn mlp(m: u32) -> [CudaStep; 3] {
+    let t = gate_up(m, 17_408, 5120);
+    [
+        CudaStep::GateUpTcFp8(t),
+        CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+        CudaStep::GemvTcFp8(mlp_down(m)),
+    ]
+}
+
+fn fold(steps: &[CudaStep]) -> Vec<CudaStep> {
+    fold_act_quants(steps.to_vec(), flat(steps)).0
+}
+
+#[test]
+fn a_one_row_down_takes_its_act_quantization_folded_in() {
+    // The match: the pair, then the down reading the pair's bf16 act, at the quantization's level.
+    let steps = mlp(1);
+    let (folded, levels) = fold_act_quants(steps.to_vec(), vec![0, 1, 2]);
+    let want = CudaStep::GemvQuantTcFp8(GemmBf16 {
+        a: ArenaOffset(MLP_SLOT),
+        ..mlp_down(1)
+    });
+    assert_eq!(folded, [steps[0], want]);
+    assert_eq!(levels, [0, 1]);
+    // Every other step is as it was, before and after.
+    let around = [norm(9, 10), steps[0], steps[1], steps[2], norm(10, 11)];
+    assert_eq!(fold(&around), [around[0], steps[0], want, around[4]]);
+}
+
+#[test]
+fn an_act_quantization_is_not_folded_into_a_down_it_does_not_match() {
+    // Near-misses, each left as it was: more than one row (`act_quant_fold_takes`); a down of
+    // other columns, of other rows or another input; a step between the pair and the
+    // quantization or between the quantization and the down; a quantization of another act;
+    // another reader of the quantization after the down, before the slot's next write; a
+    // CUDA-core GEMV as the down.
+    let unchanged = |steps: &[CudaStep], what: &str| assert_eq!(fold(steps), steps, "{what}");
+    for m in [8, 16, 32, 64] {
+        unchanged(&mlp(m), &format!("m={m}"));
+    }
+    let [pair, quant, down] = mlp(1);
+    let CudaStep::GemvTcFp8(d) = down else {
+        unreachable!()
+    };
+    let with = |g: GemmBf16| [pair, quant, CudaStep::GemvTcFp8(g)];
+    unchanged(&with(GemmBf16 { k: 8192, ..d }), "other columns");
+    unchanged(&with(GemmBf16 { m: 2, ..d }), "other rows");
+    unchanged(
+        &with(GemmBf16 {
+            a: ArenaOffset(4 * MLP_SLOT),
+            ..d
+        }),
+        "another input",
+    );
+    unchanged(&[pair, norm(9, 10), quant, down], "a step after the pair");
+    unchanged(&[pair, quant, norm(9, 10), down], "a step before the down");
+    let CudaStep::ActQuantFp8(q) = quant else {
+        unreachable!()
+    };
+    let other_act = CudaStep::ActQuantFp8(QuantRowsFp8 {
+        x: ArenaOffset(4 * MLP_SLOT),
+        ..q
+    });
+    unchanged(&[pair, other_act, down], "a quantization of another act");
+    let again = CudaStep::GemvTcFp8(GemmBf16 {
+        c: ArenaOffset(5 * MLP_SLOT),
+        ..d
+    });
+    unchanged(&[pair, quant, down, again], "a second reader");
+    // A reader past the slot's next write reads that write's rows: the fold still fires.
+    let next = mlp(1);
+    let folded = fold(&[pair, quant, down, next[0], next[1], next[2]]);
+    assert_eq!(folded.len(), 4, "each MLP folds: {folded:?}");
+    let cuda_core = CudaStep::GemvFp8(scratchy_target_cuda::step::GemvBf16::of(d));
+    unchanged(&[pair, quant, cuda_core], "a CUDA-core down");
+}
+
+#[test]
+fn the_folded_mlp_is_one_segment_its_down_waiting_on_the_pair() {
+    let folded = fold(&mlp(1));
+    let segments = program(&folded, &flat(&folded)).unwrap();
+    let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+        panic!("one segment, got {segments:?}")
+    };
+    let p = template_of(&folded[1]).unwrap();
+    assert_eq!(
+        p,
+        Ported {
+            template: Template::GemvQuantTc,
+            tiles: B8.tiles(5120),
+            stages: B8.k_steps(17_408),
+        }
+    );
+    let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+    assert_eq!(waits, [&[][..], &[0]]);
+    assert_eq!(
+        mega.counters[0].arrivals,
+        template_of(&folded[0]).unwrap().tiles,
+        "every pair tile"
+    );
+}
+
+#[test]
+fn a_folded_down_takes_its_pairs_row_maxima_from_its_segment() {
+    // Its scale is the pair's row maxima, as the quantization's: with no pair of its act earlier
+    // in its segment it does not compile.
+    let [pair, down] = fold(&mlp(1))[..] else {
+        panic!("the MLP folds")
+    };
+    assert!(program(&[pair, down], &flat(&[pair, down])).is_ok());
+    let alone = [down];
+    assert_eq!(
+        program(&alone, &flat(&alone)),
+        Err(ProgramError::Unpaired { step: 0 })
+    );
+    let split = [pair, norm(9, 10), down];
+    assert_eq!(
+        program(&split, &flat(&split)),
+        Err(ProgramError::Unpaired { step: 2 })
+    );
+    let CudaStep::GemvQuantTcFp8(d) = down else {
+        unreachable!()
+    };
+    let other_cols = CudaStep::GemvQuantTcFp8(GemmBf16 { k: 8192, ..d });
+    assert_eq!(
+        program(&[pair, other_cols], &flat(&[pair, other_cols])),
+        Err(ProgramError::Unpaired { step: 1 })
     );
 }
