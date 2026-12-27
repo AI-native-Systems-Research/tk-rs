@@ -4202,9 +4202,9 @@ mod tests {
         let steps: &'static [CudaStep] = Box::leak(Box::new([b8, ONE_ROW.steps[0], b8, b8]));
         let at = |step: u32, tiles: u32| MegaStep {
             step,
-            template: Template::GemvTc,
+            template: Template::GemvTcNarrow,
             tiles,
-            stages: Template::GemvTc.stages(512),
+            stages: Template::GemvTcNarrow.stages(512),
             level: step,
             arrives: None,
             waits: &[],

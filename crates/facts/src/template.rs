@@ -8,7 +8,9 @@
 //! The decode GEMVs take `m` activation rows (#69): a WGMMA column is one row, so one activation
 //! box of `act_rows` rows rides one stream of the weight ([`GemvTcShape::blocks`] past it), the
 //! rows past `m` TMA's zero fill: [`B8`]'s box to 32 rows, [`B8_WIDE`]'s past them ([`wide_box`],
-//! the one place a box is picked).
+//! the one place a box is picked). To [`NARROW_ROWS`] rows B8's epilogue takes only the
+//! accumulator columns those rows are ([`narrow_epilogue`]): the code a play runs once is the
+//! code it fetches cold (#69).
 
 use crate::machine::{H100_SXM, H100_WARP_SPEC, MachineFacts, WarpRole, WarpSpecFacts};
 
@@ -85,6 +87,24 @@ pub const B8_WIDE: GemvTcShape = GemvTcShape {
 pub const fn wide_box(m: u32) -> bool {
     m > B8.act_rows
 }
+
+/// The activation rows the narrow epilogue stores: one of WGMMA's 8-column groups (a thread's
+/// accumulator values `(j, k, e)` at `16·j + 8·(k / 2) < NARROW_ROWS`), its other values never
+/// computed past the K loop.
+pub const NARROW_ROWS: u32 = 8;
+
+/// Whether a GEMV of `m` activation rows on [`B8`]'s box takes the narrow epilogue: its rows are
+/// [`NARROW_ROWS`]'s. Every value past them is a column no store reads, so the epilogue drops it
+/// at compile time; in decode the executor's code is cold at every play (other kernels and the
+/// weights' stream evict it), and each value an unrolled epilogue holds is code it fetches.
+pub const fn narrow_epilogue(m: u32) -> bool {
+    m <= NARROW_ROWS
+}
+
+const _: () = assert!(
+    NARROW_ROWS.is_multiple_of(8) && NARROW_ROWS <= B8.act_rows,
+    "the narrow epilogue's rows are whole 8-column groups of B8's box"
+);
 
 const _: () = assert!(
     B8_WIDE.stages == B8.stages && B8_WIDE.stage_bytes() <= B8.rows * B8.k_step,
@@ -329,6 +349,11 @@ mod tests {
         assert_eq!(
             (wide_box(1), wide_box(32), wide_box(33), wide_box(64)),
             (false, false, true, true)
+        );
+        // The narrow epilogue through 8 rows, the full one from 9 (the near-miss).
+        assert_eq!(
+            (narrow_epilogue(1), narrow_epilogue(8), narrow_epilogue(9)),
+            (true, true, false)
         );
         for l in [B8_WIDE_LANES, GATE_UP_LANES, ACT_QUANT_LANES] {
             assert_eq!(l.get(), 2);

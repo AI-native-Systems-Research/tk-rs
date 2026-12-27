@@ -27,6 +27,8 @@
 //!   the column `+ 0`, which is what [`column`] computes), then the same scales and residual.
 //!   Past 32 rows (`Template::GemvTcWide`) the box is 64 rows at half the K step, its stage `s`
 //!   inside B8's stage `s` weight box, so one lane's ring plays both.
+//!   To 8 rows (`Template::GemvTcNarrow`, `GateUpTcNarrow`) the epilogue holds only those rows'
+//!   values: a play runs its epilogue once, from code other kernels evicted (#69).
 //! - **The gate/up pair** (`Template::GateUpTc`) is the same K loop over a weight tile of 32 gate
 //!   rows then the same 32 up rows (four TMA boxes a stage, each half an atom of B8's tile): warps
 //!   0–1 hold the gate's sums, warps 2–3 the up's. The up warps hand their scaled sums through the
@@ -55,8 +57,8 @@ use scratchy_target_cuda_facts::executor::{
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
-    ACT_QUANT, B8, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS, SMEM_ALIGN,
-    named_barrier,
+    ACT_QUANT, B8, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS, NARROW_ROWS,
+    SMEM_ALIGN, named_barrier,
 };
 use scratchy_target_cuda_tiles::convert::{e4m3x2_from_f32x2, e4m3x4_from_f32x4};
 use scratchy_target_cuda_tiles::dtype::Bf16;
@@ -485,8 +487,9 @@ fn gelu_tanh_mul(g: f32, u: f32) -> f32 {
 /// A ring template's consumer for the same tiles: the lane's consumer warpgroup. The K loop is
 /// B8's; then each value the thread holds (`rt_fl<16, N>`'s row `g + 8·(k % 2)`, column
 /// `16·j + 8·(k / 2) + 2·(lane % 4) + e`) is one output: weight row by activation row, the
-/// activation rows past `m` unstored. The near-miss skips its ring release for a tile whose first
-/// weight scale is 0.
+/// activation rows past `m` unstored. `NARROW` (`template::narrow_epilogue`) holds only the values
+/// of the first [`NARROW_ROWS`] activation rows past the K loop, the others dropped at compile
+/// time. The near-miss skips its ring release for a tile whose first weight scale is 0.
 #[inline(always)]
 unsafe fn ring_consume<
     const NEAR: bool,
@@ -496,6 +499,7 @@ unsafe fn ring_consume<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const NARROW: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -534,6 +538,8 @@ unsafe fn ring_consume<
         let half = if PAIR { w % 2 } else { w };
         let wrow = |k: u32| first_row + 16 * half + g + 8 * (k % 2);
         let col = |j: u32, k: u32, e: u32| block * N + 16 * j + 8 * (k / 2) + 2 * q + e;
+        // Whether value `(j, k, ·)` is a column the epilogue takes: a constant once unrolled.
+        let held = |j: u32, k: u32| !NARROW || 16 * j + 8 * (k / 2) < NARROW_ROWS;
         let mut w_s = [0f32; 2];
         let mut a_s = [[[0f32; 2]; 2]; ACC];
         unsafe {
@@ -549,7 +555,7 @@ unsafe fn ring_consume<
                 unroll!(2, |kk| {
                     unroll!(2, |e| {
                         let c = col(j as u32, 2 * kk, e);
-                        if c < rows {
+                        if held(j as u32, 2 * kk) && c < rows {
                             a_s[j][kk as usize][e as usize] = if FOLD {
                                 fold_scale
                             } else {
@@ -572,7 +578,7 @@ unsafe fn ring_consume<
                 unroll!(4, |k| {
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
-                        if c < rows {
+                        if held(j as u32, k) && c < rows {
                             let at = c as usize * n as usize + wrow(k) as usize;
                             r[j][k as usize][e as usize] =
                                 fmath::from_bf16(unsafe { *residual.add(at) }.0);
@@ -662,7 +668,9 @@ unsafe fn ring_consume<
                 unroll!(ACC, |j| {
                     unroll!(4, |k| {
                         unroll!(2, |e| {
-                            unsafe { f32::sts(slot(j, k, e), scaled(j, k, e)) };
+                            if held(j as u32, k) {
+                                unsafe { f32::sts(slot(j, k, e), scaled(j, k, e)) };
+                            }
                         });
                     });
                 });
@@ -677,9 +685,9 @@ unsafe fn ring_consume<
                 unroll!(ACC, |j| {
                     unroll!(4, |k| {
                         unroll!(2, |e| {
-                            let u = unsafe { f32::lds(slot(j, k, e)) };
                             let c = col(j as u32, k, e);
-                            if c < rows {
+                            if held(j as u32, k) && c < rows {
+                                let u = unsafe { f32::lds(slot(j, k, e)) };
                                 let gv = scaled(j, k, e);
                                 let a = if act == ACT_GELU {
                                     gelu_tanh_mul(gv, u)
@@ -702,11 +710,16 @@ unsafe fn ring_consume<
                     unroll!(2, |kk| {
                         unroll!(2, |e| {
                             let mut v = mx[j][kk as usize][e as usize];
-                            unroll!(3, |i| {
-                                v = fmath::max(v, warp::shuffle_xor_f32_sync(u32::MAX, v, 4 << i));
-                            });
+                            if held(j as u32, 2 * kk) {
+                                unroll!(3, |i| {
+                                    v = fmath::max(
+                                        v,
+                                        warp::shuffle_xor_f32_sync(u32::MAX, v, 4 << i),
+                                    );
+                                });
+                            }
                             let c = col(j as u32, 2 * kk, e);
-                            if g == 0 && c < rows {
+                            if g == 0 && held(j as u32, 2 * kk) && c < rows {
                                 unsafe { *amax.add((c * parts + part) as usize) = v };
                             }
                         });
@@ -726,7 +739,7 @@ unsafe fn ring_consume<
                 unroll!(4, |k| {
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
-                        if c < rows {
+                        if held(j as u32, k) && c < rows {
                             let at = c as usize * n as usize + wrow(k) as usize;
                             let mut v = scaled(j, k, e);
                             if add != 0 {
@@ -891,6 +904,7 @@ unsafe fn ring_play<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const NARROW: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -901,7 +915,7 @@ unsafe fn ring_play<
         if ROLE == PRODUCER {
             ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
         } else {
-            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD>(l, args, tiles);
+            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
         }
     }
 }
@@ -971,35 +985,49 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 let tiles = (b, n, ring_base);
                 let template = (*args).template;
                 if template == TemplateId::GemvTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if template == TemplateId::GemvTcNarrow as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if template == TemplateId::GateUpTcNarrow as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvQuantTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true>(
                         l,
                         args,
                         tiles,

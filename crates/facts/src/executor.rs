@@ -214,8 +214,12 @@ pub enum TemplateId {
     QuantAct = 5,
     /// [`Self::GemvTc`] of one row whose input is a gate/up pair's bf16 act, quantized by the
     /// tile itself: each stage's chunk of the row, loaded beside its weight, into the activation
-    /// box, at the scale of the pair's partial row maxima.
+    /// box, at the scale of the pair's partial row maxima. Its epilogue is the narrow one.
     GemvQuantTc = 6,
+    /// [`Self::GemvTc`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
+    GemvTcNarrow = 7,
+    /// [`Self::GateUpTc`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
+    GateUpTcNarrow = 8,
 }
 
 /// The bytes of one step's operands: every template's record is this size.

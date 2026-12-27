@@ -373,7 +373,7 @@ impl StepArgs {
         };
         match (template, *step) {
             (
-                Template::GemvTc | Template::GemvTcWide,
+                Template::GemvTc | Template::GemvTcNarrow | Template::GemvTcWide,
                 CudaStep::GemvTcFp8(GemmBf16 {
                     a,
                     b,
@@ -384,11 +384,17 @@ impl StepArgs {
                     residual,
                 }),
             ) => gemv(template, a, (m, k), [member(b, c, n), None, None], residual),
-            (Template::GemvTc | Template::GemvTcWide, CudaStep::GemvGroupTcFp8(g)) => {
+            (
+                Template::GemvTc | Template::GemvTcNarrow | Template::GemvTcWide,
+                CudaStep::GemvGroupTcFp8(g),
+            ) => {
                 let members = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
                 gemv(template, g.a, (g.m, g.k), members, None)
             }
-            (Template::GateUpTc | Template::GateUpTcWide, CudaStep::GateUpTcFp8(t)) => {
+            (
+                Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcWide,
+                CudaStep::GateUpTcFp8(t),
+            ) => {
                 let (gate, up) = (t.fold.gate, t.fold.up);
                 let members = [
                     member(gate.b, t.fold.out, gate.n),
@@ -495,7 +501,10 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
 
 impl Gemv {
     fn pair(&self) -> bool {
-        matches!(self.template, Template::GateUpTc | Template::GateUpTcWide)
+        matches!(
+            self.template,
+            Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcWide
+        )
     }
 
     /// Whether it quantizes its input, its pair's bf16 act, itself: no activation map.
@@ -522,9 +531,11 @@ impl Gemv {
     /// The activation box its map is encoded by, and a member's weight box.
     fn boxes(&self) -> (TileBox, TileBox) {
         match self.template {
-            Template::GemvTc | Template::GemvQuantTc => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
+            Template::GemvTc | Template::GemvTcNarrow | Template::GemvQuantTc => {
+                (GEMV_TC_ACT, GEMV_TC_WEIGHT)
+            }
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
-            Template::GateUpTc => (GEMV_TC_ACT, GATE_UP_WEIGHT),
+            Template::GateUpTc | Template::GateUpTcNarrow => (GEMV_TC_ACT, GATE_UP_WEIGHT),
             _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
         }
     }
@@ -532,8 +543,10 @@ impl Gemv {
     fn id(&self) -> TemplateId {
         match self.template {
             Template::GemvTc => TemplateId::GemvTc,
+            Template::GemvTcNarrow => TemplateId::GemvTcNarrow,
             Template::GemvTcWide => TemplateId::GemvTcWide,
             Template::GateUpTc => TemplateId::GateUpTc,
+            Template::GateUpTcNarrow => TemplateId::GateUpTcNarrow,
             Template::GemvQuantTc => TemplateId::GemvQuantTc,
             _ => TemplateId::GateUpTcWide,
         }

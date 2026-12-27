@@ -26,9 +26,10 @@ use serde::Serialize;
 use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
+use crate::step::act_quant_fold_takes;
 use crate::template::{
     ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvTcShape,
-    Lanes, wide_box,
+    Lanes, narrow_epilogue, wide_box,
 };
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -41,27 +42,46 @@ pub enum Template {
     /// B8 (`template::B8`): a tile is 64 output rows of one member over the whole K, against one
     /// block of 32 activation rows.
     GemvTc,
+    /// [`Self::GemvTc`] of at most `template::NARROW_ROWS` rows: its epilogue only theirs
+    /// (`template::narrow_epilogue`).
+    GemvTcNarrow,
     /// [`Self::GemvTc`] over `template::B8_WIDE`'s 64-row block.
     GemvTcWide,
     /// The gate/up pair over B8's block: a tile is 32 output columns, the gate's and the up's same
     /// rows over the whole K, then their act.
     GateUpTc,
+    /// [`Self::GateUpTc`] of at most `template::NARROW_ROWS` rows, as [`Self::GemvTcNarrow`].
+    GateUpTcNarrow,
     /// [`Self::GateUpTc`] over `template::B8_WIDE`'s block.
     GateUpTcWide,
     /// The act's quantization (`template::ACT_QUANT`): a tile is 2,048 columns of one row.
     QuantAct,
     /// [`Self::GemvTc`] of one row whose tile quantizes its input, a gate/up pair's act, into its
     /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight and the
-    /// stage's bf16 chunk of the act.
+    /// stage's bf16 chunk of the act. Its one row takes the narrow epilogue.
     GemvQuantTc,
 }
 
+const _: () = {
+    let mut m = 1;
+    while m <= B8_WIDE.act_rows {
+        assert!(
+            !act_quant_fold_takes(m) || narrow_epilogue(m),
+            "a folded quantization's rows take the narrow epilogue"
+        );
+        m += 1;
+    }
+};
+
 impl Template {
-    /// The GEMV template of a step of `m` activation rows: B8's box, or the wide one past it
+    /// The GEMV template of a step of `m` activation rows: B8's box, its epilogue narrow to
+    /// `template::NARROW_ROWS` rows (`template::narrow_epilogue`), or the wide box past B8's
     /// (`template::wide_box`).
     pub const fn gemv(m: u32) -> Self {
         if wide_box(m) {
             Self::GemvTcWide
+        } else if narrow_epilogue(m) {
+            Self::GemvTcNarrow
         } else {
             Self::GemvTc
         }
@@ -71,6 +91,8 @@ impl Template {
     pub const fn gate_up(m: u32) -> Self {
         if wide_box(m) {
             Self::GateUpTcWide
+        } else if narrow_epilogue(m) {
+            Self::GateUpTcNarrow
         } else {
             Self::GateUpTc
         }
@@ -79,7 +101,11 @@ impl Template {
     /// The GEMV shape a ring template's tile plays; `None` for the quantization.
     pub const fn shape(self) -> Option<&'static GemvTcShape> {
         match self {
-            Self::GemvTc | Self::GateUpTc | Self::GemvQuantTc => Some(&B8),
+            Self::GemvTc
+            | Self::GemvTcNarrow
+            | Self::GateUpTc
+            | Self::GateUpTcNarrow
+            | Self::GemvQuantTc => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::QuantAct => None,
         }
@@ -93,8 +119,10 @@ impl Template {
             // quantization's TMA load brings its stage's chunk of the pair's bf16 act, which the
             // WGMMA's warps quantize into the activation box.
             Self::GemvTc
+            | Self::GemvTcNarrow
             | Self::GemvTcWide
             | Self::GateUpTc
+            | Self::GateUpTcNarrow
             | Self::GateUpTcWide
             | Self::GemvQuantTc => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
@@ -112,9 +140,9 @@ impl Template {
     /// executor's warp roles and shared memory where it is declared).
     pub const fn lanes(self) -> Lanes {
         match self {
-            Self::GemvTc | Self::GemvQuantTc => B8_LANES,
+            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc => B8_LANES,
             Self::GemvTcWide => B8_WIDE_LANES,
-            Self::GateUpTc | Self::GateUpTcWide => GATE_UP_LANES,
+            Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide => GATE_UP_LANES,
             Self::QuantAct => ACT_QUANT_LANES,
         }
     }

@@ -98,7 +98,7 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
     assert_eq!(
         template_of(&gemv(0, 1, 17_408, 5120)),
         Some(Ported {
-            template: Template::GemvTc,
+            template: Template::GemvTcNarrow,
             tiles: B8.tiles(17_408),
             stages: B8.k_steps(5120),
         })
@@ -125,22 +125,24 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
     });
     assert_eq!(
         template_of(&group).map(|p| (p.template, p.tiles, p.stages)),
-        Some((Template::GemvTc, 96 + 16 + 16, 20))
+        Some((Template::GemvTcNarrow, 96 + 16 + 16, 20))
     );
 }
 
 #[test]
 fn a_ring_step_takes_b8s_box_to_32_rows_and_the_wide_box_past_them() {
-    // The match: a block of the box's rows a weight stream, the box by `m` alone.
+    // The match: a block of the box's rows a weight stream, the box by `m` alone; B8's narrow
+    // epilogue through 8 rows, the full one from 9 (the near-miss).
     for (m, template, blocks) in [
-        (1, Template::GemvTc, 1),
-        (8, Template::GemvTc, 1),
+        (1, Template::GemvTcNarrow, 1),
+        (8, Template::GemvTcNarrow, 1),
+        (9, Template::GemvTc, 1),
         (32, Template::GemvTc, 1),
         (33, Template::GemvTcWide, 1),
         (64, Template::GemvTcWide, 1),
         (65, Template::GemvTcWide, 2),
     ] {
-        let shape = if template == Template::GemvTc {
+        let shape = if template != Template::GemvTcWide {
             B8
         } else {
             B8_WIDE
@@ -156,9 +158,14 @@ fn a_ring_step_takes_b8s_box_to_32_rows_and_the_wide_box_past_them() {
         );
     }
     // The pair: 32 output columns a tile, its gate's and up's rows; the same box rule.
-    for (m, template) in [(1, Template::GateUpTc), (32, Template::GateUpTc)]
-        .into_iter()
-        .chain([(33, Template::GateUpTcWide), (64, Template::GateUpTcWide)])
+    for (m, template) in [
+        (1, Template::GateUpTcNarrow),
+        (8, Template::GateUpTcNarrow),
+        (9, Template::GateUpTc),
+        (32, Template::GateUpTc),
+    ]
+    .into_iter()
+    .chain([(33, Template::GateUpTcWide), (64, Template::GateUpTcWide)])
     {
         let p = template_of(&CudaStep::GateUpTcFp8(gate_up(m, 17_408, 5120))).unwrap();
         assert_eq!((p.template, p.tiles), (template, 17_408 / 32), "m={m}");
