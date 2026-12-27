@@ -3,6 +3,7 @@
 //! the barrier class each crossing takes, the ring parity it carries, and the law's near-misses:
 //! each visibility rule broken once, and refused. No toolchain and no GPU.
 
+use scratchy_target_cuda::executor::RING_STAGES;
 use scratchy_target_cuda::machine::{BarrierClass, WarpRole};
 use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
@@ -10,7 +11,7 @@ use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::B8;
 use scratchy_target_cuda_compiler::sm_assign::{BuiltMega, BuiltSegment, program};
 use scratchy_target_cuda_compiler::sync_insert::{
-    SyncError, check, check_with, counter_classes, insert_with,
+    SyncError, check, check_with, counter_classes, insert_with, preload_loads,
 };
 
 /// A fixture's arena slots, by number: 64 KiB apart, wider than any operand here.
@@ -46,6 +47,7 @@ fn tma_stored(_: Template) -> TileOps {
     TileOps {
         per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
         per_tile: &[DeviceOp::Epilogue, DeviceOp::TmaStore],
+        preloads: true,
     }
 }
 
@@ -71,6 +73,12 @@ fn a_reader_of_another_sms_tiles_acquires_on_both_roles_and_fences_its_tma_loads
             counter: gate,
             count: 1,
             class: BarrierClass::GridCounter,
+        },
+        // The down's weight is no step's output: its first stages' boxes before the wait.
+        SyncOp::Preload {
+            entry: 2,
+            ring_base: B8.k_steps(5120),
+            loads: RING_STAGES,
         },
         SyncOp::Wait {
             role: WarpRole::Producer,
@@ -328,4 +336,72 @@ fn a_play_dropped_or_out_of_order_is_refused() {
     let m = chain();
     let cut = without(&m.lanes, 0, |op| matches!(op, SyncOp::Play { .. }));
     assert_eq!(check(&m, &cut), Err(SyncError::Plays { sm: 0, lane: 0 }));
+}
+
+/// B8's ops on a template whose weight is written by a step (no preload).
+fn no_preload(_: Template) -> TileOps {
+    TileOps {
+        preloads: false,
+        ..Template::GemvTc.tile_ops()
+    }
+}
+
+#[test]
+fn a_waiting_play_preloads_its_first_stages_weights_and_every_near_miss_is_refused() {
+    let m = chain();
+    // The match: every down play that waits, and only those, takes one preload of its ring's
+    // first loads, a tile's stages past the ring's capped at the ring (68 → 4, 3 → 3).
+    assert_eq!((preload_loads(68), preload_loads(3)), (RING_STAGES, 3));
+    let preloads = |lanes: &[Vec<Vec<SyncOp>>]| {
+        (lanes.iter().flatten().flatten())
+            .filter(|op| matches!(op, SyncOp::Preload { .. }))
+            .count()
+    };
+    let down_plays = (m.streams.iter().flatten()).filter(|e| e.step == 1).count();
+    assert_eq!(preloads(&m.lanes), down_plays);
+    // A template that does not preload takes none, and a preload of it is refused.
+    let none = insert_with(&m, no_preload).unwrap();
+    assert_eq!(preloads(&none), 0);
+    assert!(matches!(
+        check_with(&m, &m.lanes, no_preload),
+        Err(SyncError::Preload { .. })
+    ));
+    // Near-misses on SM 0 lane 1's preload: one load past the ring, another ring index, another
+    // entry, and moved before the release ahead of it (its next op no longer its play).
+    let at = (m.lanes[0][1].iter())
+        .position(|op| matches!(op, SyncOp::Preload { .. }))
+        .unwrap();
+    let with = |f: &dyn Fn(&mut Vec<SyncOp>)| {
+        let mut lanes = m.lanes.clone();
+        f(&mut lanes[0][1]);
+        check(&m, &lanes)
+    };
+    let set = |op: &mut SyncOp, d: (u32, u32, u32)| {
+        if let SyncOp::Preload {
+            entry,
+            ring_base,
+            loads,
+        } = op
+        {
+            (*entry, *ring_base, *loads) = (*entry + d.0, *ring_base + d.1, *loads + d.2);
+        }
+    };
+    for d in [(0, 0, 1), (0, 1, 0), (1, 0, 0)] {
+        assert_eq!(
+            with(&|ops| set(&mut ops[at], d)),
+            Err(SyncError::Preload {
+                sm: 0,
+                lane: 1,
+                entry: 2 + d.0
+            }),
+            "{d:?}"
+        );
+    }
+    assert!(matches!(
+        with(&|ops| {
+            let p = ops.remove(at);
+            ops.insert(at - 1, p);
+        }),
+        Err(SyncError::Preload { .. })
+    ));
 }

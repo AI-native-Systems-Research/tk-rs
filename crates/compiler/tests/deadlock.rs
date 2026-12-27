@@ -173,6 +173,7 @@ fn holds_the_tile(_: Template) -> TileOps {
     TileOps {
         per_stage: &[DeviceOp::TmaLoad],
         per_tile: &[DeviceOp::Wgmma, DeviceOp::Epilogue, DeviceOp::Store],
+        preloads: false,
     }
 }
 
@@ -264,5 +265,28 @@ fn property_5_a_counter_past_its_compares_lead_is_refused() {
         got.unwrap_err()
             .to_string()
             .starts_with("property 5 (counter wrap)")
+    );
+}
+
+#[test]
+fn a_preload_past_its_ring_is_refused_and_the_inserters_pass() {
+    // The chain's preloads (its downs' first 4 weight boxes before the wait) pass.
+    let m = chain();
+    assert!((m.lanes.iter().flatten().flatten()).any(|op| matches!(op, SyncOp::Preload { .. })));
+    assert_eq!(under(&m, &m.lanes), Ok(()));
+    // Near-miss: one weight box past the ring, into the stage the play's first load still holds.
+    let mut lanes = m.lanes.clone();
+    for op in lanes[0][1].iter_mut() {
+        if let SyncOp::Preload { loads, .. } = op {
+            *loads += 1;
+        }
+    }
+    assert!(
+        matches!(
+            under(&m, &lanes),
+            Err(Deadlock::PhaseAliasing { sm: 0, lane: 1, .. })
+        ),
+        "{:?}",
+        under(&m, &lanes)
     );
 }

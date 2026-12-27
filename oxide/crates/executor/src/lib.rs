@@ -196,6 +196,8 @@ struct Lane {
     /// The generic address of the ring's base (the K tail's zeroing writes through it).
     ring_ptr: *mut u8,
     stalled: u32,
+    /// The shared word holding the CTA's epoch (past the stall flag): read at each grid wait, not
+    /// held in a register across the play.
     epoch: u32,
 }
 
@@ -324,11 +326,19 @@ unsafe fn tile_of<const N: u32, const PAIR: bool>(
     (block, member, local)
 }
 
+/// What a [`ring_issue`] issues of its stage: both boxes and the stage's arrival; the weight
+/// alone, its bytes expected with no arrival (a preload, before the play's waits); or the
+/// activation and the arrival alone (the play of a preloaded stage).
+const ISSUE_ALL: u32 = 0;
+const ISSUE_WEIGHT: u32 = 1;
+const ISSUE_ACT: u32 = 2;
+
 /// One ring stage's loads, issued by the producer's lane 0 at ring stage `st`, K step `j` of a tile
-/// of activation block `block`, index `local` in its member, whose map is `w_map`: the
-/// activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer
-/// quantizes into the box: its columns to `k`), then the weight tile (one box, or the pair's gate
-/// and up halves of each atom).
+/// of activation block `block`, index `local` in its member, whose map is `w_map`, `part` of them
+/// (`ISSUE_*`): the activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which
+/// the consumer quantizes into the box: its columns to `k`), then the weight tile (one box, or the
+/// pair's gate and up halves of each atom). Whatever the split, the stage's phase completes once:
+/// at its one arrival, every byte of both landed.
 #[inline(always)]
 unsafe fn ring_issue<
     const N: u32,
@@ -339,24 +349,29 @@ unsafe fn ring_issue<
 >(
     l: &Lane,
     args: *const GemvTcArgs,
-    st: u32,
-    j: u32,
+    (st, j, part): (u32, u32, u32),
     (block, local, w_map): (u32, u32, u64),
 ) {
     unsafe {
         let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
-        if FOLD {
+        let weight = if part == ISSUE_ALL { W::<C>::BYTES } else { 0 };
+        if part == ISSUE_WEIGHT {
+            tma::expect_tx(arrived, W::<C>::BYTES);
+        } else if FOLD {
             let k = (*args).k;
             let cols = if k - j * C < C { k - j * C } else { C };
-            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols);
+            tma::expect_bytes(arrived, weight + 2 * cols);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
             let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
             tma::load_async_bytes(xs.base + FOLD_STAGING, src, 2 * cols, arrived);
         } else {
-            tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
+            tma::expect_bytes(arrived, weight + X::<N, C>::BYTES);
             let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
             tma::load_async(xs, x, Coord::new(0, 0, block as i32, j as i32), arrived);
+        }
+        if part == ISSUE_ACT {
+            return;
         }
         let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
         if PAIR {
@@ -390,9 +405,29 @@ unsafe fn tile_coords<const N: u32, const PAIR: bool>(
     }
 }
 
+/// Whether the lane's producer may write its ring's load `at`: its stage's earlier load released
+/// (the near-miss's bounded wait, agreed across the warp).
+#[inline(always)]
+unsafe fn ring_refill<const NEAR: bool, const N: u32, const C: u32, const BLOCKS: bool>(
+    l: &Lane,
+    at: u32,
+) -> bool {
+    if at < RING_STAGES {
+        return true;
+    }
+    unsafe {
+        let st = GemvRing::<N, C, BLOCKS>::stage(at);
+        let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
+        let ok = l.wait::<NEAR>(done, GemvRing::<N, C, BLOCKS>::refill_phase(at));
+        agree::<NEAR, PRODUCER>(ok, 0)
+    }
+}
+
 /// A ring template's producer for tiles `first .. first + count` of `args`' step, its ring's loads
-/// from the `ring_base`-th: the lane's producer warp, its lane 0 issuing ([`ring_issue`]).
-/// `issued` is left one past the last load issued.
+/// from the `ring_base`-th: the lane's producer warp, its lane 0 issuing ([`ring_issue`]). Loads
+/// below `split` issue `below` (`ISSUE_*`): a play's preloaded loads their activation alone
+/// (`ISSUE_ACT`); a preload (`program::SyncOp::Preload`, one tile) its loads' weights alone
+/// (`ISSUE_WEIGHT`), stopping at `split`. Every other load issues whole. `issued` is left one past the last load issued.
 ///
 /// The executor reads a tile's coordinates once, so a stage's refill wait is followed by its
 /// issue alone. The near-miss keeps one load index live and derives the rest at the issue: its
@@ -409,17 +444,13 @@ unsafe fn ring_produce<
     l: &Lane,
     args: *const GemvTcArgs,
     (first, count, ring_base): (u32, u32, u32),
+    (split, below): (u32, u32),
     issued: &mut u32,
 ) {
-    let refill = |at: u32| unsafe {
-        if at < RING_STAGES {
-            return true;
-        }
-        let st = GemvRing::<N, C, BLOCKS>::stage(at);
-        let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
-        let ok = l.wait::<NEAR>(done, GemvRing::<N, C, BLOCKS>::refill_phase(at));
-        agree::<NEAR, PRODUCER>(ok, 0)
-    };
+    let part = |at: u32| if at < split { below } else { ISSUE_ALL };
+    // A preloaded stage's refill wait passed at its preload: its release's phase is still the
+    // barrier's last (the next needs this load's arrival), so the wait passes again at once.
+    let refill = |at: u32| unsafe { ring_refill::<NEAR, N, C, BLOCKS>(l, at) };
     if NEAR {
         let end = ring_base + count * unsafe { (*args).k_steps };
         for at in ring_base..end {
@@ -432,7 +463,7 @@ unsafe fn ring_produce<
                     let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
                     let tile = tile_coords::<N, PAIR>(args, first + t);
                     let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, st, j, tile);
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, part(at)), tile);
                 }
             }
             *issued = at + 1;
@@ -444,12 +475,15 @@ unsafe fn ring_produce<
         let tile = unsafe { tile_coords::<N, PAIR>(args, first + t) };
         for j in 0..k_steps {
             let at = ring_base + t * k_steps + j;
+            if below == ISSUE_WEIGHT && at == split {
+                return;
+            }
             if !refill(at) {
                 return;
             }
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, st, j, tile) };
+                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, part(at)), tile) };
             }
             *issued = at + 1;
         }
@@ -893,7 +927,8 @@ unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u3
     }
 }
 
-/// A ring template's side for `ROLE`.
+/// A ring template's side for `ROLE`: a play of `tiles` (`first, count, ring_base`), or the
+/// producer's preload of a tile's first loads, as `split` says ([`ring_produce`]).
 #[inline(always)]
 unsafe fn ring_play<
     const NEAR: bool,
@@ -909,11 +944,12 @@ unsafe fn ring_play<
     l: &Lane,
     args: *const GemvTcArgs,
     tiles: (u32, u32, u32),
+    split: (u32, u32),
     issued: &mut u32,
 ) {
     unsafe {
         if ROLE == PRODUCER {
-            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
+            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, split, issued);
         } else {
             ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
         }
@@ -979,16 +1015,29 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
             let at = OpRing::a(l.ops, s).0 + k * OP_WORDS as u32 * 4;
             let word = |w: u32| i32::lds(at + 4 * w) as u32;
             let (code, role, a, b) = (word(0), word(1), word(2), word(3));
-            if code == OpCode::Play as u32 {
+            // A preload is its producer's alone: its consumer takes it as no op. The near-miss
+            // takes none (a speed hint its hang does not depend on), so its plays issue every
+            // load whole.
+            let preload = code == OpCode::Preload as u32;
+            if code == OpCode::Play as u32 || (!NEAR && preload && role == ROLE) {
                 let (n, ring_base) = (word(4), word(5));
                 let args = steps.add(a as usize);
-                let tiles = (b, n, ring_base);
+                // A preload is one tile's first `n` loads, their weights; a play's first
+                // `word(6)` loads take their activation alone.
+                let (tiles, pre) = if preload {
+                    ((b, 1, ring_base), (ring_base + n, ISSUE_WEIGHT))
+                } else if NEAR {
+                    ((b, n, ring_base), (ring_base, ISSUE_ALL))
+                } else {
+                    ((b, n, ring_base), (ring_base + word(6), ISSUE_ACT))
+                };
                 let template = (*args).template;
                 if template == TemplateId::GemvTc as u32 {
                     ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcNarrow as u32 {
@@ -996,6 +1045,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcWide as u32 {
@@ -1003,6 +1053,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTc as u32 {
@@ -1010,6 +1061,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcNarrow as u32 {
@@ -1017,6 +1069,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcWide as u32 {
@@ -1024,6 +1077,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvQuantTc as u32 {
@@ -1031,6 +1085,7 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                         l,
                         args,
                         tiles,
+                        pre,
                         &mut issued,
                     );
                 } else if template == TemplateId::QuantAct as u32 && ROLE == CONSUMER {
@@ -1040,7 +1095,8 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 if code == OpCode::Wait as u32 {
                     if elected {
                         let counter = GridCounter::new(counters.add(a as usize));
-                        l.grid_wait::<NEAR>(counter, target(l.epoch, b));
+                        let epoch = i32::lds(l.epoch) as u32;
+                        l.grid_wait::<NEAR>(counter, target(epoch, b));
                     }
                     role_sync(barrier);
                 } else if code == OpCode::FenceProxyAsync as u32 {
@@ -1135,7 +1191,7 @@ unsafe fn run<const NEAR: bool>(
         ops: base + LANE_FOOTPRINT.smem * LANES + 2 * CHUNK_BYTES * lane,
         ring_ptr: unsafe { smem.add((LANE_FOOTPRINT.smem * lane) as usize) },
         stalled,
-        epoch,
+        epoch: stalled + 4,
     };
     // Each warp's lane and that lane's program, read before the setup below so the read's latency
     // runs under it: the warp's first op fetch waits on nothing else.
@@ -1163,6 +1219,7 @@ unsafe fn run<const NEAR: bool>(
                 }
             }
             i32::sts(stalled, 0);
+            i32::sts(stalled + 4, epoch as i32);
         }
         thread::sync_threads();
         if w < PRODUCER_WARPS {
@@ -1208,7 +1265,7 @@ pub unsafe fn executor(
     stalls: *mut u32,
 ) {
     static mut BARS: SharedArray<u64, SEMAPHORES, 8> = SharedArray::UNINIT;
-    static mut STALLED: SharedArray<u32, 1, 4> = SharedArray::UNINIT;
+    static mut STALLED: SharedArray<u32, 2, 4> = SharedArray::UNINIT;
     unsafe {
         let shared = (
             cvta_generic_to_shared_u32(&raw const BARS as *const u8),
@@ -1233,7 +1290,7 @@ pub unsafe fn executor_near_miss(
     stalls: *mut u32,
 ) {
     static mut BARS: SharedArray<u64, SEMAPHORES, 8> = SharedArray::UNINIT;
-    static mut STALLED: SharedArray<u32, 1, 4> = SharedArray::UNINIT;
+    static mut STALLED: SharedArray<u32, 2, 4> = SharedArray::UNINIT;
     unsafe {
         let shared = (
             cvta_generic_to_shared_u32(&raw const BARS as *const u8),
