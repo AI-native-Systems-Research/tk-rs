@@ -244,6 +244,57 @@ pub const fn amax_parts(n: u32) -> u32 {
     2 * B8.pair_tiles(n)
 }
 
+/// Where a folded quantization's ring stage lands its loads in its activation box ([`GEMV_TC_ACT`]:
+/// two 128-byte swizzle atoms of B8's activation rows). Each atom's row 0 holds the quantized row
+/// the tile writes, the one WGMMA column a store reads at one row (`step::act_quant_fold_takes`),
+/// so every load lands past it: the stage's bf16 chunk of the row at `chunk` (atom 1's row 1), and
+/// with the play's first stage its pair's partial row maxima ([`amax_parts`]), the first
+/// `parts[0].1` at `parts[0].0` (atom 0's rows 1..), the rest at `parts[1].0` (past the chunk).
+/// Each is a byte offset in the box; each part is an f32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldLanding {
+    pub chunk: u32,
+    pub parts: [(u32, u32); 2],
+}
+
+impl FoldLanding {
+    /// Whether a play's first stage lands `parts` partial row maxima: at most both runs, in whole
+    /// 16-byte bulk copies (four parts each).
+    pub const fn lands(&self, parts: u32) -> bool {
+        parts <= self.parts[0].1 + self.parts[1].1 && parts.is_multiple_of(4)
+    }
+}
+
+pub const FOLD_LANDING: FoldLanding = {
+    let b = GEMV_TC_ACT;
+    let atom = b.rows * b.swizzle_bytes;
+    let chunk = atom + b.swizzle_bytes;
+    let rest = chunk + 2 * b.cols;
+    FoldLanding {
+        chunk,
+        parts: [
+            (b.swizzle_bytes, (atom - b.swizzle_bytes) / 4),
+            (rest, (2 * atom - rest) / 4),
+        ],
+    }
+};
+
+const _: () = {
+    let b = GEMV_TC_ACT;
+    let l = FOLD_LANDING;
+    assert!(
+        b.elem_bytes == 1 && b.cols == B8.k_step && b.cols / b.swizzle_bytes == 2,
+        "a folded stage's activation box is B8's: two atoms of e4m3"
+    );
+    assert!(
+        l.chunk.is_multiple_of(16)
+            && l.parts[0].0.is_multiple_of(16)
+            && l.parts[1].0.is_multiple_of(16)
+            && l.parts[0].1.is_multiple_of(4),
+        "each landing is 16-aligned, and the first run whole bulk copies"
+    );
+};
+
 /// The members a [`GemvTcArgs`] holds: B8's.
 pub const GEMV_TC_MEMBERS: usize = 3;
 
@@ -256,8 +307,8 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// columns, empty when `k` is a multiple of 128 bytes), the rows `m` and the gate/up's act code
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
 /// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows). A
-/// [`TemplateId::GemvQuantTc`] reads its pair's: `parts` of them, and its input row as the pair's
-/// bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
+/// [`TemplateId::GemvQuantTc`] loads its pair's with its play's first stage: `parts` of them, and
+/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
 /// 64-aligned global memory the runtime encoded at load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

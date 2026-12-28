@@ -2,11 +2,12 @@
 //! Stage 4's fixtures (#63): the segment rule, the partition by B8's shape, the assignment's
 //! balance, and the counters, each with its near-misses. No toolchain and no GPU.
 
+use scratchy_target_cuda::executor::{FOLD_LANDING, amax_parts};
 use scratchy_target_cuda::machine::WarpRole;
 use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, SyncOp, Template};
 use scratchy_target_cuda::step::{
     CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16,
+    GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16, act_quant_fold_takes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
@@ -587,4 +588,42 @@ fn a_folded_down_takes_its_pairs_row_maxima_from_its_segment() {
         program(&[pair, other_cols], &flat(&[pair, other_cols])),
         Err(ProgramError::Unpaired { step: 1 })
     );
+}
+
+#[test]
+fn a_folded_down_lands_its_pairs_row_maxima_with_its_first_stage() {
+    // The fold's shape predicate: one row, and the pair's partial row maxima (two a pair tile)
+    // whole 16-byte copies that fit the first stage's activation box past its quantized row.
+    assert!(FOLD_LANDING.lands(amax_parts(17_408)) && act_quant_fold_takes(1, 17_408));
+    let most = FOLD_LANDING.parts[0].1 + FOLD_LANDING.parts[1].1;
+    assert_eq!(most, (2 * 31 * 128 - 2 * B8.k_step) / 4);
+    // The widest pair that lands, and the next pair tiles past it: too many parts.
+    let widest = most / 4 * 4 / 2 * 32;
+    assert!(act_quant_fold_takes(1, widest));
+    assert!(!act_quant_fold_takes(1, widest + 64));
+    // A pair of an odd tile count: its parts are not whole 16-byte copies.
+    assert!(!act_quant_fold_takes(1, 32 * 3));
+    assert!(!act_quant_fold_takes(2, 17_408), "more than one row");
+    // A folded down at a shape the fold does not take does not compile.
+    let wide = gate_up(1, widest + 64, 5120);
+    let pair = CudaStep::GateUpTcFp8(wide);
+    let down = CudaStep::GemvQuantTcFp8(GemmBf16 {
+        a: ArenaOffset(MLP_SLOT),
+        k: widest + 64,
+        ..mlp_down(1)
+    });
+    assert_eq!(
+        program(&[pair, down], &flat(&[pair, down])),
+        Err(ProgramError::Unfoldable { step: 1 })
+    );
+    // Nor does the fold make one.
+    let unfolded = [
+        pair,
+        CudaStep::ActQuantFp8(wide.act_quant(ArenaOffset(2 * MLP_SLOT))),
+        CudaStep::GemvTcFp8(GemmBf16 {
+            k: widest + 64,
+            ..mlp_down(1)
+        }),
+    ];
+    assert_eq!(fold(&unfolded), unfolded);
 }

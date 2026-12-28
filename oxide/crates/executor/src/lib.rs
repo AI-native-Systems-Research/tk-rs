@@ -50,10 +50,10 @@ use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
 
 use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
-    ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_WEIGHT,
-    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, MAP_BYTES,
-    OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM, STEP_BYTES,
-    THREADS, TemplateId, amax_parts, lane_slot, target,
+    ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_TC_ACT,
+    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES,
+    MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
+    STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
@@ -98,15 +98,6 @@ const B8ACC: usize = (B8N / 16) as usize;
 const WN: u32 = B8_WIDE.act_rows;
 const WC: u32 = B8_WIDE.k_step;
 const WACC: usize = (WN / 16) as usize;
-
-/// Where a folded quantization's stage lands its bf16 chunk of the row, in the stage's activation
-/// box: rows 8.. of its first swizzle atom's columns, WGMMA columns no store reads at one row
-/// (`step::act_quant_fold_takes`). The tile writes its quantized row 0 beside it.
-const FOLD_STAGING: u32 = 8 * X::<B8N, B8C>::SWIZZLE_BYTES;
-const _: () = assert!(
-    FOLD_STAGING + 2 * B8C <= X::<B8N, B8C>::ROWS * X::<B8N, B8C>::SWIZZLE_BYTES,
-    "a stage's bf16 chunk lies inside the box's first atom's rows past row 7"
-);
 
 /// The gate/up pair's weight box: half an atom of its weight tile (`executor::GATE_UP_WEIGHT`).
 type P = StFp8e4m3<GATE_UP_ROWS, GATE_UP_BOX_COLS>;
@@ -327,8 +318,9 @@ unsafe fn tile_of<const N: u32, const PAIR: bool>(
 /// One ring stage's loads, issued by the producer's lane 0 at ring stage `st`, K step `j` of a tile
 /// of activation block `block`, index `local` in its member, whose map is `w_map`: the
 /// activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer
-/// quantizes into the box: its columns to `k`), then the weight tile (one box, or the pair's gate
-/// and up halves of each atom).
+/// quantizes into the box: its columns to `k`, and at the play's `first` load the pair's partial
+/// row maxima, `executor::FOLD_LANDING`), then the weight tile (one box, or the pair's gate and up
+/// halves of each atom).
 #[inline(always)]
 unsafe fn ring_issue<
     const N: u32,
@@ -339,8 +331,7 @@ unsafe fn ring_issue<
 >(
     l: &Lane,
     args: *const GemvTcArgs,
-    st: u32,
-    j: u32,
+    (st, j, first): (u32, u32, bool),
     (block, local, w_map): (u32, u32, u64),
 ) {
     unsafe {
@@ -348,10 +339,21 @@ unsafe fn ring_issue<
         if FOLD {
             let k = (*args).k;
             let cols = if k - j * C < C { k - j * C } else { C };
-            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols);
+            let parts = if first { (*args).parts } else { 0 };
+            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols + 4 * parts);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
             let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
-            tma::load_async_bytes(xs.base + FOLD_STAGING, src, 2 * cols, arrived);
+            tma::load_async_bytes(xs.base + FOLD_LANDING.chunk, src, 2 * cols, arrived);
+            let row = (*args).amax as *const f32;
+            let [(at0, run0), (at1, _)] = FOLD_LANDING.parts;
+            let head = if parts < run0 { parts } else { run0 };
+            if head > 0 {
+                tma::load_async_bytes(xs.base + at0, row, 4 * head, arrived);
+            }
+            if parts > head {
+                let rest = row.add(head as usize);
+                tma::load_async_bytes(xs.base + at1, rest, 4 * (parts - head), arrived);
+            }
         } else {
             tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
             let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
@@ -432,7 +434,8 @@ unsafe fn ring_produce<
                     let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
                     let tile = tile_coords::<N, PAIR>(args, first + t);
                     let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, st, j, tile);
+                    let first = at == ring_base;
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile);
                 }
             }
             *issued = at + 1;
@@ -449,7 +452,8 @@ unsafe fn ring_produce<
             }
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, st, j, tile) };
+                let first = at == ring_base;
+                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile) };
             }
             *issued = at + 1;
         }
@@ -512,14 +516,8 @@ unsafe fn ring_consume<
     let w = Warpgroup::warpid();
     let (g, q) = (laneid() / 4, laneid() % 4);
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
-    // A folded quantization's row scale, once a play: its pair's partial row maxima's max (exact
-    // in any order), as `quant_consume` makes it. Every thread reads the exchange before its
-    // first stage's barrier, so the exchange is free again past it.
-    let fold_scale = if FOLD && count > 0 {
-        unsafe { fold_scale(l, args, barrier) }
-    } else {
-        0.0
-    };
+    // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]).
+    let mut fold_scale = 0.0f32;
     for t in 0..count {
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
         let first_row = if PAIR {
@@ -556,11 +554,9 @@ unsafe fn ring_consume<
                     unroll!(2, |e| {
                         let c = col(j as u32, 2 * kk, e);
                         if held(j as u32, 2 * kk) && c < rows {
-                            a_s[j][kk as usize][e as usize] = if FOLD {
-                                fold_scale
-                            } else {
-                                *a_scale.add(c as usize)
-                            };
+                            if !FOLD {
+                                a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                            }
                         }
                     });
                 });
@@ -601,12 +597,15 @@ unsafe fn ring_consume<
                     return;
                 }
                 if FOLD {
+                    if t == 0 && j == 0 {
+                        fold_scale = fold_scale_of(xs.base, (*args).parts);
+                    }
                     // The stage's activation row 0: its two columns of the landed bf16 chunk,
                     // quantized into the box (0 past `k`). Rows 1.. are WGMMA columns no store
                     // reads (`m` is 1, `act_quant_fold_takes`).
                     let col = j * C + 2 * tid;
                     let v = if col < (*args).k {
-                        i32::lds(xs.base + FOLD_STAGING + 4 * tid) as u32
+                        i32::lds(xs.base + FOLD_LANDING.chunk + 4 * tid) as u32
                     } else {
                         0
                     };
@@ -655,7 +654,11 @@ unsafe fn ring_consume<
         // legacy order of its two scales.
         let scaled = |j: usize, k: u32, e: u32| {
             let v = column(acc.tiles[0][j].data[k as usize].0[e as usize]);
-            let a = a_s[j][(k / 2) as usize][e as usize];
+            let a = if FOLD {
+                fold_scale
+            } else {
+                a_s[j][(k / 2) as usize][e as usize]
+            };
             fmath::mul(fmath::mul(v, w_s[(k % 2) as usize]), a)
         };
         if PAIR {
@@ -754,41 +757,31 @@ unsafe fn ring_consume<
     }
 }
 
-/// A folded quantization's row scale: the max of the row's `parts` partial maxima at `amax`, four
-/// in flight a round, the warps' maxima meeting through the lane's exchange; then
+/// A folded quantization's row scale: the max of the row's `parts` partial maxima, which its
+/// play's first stage landed in the box at `xs` (`executor::FOLD_LANDING`), each warp reducing
+/// all of them itself (a max, exact in any order), so no warp waits on another; then
 /// `quant_rows_fp8`'s scale of it.
 #[inline(always)]
-unsafe fn fold_scale(l: &Lane, args: *const GemvTcArgs, barrier: u32) -> f32 {
-    let (row, parts) = unsafe { ((*args).amax as *const f32, (*args).parts) };
-    let (tid, w) = (Warpgroup::laneid(), Warpgroup::warpid());
+unsafe fn fold_scale_of(xs: u32, parts: u32) -> f32 {
+    let [(at0, run0), (at1, _)] = FOLD_LANDING.parts;
     let mut amax = 0.0f32;
-    let mut p = tid;
-    while p < parts {
-        let mut a = [0f32; 4];
-        unroll!(4, |u| {
-            let at = p + u * Warpgroup::GROUP_THREADS;
-            if at < parts {
-                a[u as usize] = unsafe { *row.add(at as usize) };
-            }
-        });
-        unroll!(4, |u| {
-            amax = fmath::max(amax, a[u as usize]);
-        });
-        p += 4 * Warpgroup::GROUP_THREADS;
+    let mut i = laneid();
+    while i < parts / 4 {
+        let at = if i < run0 / 4 {
+            at0 + 16 * i
+        } else {
+            at1 + 16 * (i - run0 / 4)
+        };
+        let v = unsafe { float4::lds(xs + at) };
+        amax = fmath::max(
+            amax,
+            fmath::max(fmath::max(v[0], v[1]), fmath::max(v[2], v[3])),
+        );
+        i += WARP;
     }
     unroll!(5, |i| {
         amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> i));
     });
-    let slots = l.exchange();
-    unsafe {
-        if laneid() == 0 {
-            f32::sts(slots + 4 * w, amax);
-        }
-        Warpgroup::sync(barrier);
-        unroll!(4, |i| {
-            amax = fmath::max(amax, f32::lds(slots + 4 * i));
-        });
-    }
     fmath::max(fmath::div_rn(amax, E4M3_MAX), MIN_SCALE)
 }
 

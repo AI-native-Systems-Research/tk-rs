@@ -242,13 +242,14 @@ impl DeviceSegment {
             })
             .collect();
         let maps = steps.iter().map(StepArgs::maps).sum();
-        // Each pair's partial row maxima, its first word in the region: `amax_parts` a row.
+        // Each pair's partial row maxima, its first word in the region: `amax_parts` a row, each
+        // pair's 16-aligned (a folded down's first stage lands them by bulk copy).
         let mut amax_words = 0usize;
         let amax_at: Vec<Option<u64>> = (steps.iter())
             .map(|s| match s {
                 StepArgs::Gemv(g) if g.pair() => {
-                    let at = amax_words as u64;
-                    amax_words += (g.m * amax_parts(g.out_rows())) as usize;
+                    let at = amax_words.next_multiple_of(4) as u64;
+                    amax_words = at as usize + (g.m * amax_parts(g.out_rows())) as usize;
                     Some(at)
                 }
                 _ => None,

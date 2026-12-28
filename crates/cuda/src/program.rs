@@ -66,7 +66,7 @@ const _: () = {
     let mut m = 1;
     while m <= B8_WIDE.act_rows {
         assert!(
-            !act_quant_fold_takes(m) || narrow_epilogue(m),
+            !act_quant_fold_takes(m, B8.rows) || narrow_epilogue(m),
             "a folded quantization's rows take the narrow epilogue"
         );
         m += 1;
@@ -117,7 +117,8 @@ impl Template {
             // A ring stage per K step: its TMA load, then the WGMMA over it; then the epilogue (the
             // scales, the residual or the act) and the store of the tile's outputs. A folded
             // quantization's TMA load brings its stage's chunk of the pair's bf16 act, which the
-            // WGMMA's warps quantize into the activation box.
+            // WGMMA's warps quantize into the activation box; a play's first load also brings its
+            // pair's partial row maxima (`executor::FOLD_LANDING`).
             Self::GemvTc
             | Self::GemvTcNarrow
             | Self::GemvTcWide

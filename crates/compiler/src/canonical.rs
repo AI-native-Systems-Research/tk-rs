@@ -2135,7 +2135,7 @@ fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<GemmBf16> {
     };
     let folds = t.act_quant(q.q) == q
         && (g.a, g.m, g.k) == (q.q, q.rows, q.cols)
-        && act_quant_fold_takes(g.m)
+        && act_quant_fold_takes(g.m, g.k)
         && !other_reader;
     folds.then_some(GemmBf16 { a: q.x, ..g })
 }

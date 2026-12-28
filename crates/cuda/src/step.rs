@@ -8,6 +8,7 @@ use scratchy_ir::model_facts::RopePairing;
 pub use scratchy_subtile::subtile_ir::GainConvention;
 use serde::Serialize;
 
+use crate::executor::{FOLD_LANDING, amax_parts};
 /// The constants the kernels share ([`crate::kernel_consts`]), under the paths they always had.
 pub use crate::kernel_consts::{
     ACT_QUANT_MAX_COLS, ADD_BF16_COLS, ARGMAX_CHUNK, ARGMAX_MAX_VOCAB, ATTN_D512_BF16_HEAD_DIM,
@@ -292,12 +293,13 @@ impl AddRmsNormQuantFp8 {
     }
 }
 
-/// Whether a tensor-core GEMV reading a gate/up pair's act quantization of `rows` rows takes it
-/// folded in ([`CudaStep::GemvQuantTcFp8`]): one row. Each tile quantizes its K step's two columns
-/// a thread each stage and the row's scale once a play; at `rows` rows each is `rows` times that,
-/// and every tile of the GEMV reads the whole act again.
-pub const fn act_quant_fold_takes(rows: u32) -> bool {
-    rows == 1
+/// Whether a tensor-core GEMV reading a gate/up pair's act quantization of `rows` rows of `cols`
+/// takes it folded in ([`CudaStep::GemvQuantTcFp8`]): one row, whose pair's partial row maxima
+/// (`executor::amax_parts`) a play's first ring stage lands (`executor::FOLD_LANDING`). Each tile
+/// quantizes its K step's two columns a thread each stage and the row's scale once a play; at
+/// `rows` rows each is `rows` times that, and every tile of the GEMV reads the whole act again.
+pub const fn act_quant_fold_takes(rows: u32, cols: u32) -> bool {
+    rows == 1 && FOLD_LANDING.lands(amax_parts(cols))
 }
 
 /// Whether a norm, add-norm or norm-add of `rows` × `cols` plays the one-row norm (FP8 S8 N3):
