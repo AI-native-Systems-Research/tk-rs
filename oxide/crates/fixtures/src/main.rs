@@ -19,6 +19,7 @@ mod live_rv;
 mod live_sort;
 mod maps;
 mod masks;
+mod norm_place;
 mod rt;
 mod rv;
 mod sv_gl;
@@ -63,7 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         + live_maps::run(&ctx, &stream, &tier)?
         + live_gemm::run(&ctx, &stream, &tier)?
         + live_sort::run(&ctx, &stream, &tier)?
-        + grid_sync::run(&ctx, &stream)?;
+        + grid_sync::run(&ctx, &stream)?
+        + norm_place::run(&ctx, &stream, &tier)?;
     if failed > 0 {
         println!("FIXTURES_FAIL {failed}");
         std::process::exit(1);
