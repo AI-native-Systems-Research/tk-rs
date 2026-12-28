@@ -460,6 +460,32 @@ unsafe fn ring_produce<
     }
 }
 
+/// One ring stage's WGMMAs over its landed boxes `(ws, xs)`, fenced and the consumer warpgroup
+/// synced first when `fence` (the stage's boxes were written by its warps), then the stage
+/// released on `done` by the thread that `release`s. Out of line, one body a ring shape: every
+/// template of a shape plays the same code, so the stage a play runs first is the code an earlier
+/// play of the segment fetched (#69).
+#[inline(never)]
+unsafe fn ring_mma<const N: u32, const C: u32, const ACC: usize>(
+    mut acc: RtFl<1, ACC>,
+    (ws, xs): (W<C>, X<N, C>),
+    (fence, barrier): (bool, u32),
+    (done, release): (u32, bool),
+) -> RtFl<1, ACC> {
+    unsafe {
+        if fence {
+            mma_fence(&mut acc);
+            Warpgroup::sync(barrier);
+        }
+        mma_abt(&mut acc, ws, xs);
+        mma_async_wait::<0>();
+        if release {
+            sync::arrive::<1>(done);
+        }
+    }
+    acc
+}
+
 /// One accumulator column's value as the legacy launch's `row_sum` makes it: the column plus the
 /// zero fill's columns, `+ 0` (`add.ftz`: a denormal flushes, `-0` becomes `+0`).
 #[inline(always)]
@@ -639,15 +665,10 @@ unsafe fn ring_consume<
                         i += Warpgroup::GROUP_THREADS;
                     }
                 }
-                if FOLD || tail {
-                    mma_fence(&mut acc);
-                    Warpgroup::sync(barrier);
-                }
-                mma_abt(&mut acc, ws, xs);
-                mma_async_wait::<0>();
-                if tid == 0 && !skip {
-                    sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
-                }
+                let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
+                let release = tid == 0 && !skip;
+                acc =
+                    ring_mma::<N, C, ACC>(acc, (ws, xs), (FOLD || tail, barrier), (done, release));
             }
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
