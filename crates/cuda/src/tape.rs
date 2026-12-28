@@ -1811,6 +1811,7 @@ impl CudaTape {
             CudaStep::Gemv(_)
             | CudaStep::GemvFp8(_)
             | CudaStep::GemvTcFp8(_)
+            | CudaStep::GemvQuantTcFp8(_)
             | CudaStep::RmsNormQuantFp8(_)
             | CudaStep::AddRmsNormQuantFp8(_) => self.one_row(step, s),
             // Gemma's router norm writes the scratch's router-norm region, whole.
@@ -1881,6 +1882,7 @@ impl CudaTape {
             | CudaStep::GemvGroupTcFp8(_) => Ok(()),
             // The quant scratch's writer and readers: `quant_region` checks them.
             CudaStep::QuantRowsFp8(_)
+            | CudaStep::ActQuantFp8(_)
             | CudaStep::GemmFp8(_)
             | CudaStep::GemmCol64Fp8(_)
             | CudaStep::GemmNarrowFp8(_)
@@ -2448,7 +2450,8 @@ impl CudaTape {
                 gemm: GemmBf16 { m, .. },
                 ..
             })
-            | CudaStep::GemvTcFp8(GemmBf16 { m, .. }) => m,
+            | CudaStep::GemvTcFp8(GemmBf16 { m, .. })
+            | CudaStep::GemvQuantTcFp8(GemmBf16 { m, .. }) => m,
             CudaStep::AttnDecode(AttnDecodeBf16 {
                 attn: AttnPrefillBf16 { rows, .. },
                 ..
@@ -4199,9 +4202,9 @@ mod tests {
         let steps: &'static [CudaStep] = Box::leak(Box::new([b8, ONE_ROW.steps[0], b8, b8]));
         let at = |step: u32, tiles: u32| MegaStep {
             step,
-            template: Template::GemvTc,
+            template: Template::GemvTcNarrow,
             tiles,
-            stages: Template::GemvTc.stages(512),
+            stages: Template::GemvTcNarrow.stages(512),
             level: step,
             arrives: None,
             waits: &[],

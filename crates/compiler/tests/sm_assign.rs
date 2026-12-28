@@ -2,10 +2,16 @@
 //! Stage 4's fixtures (#63): the segment rule, the partition by B8's shape, the assignment's
 //! balance, and the counters, each with its near-misses. No toolchain and no GPU.
 
-use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, Template};
-use scratchy_target_cuda::step::{CudaStep, GemmBf16, GemmGroupBf16, GroupMember, RmsNormBf16};
+use scratchy_target_cuda::executor::{FOLD_LANDING, amax_parts};
+use scratchy_target_cuda::machine::WarpRole;
+use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, SyncOp, Template};
+use scratchy_target_cuda::step::{
+    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
+    GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16, act_quant_fold_takes,
+};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
+use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::sm_assign::{
     BuiltMega, BuiltSegment, Ported, ProgramError, program, sm_run, template_of,
 };
@@ -25,6 +31,39 @@ fn gemv(a: u64, c: u64, n: u32, k: u32) -> CudaStep {
         k,
         residual: None,
     })
+}
+
+/// [`gemv`] over `m` activation rows.
+fn gemv_m(m: u32, n: u32, k: u32) -> CudaStep {
+    match gemv(0, 1, n, k) {
+        CudaStep::GemvTcFp8(g) => CudaStep::GemvTcFp8(GemmBf16 { m, ..g }),
+        _ => unreachable!(),
+    }
+}
+
+/// The MLP's slots: 4 MiB apart, wider than any of its operands at 64 rows.
+const MLP_SLOT: u64 = 1 << 22;
+
+/// The MLP's gate/up pair of `n` columns over `k`, `m` rows, writing MLP slot 1.
+fn gate_up(m: u32, n: u32, k: u32) -> GateUpTcFp8 {
+    let proj = |b| GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(b),
+        c: ArenaOffset(MLP_SLOT),
+        m,
+        n,
+        k,
+        residual: None,
+    };
+    GateUpTcFp8 {
+        fold: GateUpActBf16 {
+            gate: proj(0),
+            up: proj(1),
+            out: ArenaOffset(MLP_SLOT),
+            kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+            act: GatedOp::Silu,
+        },
+    }
 }
 
 /// A legacy step: a norm.
@@ -60,7 +99,7 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
     assert_eq!(
         template_of(&gemv(0, 1, 17_408, 5120)),
         Some(Ported {
-            template: Template::GemvTc,
+            template: Template::GemvTcNarrow,
             tiles: B8.tiles(17_408),
             stages: B8.k_steps(5120),
         })
@@ -87,7 +126,174 @@ fn b8_steps_are_ported_by_opcode_and_tiled_by_b8s_shape() {
     });
     assert_eq!(
         template_of(&group).map(|p| (p.template, p.tiles, p.stages)),
-        Some((Template::GemvTc, 96 + 16 + 16, 20))
+        Some((Template::GemvTcNarrow, 96 + 16 + 16, 20))
+    );
+}
+
+#[test]
+fn a_ring_step_takes_b8s_box_to_32_rows_and_the_wide_box_past_them() {
+    // The match: a block of the box's rows a weight stream, the box by `m` alone; B8's narrow
+    // epilogue through 8 rows, the full one from 9 (the near-miss).
+    for (m, template, blocks) in [
+        (1, Template::GemvTcNarrow, 1),
+        (8, Template::GemvTcNarrow, 1),
+        (9, Template::GemvTc, 1),
+        (32, Template::GemvTc, 1),
+        (33, Template::GemvTcWide, 1),
+        (64, Template::GemvTcWide, 1),
+        (65, Template::GemvTcWide, 2),
+    ] {
+        let shape = if template != Template::GemvTcWide {
+            B8
+        } else {
+            B8_WIDE
+        };
+        assert_eq!(
+            template_of(&gemv_m(m, 5120, 17_408)),
+            Some(Ported {
+                template,
+                tiles: B8.tiles(5120) * blocks,
+                stages: shape.k_steps(17_408),
+            }),
+            "m={m}"
+        );
+    }
+    // The pair: 32 output columns a tile, its gate's and up's rows; the same box rule.
+    for (m, template) in [
+        (1, Template::GateUpTcNarrow),
+        (8, Template::GateUpTcNarrow),
+        (9, Template::GateUpTc),
+        (32, Template::GateUpTc),
+    ]
+    .into_iter()
+    .chain([(33, Template::GateUpTcWide), (64, Template::GateUpTcWide)])
+    {
+        let p = template_of(&CudaStep::GateUpTcFp8(gate_up(m, 17_408, 5120))).unwrap();
+        assert_eq!((p.template, p.tiles), (template, 17_408 / 32), "m={m}");
+        assert_eq!(p.stages, template.shape().unwrap().k_steps(5120), "m={m}");
+    }
+    // The quantization: one tile a row's 2,048 columns, no ring.
+    let q = gate_up(8, 17_408, 5120).act_quant(ArenaOffset(2 * MLP_SLOT));
+    assert_eq!(
+        template_of(&CudaStep::ActQuantFp8(q)),
+        Some(Ported {
+            template: Template::QuantAct,
+            tiles: 8 * 17_408u32.div_ceil(ACT_QUANT.cols),
+            stages: 0,
+        })
+    );
+}
+
+#[test]
+fn the_quant_rows_step_stays_legacy_and_the_act_quantization_is_ported() {
+    // Near-miss: the same operands as a `QuantRowsFp8` (the input's quantization, another
+    // opcode) has no template.
+    let q = QuantRowsFp8 {
+        x: ArenaOffset(SLOT),
+        q: ArenaOffset(2 * SLOT),
+        rows: 8,
+        cols: 17_408,
+    };
+    assert_eq!(template_of(&CudaStep::QuantRowsFp8(q)), None);
+    assert!(template_of(&CudaStep::ActQuantFp8(q)).is_some());
+}
+
+#[test]
+fn the_mlp_is_one_segment_each_step_waiting_on_the_last() {
+    for m in [1, 8, 16, 32, 64] {
+        let t = gate_up(m, 17_408, 5120);
+        let down = CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(2 * MLP_SLOT),
+            b: WeightIx(2),
+            c: ArenaOffset(3 * MLP_SLOT),
+            m,
+            n: 5120,
+            k: 17_408,
+            residual: None,
+        });
+        let steps = [
+            CudaStep::GateUpTcFp8(t),
+            CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+            down,
+        ];
+        let segments = program(&steps, &flat(&steps)).unwrap();
+        let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+            panic!("m={m}: one segment, got {segments:?}")
+        };
+        let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+        assert_eq!(waits, [&[][..], &[0], &[1]], "m={m}");
+        let pair = template_of(&steps[0]).unwrap().tiles;
+        let quant = template_of(&steps[1]).unwrap().tiles;
+        assert_eq!(mega.counters[0].arrivals, pair, "m={m}: every pair tile");
+        assert_eq!(mega.counters[1].arrivals, quant, "m={m}: every quant tile");
+        // The quantization's tiles load nothing by TMA and run on the consumer warps alone: their
+        // waits are the consumer's, unfenced; the down's producer fences its TMA loads.
+        let ops = mega.lanes.iter().flatten().flatten();
+        let fenced = |role| {
+            ops.clone()
+                .any(|op| matches!(op, SyncOp::FenceProxyAsync { role: r } if *r == role))
+        };
+        let quant_waits = ops.clone().any(|op| {
+            matches!(
+                op,
+                SyncOp::Wait {
+                    counter: 0,
+                    role: WarpRole::Producer,
+                    ..
+                }
+            )
+        });
+        assert!(
+            !quant_waits,
+            "m={m}: no producer waits on the pair for the quantization"
+        );
+        assert!(
+            fenced(WarpRole::Producer),
+            "m={m}: the down's TMA loads are fenced"
+        );
+        assert!(!fenced(WarpRole::Consumer), "m={m}: no consumer fences");
+    }
+}
+
+#[test]
+fn an_act_quantization_takes_its_pairs_row_maxima_from_its_segment() {
+    // Its amax is the pair's row maxima: a quantization with no pair of its act before it in its
+    // segment does not compile.
+    let t = gate_up(8, 17_408, 5120);
+    let q = t.act_quant(ArenaOffset(2 * MLP_SLOT));
+    let pair = CudaStep::GateUpTcFp8(t);
+    let quant = CudaStep::ActQuantFp8(q);
+    assert!(program(&[pair, quant], &flat(&[pair, quant])).is_ok());
+    // Near-misses: no pair; the pair in another segment (a legacy step between); a pair of other
+    // rows; a later write of the act between the pair and the quantization.
+    let alone = [quant];
+    assert_eq!(
+        program(&alone, &flat(&alone)),
+        Err(ProgramError::Unpaired { step: 0 })
+    );
+    let split = [pair, norm(9, 10), quant];
+    assert_eq!(
+        program(&split, &flat(&split)),
+        Err(ProgramError::Unpaired { step: 2 })
+    );
+    let other_rows = [CudaStep::GateUpTcFp8(gate_up(16, 17_408, 5120)), quant];
+    assert_eq!(
+        program(&other_rows, &flat(&other_rows)),
+        Err(ProgramError::Unpaired { step: 1 })
+    );
+    let overwrite = CudaStep::GemvTcFp8(GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(3),
+        c: ArenaOffset(MLP_SLOT),
+        m: 8,
+        n: 17_408,
+        k: 5120,
+        residual: None,
+    });
+    let overwritten = [pair, overwrite, quant];
+    assert_eq!(
+        program(&overwritten, &flat(&overwritten)),
+        Err(ProgramError::Unpaired { step: 2 })
     );
 }
 
@@ -237,4 +443,187 @@ fn the_levels_are_one_per_step() {
             levels: 0
         })
     );
+}
+
+/// The MLP's down of `m` rows reading the quantization at MLP slot 2, writing slot 3.
+fn mlp_down(m: u32) -> GemmBf16 {
+    GemmBf16 {
+        a: ArenaOffset(2 * MLP_SLOT),
+        b: WeightIx(2),
+        c: ArenaOffset(3 * MLP_SLOT),
+        m,
+        n: 5120,
+        k: 17_408,
+        residual: None,
+    }
+}
+
+/// The MLP at `m` rows as `quantize_fp8_inputs` emits it: the pair, its act's quantization into
+/// MLP slot 2, the down.
+fn mlp(m: u32) -> [CudaStep; 3] {
+    let t = gate_up(m, 17_408, 5120);
+    [
+        CudaStep::GateUpTcFp8(t),
+        CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+        CudaStep::GemvTcFp8(mlp_down(m)),
+    ]
+}
+
+fn fold(steps: &[CudaStep]) -> Vec<CudaStep> {
+    fold_act_quants(steps.to_vec(), flat(steps)).0
+}
+
+#[test]
+fn a_one_row_down_takes_its_act_quantization_folded_in() {
+    // The match: the pair, then the down reading the pair's bf16 act, at the quantization's level.
+    let steps = mlp(1);
+    let (folded, levels) = fold_act_quants(steps.to_vec(), vec![0, 1, 2]);
+    let want = CudaStep::GemvQuantTcFp8(GemmBf16 {
+        a: ArenaOffset(MLP_SLOT),
+        ..mlp_down(1)
+    });
+    assert_eq!(folded, [steps[0], want]);
+    assert_eq!(levels, [0, 1]);
+    // Every other step is as it was, before and after.
+    let around = [norm(9, 10), steps[0], steps[1], steps[2], norm(10, 11)];
+    assert_eq!(fold(&around), [around[0], steps[0], want, around[4]]);
+}
+
+#[test]
+fn an_act_quantization_is_not_folded_into_a_down_it_does_not_match() {
+    // Near-misses, each left as it was: more than one row (`act_quant_fold_takes`); a down of
+    // other columns, of other rows or another input; a step between the pair and the
+    // quantization or between the quantization and the down; a quantization of another act;
+    // another reader of the quantization after the down, before the slot's next write; a
+    // CUDA-core GEMV as the down.
+    let unchanged = |steps: &[CudaStep], what: &str| assert_eq!(fold(steps), steps, "{what}");
+    for m in [8, 16, 32, 64] {
+        unchanged(&mlp(m), &format!("m={m}"));
+    }
+    let [pair, quant, down] = mlp(1);
+    let CudaStep::GemvTcFp8(d) = down else {
+        unreachable!()
+    };
+    let with = |g: GemmBf16| [pair, quant, CudaStep::GemvTcFp8(g)];
+    unchanged(&with(GemmBf16 { k: 8192, ..d }), "other columns");
+    unchanged(&with(GemmBf16 { m: 2, ..d }), "other rows");
+    unchanged(
+        &with(GemmBf16 {
+            a: ArenaOffset(4 * MLP_SLOT),
+            ..d
+        }),
+        "another input",
+    );
+    unchanged(&[pair, norm(9, 10), quant, down], "a step after the pair");
+    unchanged(&[pair, quant, norm(9, 10), down], "a step before the down");
+    let CudaStep::ActQuantFp8(q) = quant else {
+        unreachable!()
+    };
+    let other_act = CudaStep::ActQuantFp8(QuantRowsFp8 {
+        x: ArenaOffset(4 * MLP_SLOT),
+        ..q
+    });
+    unchanged(&[pair, other_act, down], "a quantization of another act");
+    let again = CudaStep::GemvTcFp8(GemmBf16 {
+        c: ArenaOffset(5 * MLP_SLOT),
+        ..d
+    });
+    unchanged(&[pair, quant, down, again], "a second reader");
+    // A reader past the slot's next write reads that write's rows: the fold still fires.
+    let next = mlp(1);
+    let folded = fold(&[pair, quant, down, next[0], next[1], next[2]]);
+    assert_eq!(folded.len(), 4, "each MLP folds: {folded:?}");
+    let cuda_core = CudaStep::GemvFp8(scratchy_target_cuda::step::GemvBf16::of(d));
+    unchanged(&[pair, quant, cuda_core], "a CUDA-core down");
+}
+
+#[test]
+fn the_folded_mlp_is_one_segment_its_down_waiting_on_the_pair() {
+    let folded = fold(&mlp(1));
+    let segments = program(&folded, &flat(&folded)).unwrap();
+    let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+        panic!("one segment, got {segments:?}")
+    };
+    let p = template_of(&folded[1]).unwrap();
+    assert_eq!(
+        p,
+        Ported {
+            template: Template::GemvQuantTc,
+            tiles: B8.tiles(5120),
+            stages: B8.k_steps(17_408),
+        }
+    );
+    let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+    assert_eq!(waits, [&[][..], &[0]]);
+    assert_eq!(
+        mega.counters[0].arrivals,
+        template_of(&folded[0]).unwrap().tiles,
+        "every pair tile"
+    );
+}
+
+#[test]
+fn a_folded_down_takes_its_pairs_row_maxima_from_its_segment() {
+    // Its scale is the pair's row maxima, as the quantization's: with no pair of its act earlier
+    // in its segment it does not compile.
+    let [pair, down] = fold(&mlp(1))[..] else {
+        panic!("the MLP folds")
+    };
+    assert!(program(&[pair, down], &flat(&[pair, down])).is_ok());
+    let alone = [down];
+    assert_eq!(
+        program(&alone, &flat(&alone)),
+        Err(ProgramError::Unpaired { step: 0 })
+    );
+    let split = [pair, norm(9, 10), down];
+    assert_eq!(
+        program(&split, &flat(&split)),
+        Err(ProgramError::Unpaired { step: 2 })
+    );
+    let CudaStep::GemvQuantTcFp8(d) = down else {
+        unreachable!()
+    };
+    let other_cols = CudaStep::GemvQuantTcFp8(GemmBf16 { k: 8192, ..d });
+    assert_eq!(
+        program(&[pair, other_cols], &flat(&[pair, other_cols])),
+        Err(ProgramError::Unpaired { step: 1 })
+    );
+}
+
+#[test]
+fn a_folded_down_lands_its_pairs_row_maxima_with_its_first_stage() {
+    // The fold's shape predicate: one row, and the pair's partial row maxima (two a pair tile)
+    // whole 16-byte copies that fit the first stage's activation box past its quantized row.
+    assert!(FOLD_LANDING.lands(amax_parts(17_408)) && act_quant_fold_takes(1, 17_408));
+    let most = FOLD_LANDING.parts[0].1 + FOLD_LANDING.parts[1].1;
+    assert_eq!(most, (2 * 31 * 128 - 2 * B8.k_step) / 4);
+    // The widest pair that lands, and the next pair tiles past it: too many parts.
+    let widest = most / 4 * 4 / 2 * 32;
+    assert!(act_quant_fold_takes(1, widest));
+    assert!(!act_quant_fold_takes(1, widest + 64));
+    // A pair of an odd tile count: its parts are not whole 16-byte copies.
+    assert!(!act_quant_fold_takes(1, 32 * 3));
+    assert!(!act_quant_fold_takes(2, 17_408), "more than one row");
+    // A folded down at a shape the fold does not take does not compile.
+    let wide = gate_up(1, widest + 64, 5120);
+    let pair = CudaStep::GateUpTcFp8(wide);
+    let down = CudaStep::GemvQuantTcFp8(GemmBf16 {
+        a: ArenaOffset(MLP_SLOT),
+        k: widest + 64,
+        ..mlp_down(1)
+    });
+    assert_eq!(
+        program(&[pair, down], &flat(&[pair, down])),
+        Err(ProgramError::Unfoldable { step: 1 })
+    );
+    // Nor does the fold make one.
+    let unfolded = [
+        pair,
+        CudaStep::ActQuantFp8(wide.act_quant(ArenaOffset(2 * MLP_SLOT))),
+        CudaStep::GemvTcFp8(GemmBf16 {
+            k: widest + 64,
+            ..mlp_down(1)
+        }),
+    ];
+    assert_eq!(fold(&unfolded), unfolded);
 }

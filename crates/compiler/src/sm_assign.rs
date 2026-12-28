@@ -39,7 +39,7 @@ use scratchy_target_cuda::program::{
     Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, SyncOp, Template,
 };
 pub use scratchy_target_cuda::program::{Ported, template_of};
-use scratchy_target_cuda::step::CudaStep;
+use scratchy_target_cuda::step::{CudaStep, QuantRowsFp8, act_quant_fold_takes};
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
 
 /// The arena spans a step reads and writes (`CudaStep::extents`, every part's through
@@ -73,6 +73,14 @@ pub enum ProgramError {
     /// A sync op of the segment takes a barrier class the executor does not play
     /// (`executor::plays`).
     Unplayable { counter: u32, class: BarrierClass },
+    /// An act quantization, or a GEMV that quantizes its input, with no gate/up pair of its act
+    /// earlier in its segment: its amax is the pair's partial row maxima (`executor::amax_parts`),
+    /// which only its segment's pair writes.
+    Unpaired { step: u32 },
+    /// A GEMV that quantizes its input at a shape the fold does not take
+    /// (`step::act_quant_fold_takes`): its play's first stage could not land the pair's row
+    /// maxima.
+    Unfoldable { step: u32 },
 }
 
 impl std::fmt::Display for ProgramError {
@@ -93,6 +101,14 @@ impl std::fmt::Display for ProgramError {
                 f,
                 "counter {counter}'s sync ops are a {class:?} barrier, which the executor does not \
                  play"
+            ),
+            Self::Unpaired { step } => write!(
+                f,
+                "step {step} quantizes a gate/up act with no pair of it earlier in its segment"
+            ),
+            Self::Unfoldable { step } => write!(
+                f,
+                "step {step} quantizes its input at a shape the fold does not take"
             ),
         }
     }
@@ -165,7 +181,7 @@ fn mega(
         lanes: Vec::new(),
     };
     let mut touched: Vec<(Vec<ArenaSpan>, Vec<ArenaSpan>)> = Vec::new();
-    for i in run {
+    for i in run.clone() {
         let step = i as u32;
         let Ported {
             template,
@@ -174,6 +190,16 @@ fn mega(
         } = template_of(&steps[i]).expect("a megakernel run's steps are ported");
         if tiles == 0 {
             return Err(ProgramError::NoTiles { step });
+        }
+        if let Some(q) = amax_reader(&steps[i])
+            && !paired(&steps[run.start..i], q)
+        {
+            return Err(ProgramError::Unpaired { step });
+        }
+        if let CudaStep::GemvQuantTcFp8(g) = steps[i]
+            && !act_quant_fold_takes(g.m, g.k)
+        {
+            return Err(ProgramError::Unfoldable { step });
         }
         let (reads, writes) = spans(&steps[i]);
         // Every earlier step of the segment this one must follow on every SM: one whose write it
@@ -226,6 +252,35 @@ fn mega(
     crate::deadlock::check(&mega).map_err(ProgramError::Deadlock)?;
     playable(&mega)?;
     Ok(mega)
+}
+
+/// The act a step quantizes at its gate/up pair's row maxima, as the quantization of it: an act
+/// quantization's own, a folded GEMV's input (`CudaStep::GemvQuantTcFp8`); `None` for every other
+/// step.
+fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
+    match *step {
+        CudaStep::ActQuantFp8(q) => Some(q),
+        CudaStep::GemvQuantTcFp8(g) => Some(QuantRowsFp8 {
+            x: g.a,
+            q: g.a,
+            rows: g.m,
+            cols: g.k,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `before` (the earlier steps of a segment) holds the gate/up pair whose act `q`
+/// quantizes: the last write of `q.x` a pair's act of `q`'s rows and columns.
+fn paired(before: &[CudaStep], q: QuantRowsFp8) -> bool {
+    let writes_x = |s: &CudaStep| spans(s).1.iter().any(|w| w.offset == q.x);
+    match before.iter().rev().find(|s| writes_x(s)) {
+        Some(CudaStep::GateUpTcFp8(t)) => {
+            let a = t.act_quant(q.q);
+            (a.x, a.rows, a.cols) == (q.x, q.rows, q.cols)
+        }
+        _ => false,
+    }
 }
 
 /// Every sync op's class one the executor plays (`executor::plays`): a segment the executor could

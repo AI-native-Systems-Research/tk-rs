@@ -9,6 +9,7 @@ use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::B8;
+use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::deadlock::{
     Blocked, Deadlock, check, check_with, template_stages,
 };
@@ -55,6 +56,56 @@ fn the_passes_programs_are_accepted() {
         gemv(2, 3, 1024, 5120),
     ]);
     assert_eq!(check(&three), Ok(()));
+}
+
+#[test]
+fn the_mlp_programs_are_accepted_at_every_box() {
+    // gate/up → act quantization → down: the pair and the down over B8's box to 32 rows and the
+    // wide box past them, the quantization with no ring between them on the same lanes; and at
+    // one row the pair → the down that quantizes its input.
+    use scratchy_target_cuda::step::{
+        GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemvSplit,
+    };
+    const MLP_SLOT: u64 = 1 << 22;
+    for m in [1, 8, 32, 33, 64] {
+        let proj = |b| GemmBf16 {
+            a: ArenaOffset(0),
+            b: WeightIx(b),
+            c: ArenaOffset(MLP_SLOT),
+            m,
+            n: 17_408,
+            k: 5120,
+            residual: None,
+        };
+        let t = GateUpTcFp8 {
+            fold: GateUpActBf16 {
+                gate: proj(0),
+                up: proj(1),
+                out: ArenaOffset(MLP_SLOT),
+                kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+                act: GatedOp::Silu,
+            },
+        };
+        let down = CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(2 * MLP_SLOT),
+            b: WeightIx(2),
+            c: ArenaOffset(3 * MLP_SLOT),
+            m,
+            n: 5120,
+            k: 17_408,
+            residual: None,
+        });
+        let steps = [
+            CudaStep::GateUpTcFp8(t),
+            CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+            down,
+        ];
+        assert_eq!(check(&mega(&steps)), Ok(()), "m={m}");
+        // The one-row down with the quantization folded in: the pair, then the down.
+        let (folded, _) = fold_act_quants(steps.to_vec(), vec![0, 1, 2]);
+        assert_eq!(folded.len(), 3 - usize::from(m == 1), "m={m}");
+        assert_eq!(check(&mega(&folded)), Ok(()), "m={m}: folded");
+    }
 }
 
 #[test]
