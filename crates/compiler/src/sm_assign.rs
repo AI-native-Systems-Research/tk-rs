@@ -278,10 +278,9 @@ pub fn playable(mega: &BuiltMega) -> Result<(), ProgramError> {
             SyncOp::Wait { counter, class, .. } | SyncOp::Arrive { counter, class, .. } => {
                 (counter, class)
             }
-            SyncOp::FenceProxyAsync { .. }
-            | SyncOp::Preload { .. }
-            | SyncOp::Play { .. }
-            | SyncOp::DrainStores { .. } => continue,
+            SyncOp::FenceProxyAsync { .. } | SyncOp::Play { .. } | SyncOp::DrainStores { .. } => {
+                continue;
+            }
         };
         if !plays(class) {
             return Err(ProgramError::Unplayable { counter, class });

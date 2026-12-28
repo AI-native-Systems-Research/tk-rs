@@ -12,8 +12,7 @@
 //!    named with what it waits on. Cycle-freedom alone is not enough: a wait can be acyclic and
 //!    still never reach its count.
 //! 2. **Ring capacity.** A lane's producer writes load `j` into stage `j % STAGES` only after its
-//!    consumer released load `j - STAGES` (`Ring::refill_phase`'s edge), a preload's weight box
-//!    ([`SyncOp::Preload`]) as its load. The play models each
+//!    consumer released load `j - STAGES` (`Ring::refill_phase`'s edge). The play models each
 //!    load: the producer runs at most `STAGES` loads ahead of the consumer, and a consumer op that
 //!    reads a whole tile's loads at once (a per-tile ring read) holds them all before it releases
 //!    any. A lane whose producer and consumer both stop on their own ring is refused by this
@@ -111,9 +110,6 @@ enum Act {
     Arrive { counter: u32, count: u32 },
     /// The producer's load `load` into its ring stage.
     Load { load: u32 },
-    /// The producer's preload of load `load`'s weight box into its ring stage: the stage's
-    /// refill, its load still to come (its arrival the play's).
-    Reserve { load: u32 },
     /// The consumer's use and release of load `load`.
     Use { load: u32 },
     /// A use of loads `first .. end` at once, released together.
@@ -216,14 +212,6 @@ pub fn check_with(
                             }
                         }
                     }
-                    SyncOp::Preload {
-                        ring_base, loads, ..
-                    } => {
-                        let acts = &mut acts[DeviceOp::TmaLoad.role().index()];
-                        acts.extend(
-                            (ring_base..ring_base + loads).map(|load| Act::Reserve { load }),
-                        );
-                    }
                     SyncOp::FenceProxyAsync { .. } | SyncOp::DrainStores { .. } => {}
                 }
             }
@@ -295,19 +283,6 @@ fn play(execs: &mut [Exec], rings: &mut [RingState], counters: usize) -> Result<
                         }
                         ring.loaded += 1;
                     }
-                    Act::Reserve { load } => {
-                        // A stage two phases past its barrier, or a load already issued.
-                        if load < ring.loaded || load >= ring.loaded + ring.stages {
-                            return Err(Deadlock::PhaseAliasing {
-                                sm: x.sm,
-                                lane: x.lane,
-                                load,
-                            });
-                        }
-                        if load >= ring.stages && ring.used < load - ring.stages + 1 {
-                            break;
-                        }
-                    }
                     Act::Use { load } => {
                         if load != ring.used {
                             return Err(Deadlock::PhaseAliasing {
@@ -352,10 +327,9 @@ fn play(execs: &mut [Exec], rings: &mut [RingState], counters: usize) -> Result<
                     have: count[counter as usize],
                     need,
                 },
-                Act::Load { load }
-                | Act::Reserve { load }
-                | Act::Use { load }
-                | Act::UseAll { first: load, .. } => Blocked::Ring { load },
+                Act::Load { load } | Act::Use { load } | Act::UseAll { first: load, .. } => {
+                    Blocked::Ring { load }
+                }
                 Act::Arrive { .. } => unreachable!("an arrive never blocks"),
             };
             Some((x.sm, x.lane, x.role, why))

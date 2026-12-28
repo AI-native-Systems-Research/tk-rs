@@ -410,18 +410,6 @@ pub unsafe fn expect_bytes(bar: u32, bytes: u32) {
     };
 }
 
-/// `mbarrier.expect_tx`: `bar`'s phase expects `bytes` more of transactions, with no arrival: its
-/// phase completes only once its arrivals do too.
-#[inline(always)]
-pub unsafe fn expect_tx(bar: u32, bytes: u32) {
-    unsafe {
-        ptx_asm!(
-            "mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;\n",
-            in("r") bar, in("r") bytes,
-        )
-    };
-}
-
 /// `tma::expect(bar, s)`: [`expect_bytes`] of one `S`.
 #[inline(always)]
 pub unsafe fn expect<S: TmaBox>(bar: u32) {

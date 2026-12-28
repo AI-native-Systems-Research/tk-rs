@@ -4,7 +4,7 @@
 //! the executor does not play. No toolchain and no GPU.
 
 use scratchy_target_cuda::executor::{LANES, OpCode, lane_slot};
-use scratchy_target_cuda::machine::{BarrierClass, WarpRole};
+use scratchy_target_cuda::machine::BarrierClass;
 use scratchy_target_cuda::program::{PROGRAM_SMS, SyncOp};
 use scratchy_target_cuda::step::{CudaStep, GemmBf16};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
@@ -57,27 +57,9 @@ fn every_lanes_program_is_encoded_op_for_op() {
                         assert_eq!(o.code(), OpCode::FenceProxyAsync as u32);
                         assert_eq!(o.role(), role.index() as u32);
                     }
-                    SyncOp::Preload {
-                        entry,
-                        ring_base,
-                        loads,
-                    } => {
-                        let e = m.streams[sm][entry as usize];
-                        assert_eq!(o.code(), OpCode::Preload as u32);
-                        assert_eq!(o.role(), WarpRole::Producer.index() as u32);
-                        assert_eq!(m.steps[o.a() as usize].step, e.step);
-                        assert_eq!((o.b(), o.c(), o.d()), (e.first, loads, ring_base));
-                    }
                     SyncOp::Play { entry, ring_base } => {
                         let e = m.streams[sm][entry as usize];
                         assert_eq!(o.code(), OpCode::Play as u32);
-                        let preloaded = (program.iter()).find_map(|op| match *op {
-                            SyncOp::Preload {
-                                entry: p, loads, ..
-                            } if p == entry => Some(loads),
-                            _ => None,
-                        });
-                        assert_eq!(o.e(), preloaded.unwrap_or(0));
                         assert_eq!(m.steps[o.a() as usize].step, e.step);
                         assert_eq!((o.b(), o.c(), o.d()), (e.first, e.count, ring_base));
                     }

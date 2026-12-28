@@ -19,18 +19,12 @@
 //!   releases one arrival a tile on the step's counter, whatever the data; a TMA store drains
 //!   first (rule 3). A step no step waits on releases nothing: a release nothing acquires is a
 //!   gpu-scope fence on the critical path for nothing.
-//! - **Preloads.** Before a play whose loading role takes a wait, that role issues the weight boxes
-//!   of the play's first loads ([`SyncOp::Preload`], `TileOps::preloads`): the weight is no step's
-//!   output, so its bytes stream while the role waits for the activation. As many loads as the
-//!   tile's first stages and the ring hold: a load past the ring would wait on the play's own
-//!   release.
 //! - **Ring parity.** Each [`SyncOp::Play`] carries its ring's first load index, derived once here
 //!   from the lane's earlier entries' stages, so the stage and phase parity are consts.
 //!
 //! [`check`] holds a segment's synced programs to the law: the deadlock check (#66) reads the same
 //! programs and proves what this does not (progress across SMs).
 
-use scratchy_target_cuda::executor::RING_STAGES;
 use scratchy_target_cuda::machine::{BarrierClass, Crossing, WarpRole};
 use scratchy_target_cuda::program::{DeviceOp, Entry, SyncOp, Template, TileOps};
 
@@ -69,9 +63,6 @@ pub enum SyncError {
     Ring { sm: u32, lane: u32, entry: u32 },
     /// A lane's program is not one play of each of its entries, in stream order.
     Plays { sm: u32, lane: u32 },
-    /// A preload is not of the next play's first loads, its ring index and a load count the
-    /// tile and the ring hold, before the play's waits only, of a template whose weight preloads.
-    Preload { sm: u32, lane: u32, entry: u32 },
 }
 
 impl std::fmt::Display for SyncError {
@@ -126,10 +117,6 @@ impl std::fmt::Display for SyncError {
             Self::Plays { sm, lane } => write!(
                 f,
                 "SM {sm} lane {lane} does not play each of its entries once, in stream order"
-            ),
-            Self::Preload { sm, lane, entry } => write!(
-                f,
-                "SM {sm} lane {lane}'s preload of entry {entry} is not its play's first loads"
             ),
         }
     }
@@ -251,7 +238,6 @@ fn lane_program(
     for (n, e) in stream.iter().enumerate().filter(|(_, e)| e.lane == lane) {
         let s = step_of(mega, e.step);
         let tile = ops_of(s.template);
-        let waits_from = ops.len();
         for &w in &s.waits {
             let counter = (mega.steps[w as usize].arrives).expect("a waited step has a counter");
             let class = classes[counter as usize];
@@ -275,19 +261,6 @@ fn lane_program(
                 }
             }
         }
-        let loader = DeviceOp::TmaLoad.role();
-        let loader_waits = (ops[waits_from..].iter())
-            .any(|op| matches!(*op, SyncOp::Wait { role, .. } if role == loader));
-        if tile.preloads && loader_waits {
-            ops.insert(
-                waits_from,
-                SyncOp::Preload {
-                    entry: n as u32,
-                    ring_base: ring,
-                    loads: preload_loads(s.stages),
-                },
-            );
-        }
         ops.push(SyncOp::Play {
             entry: n as u32,
             ring_base: ring,
@@ -308,20 +281,10 @@ fn lane_program(
     ops
 }
 
-/// The loads a preload of a tile of `stages` stages issues: its first stages the ring holds.
-pub const fn preload_loads(stages: u32) -> u32 {
-    if stages < RING_STAGES {
-        stages
-    } else {
-        RING_STAGES
-    }
-}
-
 /// The law over a segment's synced programs (`programs[sm][lane]`): each lane plays each of its
 /// entries once in stream order, at the ring index its earlier entries' stages sum to; every wait
 /// of a step it plays is acquired on every reading role before the play (unless program order on
-/// one role carries it), fenced before a cross-SM TMA load; a preload is of the next play's first
-/// loads ([`preload_loads`]), only waits and fences between them; every play is released by its storer
+/// one role carries it), fenced before a cross-SM TMA load; every play is released by its storer
 /// with its tile count, drained first after a TMA store; every counter takes its target's
 /// arrivals; and every op on a counter takes the counter's class.
 pub fn check(mega: &BuiltMega, programs: &[Vec<Vec<SyncOp>>]) -> Result<(), SyncError> {
@@ -357,27 +320,6 @@ pub fn check_with(
                     _ => None,
                 })
                 .collect();
-            for (i, op) in ops.iter().enumerate() {
-                let SyncOp::Preload {
-                    entry,
-                    ring_base,
-                    loads,
-                } = *op
-                else {
-                    continue;
-                };
-                let bad = SyncError::Preload { sm, lane, entry };
-                let next = (ops[i + 1..].iter())
-                    .find(|op| !matches!(op, SyncOp::Wait { .. } | SyncOp::FenceProxyAsync { .. }));
-                if next != Some(&SyncOp::Play { entry, ring_base }) {
-                    return Err(bad);
-                }
-                let s = (stream.get(entry as usize)).map(|e| step_of(mega, e.step));
-                match s {
-                    Some(s) if ops_of(s.template).preloads && loads == preload_loads(s.stages) => {}
-                    _ => return Err(bad),
-                }
-            }
             let order: Vec<u32> = plays.iter().map(|&(_, e, _)| e).collect();
             let want: Vec<u32> = entries.iter().map(|&(n, _)| n as u32).collect();
             if order != want {
