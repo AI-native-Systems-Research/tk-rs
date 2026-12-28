@@ -1752,55 +1752,11 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             }
                         }
                     }
-                    // The tensor-core decode GEMVs (FP8 S8 T2, B8): `a` the quant scratch's row.
-                    CudaStep::GemvTcFp8(GemmBf16 {
-                        a,
-                        b,
-                        c,
-                        n,
-                        k,
-                        residual,
-                        ..
-                    }) => {
-                        let (q, scale) = Self::fp8_rows(slot, a, 1, k);
-                        let r = residual.map(|r| [slot(r).cast_const()]);
-                        // SAFETY: as the `GemvFp8` arm's, for the quantized row (`k` bytes then its
-                        // scale, the quant scratch) in place of the bf16 row.
-                        unsafe {
-                            kernels::gemv_fp8_b8(
-                                (q, scale, 1),
-                                &[(Self::fp8_weight(weights, b, n, k), slot(c), n)],
-                                k,
-                                (1, 1, None),
-                                kernels::B8Store::Bf16 {
-                                    residual: r.as_ref().map(|r| &r[..]),
-                                },
-                                stream.0,
-                            )
-                        }
-                    }
-                    CudaStep::GemvGroupTcFp8(g) => {
-                        let (q, scale) = Self::fp8_rows(slot, g.a, 1, g.k);
-                        let members: Vec<(kernels::Fp8Operand, *mut c_void, u32)> = (g.members())
-                            .iter()
-                            .flatten()
-                            .map(|m| (Self::fp8_weight(weights, m.b, m.n, g.k), slot(m.c), m.n))
-                            .collect();
-                        // SAFETY: as the `GemvTcFp8` arm's, each member's weight an fp8 buffer.
-                        unsafe {
-                            kernels::gemv_fp8_b8(
-                                (q, scale, 1),
-                                &members,
-                                g.k,
-                                (1, 1, None),
-                                kernels::B8Store::Bf16 { residual: None },
-                                stream.0,
-                            )
-                        }
-                    }
                     // One lowering per opcode: `validate` (`check_mega`) holds every ported step to
                     // its megakernel segment, which the arm above launches.
-                    CudaStep::GateUpTcFp8(_)
+                    CudaStep::GemvTcFp8(_)
+                    | CudaStep::GemvGroupTcFp8(_)
+                    | CudaStep::GateUpTcFp8(_)
                     | CudaStep::ActQuantFp8(_)
                     | CudaStep::GemvQuantTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
