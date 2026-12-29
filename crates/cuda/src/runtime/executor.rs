@@ -23,7 +23,10 @@ use crate::executor::{
     SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
-use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
+use crate::step::{
+    CudaStep, ExpertGemvBf16, ExpertProjection, GemmBf16, MoeWeight, PairRows, QuantRowsFp8,
+    fp8_moe_layout, fp8_weight,
+};
 use crate::tape::{ArenaOffset, WeightIx};
 use crate::template::{ACT_QUANT, B8, GemvTcShape};
 use crate::tma::{TileBox, View};
@@ -126,11 +129,73 @@ impl Operands<'_> {
         self.arena as u64 + at.0
     }
 
-    /// Weight `b`'s `[n, k]` e4m3 bytes and its `[n]` f32 scales (`step::fp8_weight`).
-    fn weight(&self, b: WeightIx, n: u32, k: u32) -> (u64, u64) {
-        let w = self.weights[b.0 as usize].ptr() as u64;
-        let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
-        (w, w + at.scale)
+    /// A member's e4m3 bytes, its f32 scales and the rows its map spans: weight `b`'s `[n, k]`
+    /// and `[n]` (`step::fp8_weight`), or a bank's projection over every expert (its first row
+    /// the projection's, `Bank::rows` a expert).
+    fn weight(&self, src: Source, n: u32, k: u32) -> (u64, u64, u32) {
+        match src {
+            Source::Weight(b) => {
+                let w = self.weights[b.0 as usize].ptr() as u64;
+                let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
+                (w, w + at.scale, n)
+            }
+            Source::Bank(bank) => {
+                let w = self.weights[bank.ix.0 as usize].ptr() as u64;
+                (w + bank.part, w + bank.scale, bank.map_rows)
+            }
+        }
+    }
+}
+
+/// Where a ring step's member reads its weight.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Its own fp8 weight.
+    Weight(WeightIx),
+    /// A projection of an fp8 bank (`step::fp8_moe_layout`).
+    Bank(Bank),
+}
+
+/// One projection of an fp8 bank, as an expert form's member reads it: its first expert's e4m3
+/// row and f32 scale (byte offsets in the bank), each expert's rows (`rows`, the stride between
+/// experts), and the rows its map spans: from its first row to the bank's last expert's last row
+/// of the projection.
+#[derive(Clone, Copy)]
+struct Bank {
+    ix: WeightIx,
+    part: u64,
+    scale: u64,
+    rows: u32,
+    map_rows: u32,
+}
+
+impl Bank {
+    /// `g`'s projection of its bank; `None` for a bf16 bank or on overflow.
+    fn of(g: &ExpertGemvBf16) -> Option<Self> {
+        let router = match g.weight {
+            MoeWeight::Fp8Bundle => true,
+            MoeWeight::Fp8Own => false,
+            MoeWeight::Bundle | MoeWeight::Own => return None,
+        };
+        let l = fp8_moe_layout(g.experts, g.hidden, g.inter, router)?;
+        let (h, i) = (u64::from(g.hidden), u64::from(g.inter));
+        let (part, scale, rows, skip) = match g.proj {
+            ExpertProjection::Gate => (l.experts.gate_up, l.gate_up_scale, 2 * g.inter, 0),
+            ExpertProjection::Up => (
+                l.experts.gate_up + i * h,
+                l.gate_up_scale + i * 4,
+                2 * g.inter,
+                g.inter,
+            ),
+            ExpertProjection::Down => (l.experts.down, l.down_scale, g.hidden, 0),
+        };
+        Some(Self {
+            ix: g.bundle,
+            part,
+            scale,
+            rows,
+            map_rows: g.experts.checked_mul(rows)? - skip,
+        })
     }
 }
 
@@ -273,7 +338,7 @@ impl DeviceSegment {
         let amax = |i: usize| base + layout.amax + 4 * amax_at[i].expect("a pair's row maxima");
         let mut map_at = 0u64;
         for (i, (s, step)) in segment.steps.iter().zip(&steps).enumerate() {
-            let map = |b: TileBox, ptr: u64, rows: u32, cols: u32| {
+            let map = |b: TileBox, ptr: u64, rows: (u32, u32), cols: u32| {
                 encode(b, ptr, rows, cols).map_err(|e| UploadError::TensorMap {
                     step: s.step,
                     code: e.0,
@@ -301,11 +366,17 @@ impl DeviceSegment {
             };
             let (x_box, w_box) = g.boxes();
             if !g.folds() {
-                push(map(x_box, at.slot(g.a), g.m, g.k)?);
+                // An expert form's rows as `[a_rows, 1, k]`, each its own depth, so a box's rows
+                // past its row are TMA's zero fill.
+                let (depth, rows) = match g.expert {
+                    Some(e) => (e.a_rows, 1),
+                    None => (1, g.m),
+                };
+                push(map(x_box, at.slot(g.a), (depth, rows), g.k)?);
             }
             for m in &g.members {
-                let (w, _) = at.weight(m.b, m.n, g.k);
-                push(map(w_box, w, m.n, g.k)?);
+                let (w, _, rows) = at.weight(m.b, m.n, g.k);
+                push(map(w_box, w, (1, rows), g.k)?);
             }
             let amax = match g.folds() {
                 true => amax(pair(g.a)),
@@ -351,18 +422,28 @@ impl DeviceSegment {
 
 /// One megakernel step's operands, by its template: a ring template's GEMV or gate/up pair, or the
 /// act's quantization.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum StepArgs {
-    Gemv(Gemv),
+    Gemv(Box<Gemv>),
     Quant(QuantRowsFp8),
 }
 
 impl StepArgs {
+    fn boxed(g: Gemv) -> Option<Self> {
+        Some(Self::Gemv(Box::new(g)))
+    }
+
     /// `step` as a step of `template`: the opcodes `program::template_of` ports to it.
     fn of(step: &CudaStep, template: Template) -> Option<Self> {
-        let member = |b, c, n| Some(Member { b, c, n });
+        let member = |b, c, n| {
+            Some(Member {
+                b: Source::Weight(b),
+                c,
+                n,
+            })
+        };
         let gemv = |template, a, (m, k), members, residual| {
-            Some(Self::Gemv(Gemv {
+            Self::boxed(Gemv {
                 template,
                 a,
                 m,
@@ -370,7 +451,8 @@ impl StepArgs {
                 members: MemberList(members),
                 residual,
                 act: 0,
-            }))
+                expert: None,
+            })
         };
         match (template, *step) {
             (
@@ -406,10 +488,53 @@ impl StepArgs {
                 else {
                     return None;
                 };
-                Some(Self::Gemv(Gemv {
+                Self::boxed(Gemv {
                     act: t.fold.act.code(),
-                    ..g
-                }))
+                    ..*g
+                })
+            }
+            (Template::GemvTcExpert, CudaStep::ExpertGemvTcFp8(g)) => {
+                let (n, k) = g.n_k();
+                let expert = Expert::of(&g)?;
+                Self::boxed(Gemv {
+                    template,
+                    a: g.a,
+                    m: g.pairs(),
+                    k,
+                    members: MemberList([
+                        Some(Member {
+                            b: Source::Bank(Bank::of(&g)?),
+                            c: g.c,
+                            n,
+                        }),
+                        None,
+                        None,
+                    ]),
+                    residual: None,
+                    act: 0,
+                    expert: Some(expert),
+                })
+            }
+            (Template::GateUpTcExpert, CudaStep::ExpertGateUpTcFp8(t)) => {
+                let (gate, up) = (t.fold.gate, t.fold.up);
+                let (n, k) = gate.n_k();
+                let member = |g: &ExpertGemvBf16| {
+                    Some(Member {
+                        b: Source::Bank(Bank::of(g)?),
+                        c: t.fold.out,
+                        n,
+                    })
+                };
+                Self::boxed(Gemv {
+                    template,
+                    a: gate.a,
+                    m: gate.pairs(),
+                    k,
+                    members: MemberList([Some(member(&gate)?), Some(member(&up)?), None]),
+                    residual: None,
+                    act: t.fold.act.code(),
+                    expert: Some(Expert::of(&gate)?),
+                })
             }
             (Template::QuantAct, CudaStep::ActQuantFp8(q)) => Some(Self::Quant(q)),
             (
@@ -438,7 +563,8 @@ impl StepArgs {
     }
 }
 
-/// One ring step, as the executor's operands take it: dense, bf16 store, `m` activation rows.
+/// One ring step, as the executor's operands take it: bf16 store, `m` output rows (a dense step's
+/// activation rows, an expert form's picks).
 #[derive(Clone, Copy)]
 struct Gemv {
     template: Template,
@@ -449,11 +575,36 @@ struct Gemv {
     residual: Option<ArenaOffset>,
     /// A gate/up pair's act code (`step::GatedOp::code`); 0 for a GEMV.
     act: u32,
+    /// The expert form's routing; `None` for a dense step.
+    expert: Option<Expert>,
+}
+
+/// An expert form's routing (`executor::GemvTcArgs::topk`): the picks' experts, the activation
+/// rows (`[a_rows, 1, k]`) and each pick's row of them (`pick / row_div`).
+#[derive(Clone, Copy)]
+struct Expert {
+    topk: ArenaOffset,
+    a_rows: u32,
+    row_div: u32,
+}
+
+impl Expert {
+    fn of(g: &ExpertGemvBf16) -> Option<Self> {
+        let (a_rows, row_div) = match g.rows {
+            PairRows::Token => (g.m, g.top_k),
+            PairRows::Pair => (g.pairs(), 1),
+        };
+        Some(Self {
+            topk: g.topk_idx,
+            a_rows,
+            row_div,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Member {
-    b: WeightIx,
+    b: Source,
     c: ArenaOffset,
     n: u32,
 }
@@ -496,7 +647,7 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
         parts: amax_parts(q.cols),
         _pad0: 0,
         amax,
-        _pad: [0; 17],
+        _pad: [0; 21],
     }
 }
 
@@ -504,7 +655,10 @@ impl Gemv {
     fn pair(&self) -> bool {
         matches!(
             self.template,
-            Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcWide
+            Template::GateUpTc
+                | Template::GateUpTcNarrow
+                | Template::GateUpTcWide
+                | Template::GateUpTcExpert
         )
     }
 
@@ -532,11 +686,14 @@ impl Gemv {
     /// The activation box its map is encoded by, and a member's weight box.
     fn boxes(&self) -> (TileBox, TileBox) {
         match self.template {
-            Template::GemvTc | Template::GemvTcNarrow | Template::GemvQuantTc => {
-                (GEMV_TC_ACT, GEMV_TC_WEIGHT)
-            }
+            Template::GemvTc
+            | Template::GemvTcNarrow
+            | Template::GemvQuantTc
+            | Template::GemvTcExpert => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
-            Template::GateUpTc | Template::GateUpTcNarrow => (GEMV_TC_ACT, GATE_UP_WEIGHT),
+            Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcExpert => {
+                (GEMV_TC_ACT, GATE_UP_WEIGHT)
+            }
             _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
         }
     }
@@ -549,6 +706,8 @@ impl Gemv {
             Template::GateUpTc => TemplateId::GateUpTc,
             Template::GateUpTcNarrow => TemplateId::GateUpTcNarrow,
             Template::GemvQuantTc => TemplateId::GemvQuantTc,
+            Template::GemvTcExpert => TemplateId::GemvTcExpert,
+            Template::GateUpTcExpert => TemplateId::GateUpTcExpert,
             _ => TemplateId::GateUpTcWide,
         }
     }
@@ -597,7 +756,7 @@ impl Gemv {
             a_scale: if self.folds() {
                 0
             } else {
-                scales(at, self.a, self.m, self.k)
+                scales(at, self.a, self.a_rows(), self.k)
             },
             w_map: [0, 1, 2].map(|i| map(x_maps + i.min(last))),
             w_scale: [0, 1, 2].map(|i| at.weight(pick(i).b, pick(i).n, self.k).1),
@@ -610,19 +769,45 @@ impl Gemv {
             parts: if self.folds() { amax_parts(self.k) } else { 0 },
             x_bf16: if self.folds() { at.slot(self.a) } else { 0 },
             k: self.k,
-            _pad: 0,
+            // A pick's tiles: one member's (a GEMV's, or a pair's gate rows); its expert's first
+            // weight tile is `expert_tiles` a expert in the map's box rows.
+            pick_tiles: match self.pair() {
+                true => start1,
+                false => tiles(0),
+            },
+            topk: self.expert.map_or(0, |e| at.slot(e.topk)),
+            row_div: self.expert.map_or(1, |e| e.row_div),
+            expert_rows: match present[0].b {
+                Source::Bank(b) => b.rows,
+                Source::Weight(_) => 0,
+            },
+            expert_tiles: match present[0].b {
+                Source::Bank(b) => b.rows / self.boxes().1.rows,
+                Source::Weight(_) => 0,
+            },
+            _pad: [0; 3],
         }
+    }
+
+    /// The activation's rows: a dense step's `m`, an expert form's `a_rows`.
+    fn a_rows(&self) -> u32 {
+        self.expert.map_or(self.m, |e| e.a_rows)
     }
 }
 
-/// `b`'s map over the `[1, 1, rows, cols]` e4m3 view at `ptr`, along axis 2 (TK's default for a
-/// tile): `create_tensor_map`'s geometry (`tma::TileBox::geometry`), encoded by the driver.
-fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, DriverError> {
+/// `b`'s map over the `[1, depth, rows, cols]` e4m3 view at `ptr`, along axis 2 (TK's default for
+/// a tile): `create_tensor_map`'s geometry (`tma::TileBox::geometry`), encoded by the driver.
+fn encode(
+    b: TileBox,
+    ptr: u64,
+    (depth, rows): (u32, u32),
+    cols: u32,
+) -> Result<MapBytes, DriverError> {
     let g = b.geometry(
         2,
         View {
             batch: 1,
-            depth: 1,
+            depth: u64::from(depth),
             rows: u64::from(rows),
             cols: u64::from(cols),
         },

@@ -37,6 +37,7 @@ use scratchy_target_cuda::executor::plays;
 use scratchy_target_cuda::machine::BarrierClass;
 use scratchy_target_cuda::program::{
     Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, SyncOp, Template,
+    expert_tiles_whole,
 };
 pub use scratchy_target_cuda::program::{Ported, template_of};
 use scratchy_target_cuda::step::{CudaStep, QuantRowsFp8, act_quant_fold_takes};
@@ -81,6 +82,9 @@ pub enum ProgramError {
     /// (`step::act_quant_fold_takes`): its play's first stage could not land the pair's row
     /// maxima.
     Unfoldable { step: u32 },
+    /// An expert form whose projection's rows are not whole tiles (`program::expert_tiles_whole`):
+    /// its last tile of an expert would read the next expert's rows.
+    ExpertTiles { step: u32 },
 }
 
 impl std::fmt::Display for ProgramError {
@@ -109,6 +113,10 @@ impl std::fmt::Display for ProgramError {
             Self::Unfoldable { step } => write!(
                 f,
                 "step {step} quantizes its input at a shape the fold does not take"
+            ),
+            Self::ExpertTiles { step } => write!(
+                f,
+                "expert step {step}'s rows are not whole tiles of its template"
             ),
         }
     }
@@ -201,6 +209,9 @@ fn mega(
         {
             return Err(ProgramError::Unfoldable { step });
         }
+        if !expert_tiles_whole(&steps[i]) {
+            return Err(ProgramError::ExpertTiles { step });
+        }
         let (reads, writes) = spans(&steps[i]);
         // Every earlier step of the segment this one must follow on every SM: one whose write it
         // reads (read after write), or whose reads or writes its own write overlaps (write after
@@ -271,16 +282,16 @@ fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
 }
 
 /// Whether `before` (the earlier steps of a segment) holds the gate/up pair whose act `q`
-/// quantizes: the last write of `q.x` a pair's act of `q`'s rows and columns.
+/// quantizes: the last write of `q.x` a pair's act (a dense pair's, or the experts' over their
+/// picks) of `q`'s rows and columns.
 fn paired(before: &[CudaStep], q: QuantRowsFp8) -> bool {
     let writes_x = |s: &CudaStep| spans(s).1.iter().any(|w| w.offset == q.x);
-    match before.iter().rev().find(|s| writes_x(s)) {
-        Some(CudaStep::GateUpTcFp8(t)) => {
-            let a = t.act_quant(q.q);
-            (a.x, a.rows, a.cols) == (q.x, q.rows, q.cols)
-        }
-        _ => false,
-    }
+    let act = match before.iter().rev().find(|s| writes_x(s)) {
+        Some(CudaStep::GateUpTcFp8(t)) => t.act_quant(q.q),
+        Some(CudaStep::ExpertGateUpTcFp8(t)) => t.act_quant(q.q),
+        _ => return false,
+    };
+    (act.x, act.rows, act.cols) == (q.x, q.rows, q.cols)
 }
 
 /// Every sync op's class one the executor plays (`executor::plays`): a segment the executor could

@@ -492,7 +492,11 @@ fn step_record(s: &CudaStep) -> Value {
             expert_gemv(&g.gemv),
             splits(g.split),
         ),
-        CudaStep::ExpertGemvTcFp8(g) => ("gemv_fp8_b8 (per pair)", expert_gemv(g), Value::Null),
+        CudaStep::ExpertGemvTcFp8(g) => (
+            "the megakernel's expert down (gemv_fp8_b8, per pair)",
+            expert_gemv(g),
+            Value::Null,
+        ),
         CudaStep::ExpertGateUpAct(g) => (
             "expert_gate_up_gemv (bf16 or fp8, by its weight)",
             json!({"gate": expert_gemv(&g.fold.gate), "up": expert_gemv(&g.fold.up),
@@ -500,11 +504,10 @@ fn step_record(s: &CudaStep) -> Value {
             splits(g.split),
         ),
         CudaStep::ExpertGateUpTcFp8(t) => (
-            "act_quant_fp8 + gemv_fp8_b8 (per pair)",
+            "the megakernel's expert gate/up pair (gemv_fp8_b8 + act_quant_fp8's act, per pair)",
             json!({"fold": json!({"gate": expert_gemv(&t.fold.gate),
                                   "up": expert_gemv(&t.fold.up), "out": off(t.fold.out),
-                                  "act": act(t.fold.act)}),
-                   "q_act": off(t.q_act)}),
+                                  "act": act(t.fold.act)})}),
             Value::Null,
         ),
         CudaStep::ExpertCombine(c) => (

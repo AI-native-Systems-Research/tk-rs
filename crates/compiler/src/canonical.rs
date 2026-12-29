@@ -1758,8 +1758,9 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
 /// The decode fp8 GEMV `s` on the tensor cores when [`gemv_tc_takes`] takes its shape at one
 /// token row (FP8 S8 T2): a GEMV, a GEMV group, a gate/up of one row (its
 /// activation at most [`ACT_QUANT_MAX_COLS`] columns), an expert GEMV or expert gate/up over an
-/// fp8 bank. Every other step is as it was; a gate/up's quantization (its [`CudaStep::ActQuantFp8`],
-/// an expert gate/up's `q_act`) is [`quantize_fp8_inputs`]'s to place.
+/// fp8 bank. Every other step is as it was; a gate/up's quantization (its
+/// [`CudaStep::ActQuantFp8`], a dense pair's or the experts' over their picks) is
+/// [`quantize_fp8_inputs`]'s to place.
 fn gemv_tc(s: CudaStep) -> CudaStep {
     let fp8 = |w: MoeWeight| matches!(w, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own);
     match s {
@@ -1795,10 +1796,7 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
         {
             let (n, k) = fold.gate.n_k();
             match n <= ACT_QUANT_MAX_COLS && gemv_tc_takes([n, n, 0], k, fold.gate.top_k) {
-                true => CudaStep::ExpertGateUpTcFp8(ExpertGateUpTcFp8 {
-                    fold,
-                    q_act: fold.out,
-                }),
+                true => CudaStep::ExpertGateUpTcFp8(ExpertGateUpTcFp8 { fold }),
                 false => s,
             }
         }
@@ -1808,8 +1806,9 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
 
 /// The fp8 steps reading a quantized input (FP8 S2; S8 T2), each served from the quant
 /// scratch at the arena's end (`total`), in two slots: the first holds what a [`QuantRowsFp8`]
-/// writes, the second what a tensor-core gate/up's act + quantize writes (its `q_act`), each
-/// slot the largest such write's bytes. Before each reader (a grouped launch, a gate/up pair, an
+/// writes, the second what a tensor-core gate/up's act quantization writes (the
+/// [`CudaStep::ActQuantFp8`] after it, a dense pair's or the experts'), each slot the largest such
+/// write's bytes. Before each reader (a grouped launch, a gate/up pair, an
 /// expert GEMM or GEMV over an fp8 bank, a tensor-core GEMV), a [`QuantRowsFp8`] of its bf16
 /// input into the first slot, unless a slot already holds that input's rows with nothing written
 /// to them since (an expert up GEMM after its gate; the 27B's GDN a/b group after its qkvz group;
@@ -1842,6 +1841,7 @@ fn quantize_fp8_inputs(
         }
         let act = match s {
             CudaStep::GateUpTcFp8(t) => Some(t.act_quant(ArenaOffset(0))),
+            CudaStep::ExpertGateUpTcFp8(t) => Some(t.act_quant(ArenaOffset(0))),
             _ => s.quant_write(),
         };
         if let Some(q) = act {
@@ -1857,9 +1857,6 @@ fn quantize_fp8_inputs(
     let mut out = Vec::with_capacity(steps.len());
     let mut out_levels = Vec::with_capacity(levels.len());
     for (mut s, level) in steps.into_iter().zip(levels) {
-        if let CudaStep::ExpertGateUpTcFp8(t) = &mut s {
-            t.q_act = slots[1];
-        }
         if let CudaStep::ExpertActQuant(t) = &mut s {
             t.q_act = slots[1];
         }
@@ -1923,10 +1920,14 @@ fn quantize_fp8_inputs(
         }
         out.push(s);
         out_levels.push(level);
-        // A tensor-core gate/up's activation, quantized by the step after it into the second
-        // slot, which its down reads.
-        if let CudaStep::GateUpTcFp8(t) = s {
-            let q = t.act_quant(slots[1]);
+        // A tensor-core gate/up's activation (a dense pair's, or the experts' over their picks),
+        // quantized by the step after it into the second slot, which its down reads.
+        let act = match s {
+            CudaStep::GateUpTcFp8(t) => Some(t.act_quant(slots[1])),
+            CudaStep::ExpertGateUpTcFp8(t) => Some(t.act_quant(slots[1])),
+            _ => None,
+        };
+        if let Some(q) = act {
             out.push(CudaStep::ActQuantFp8(q));
             out_levels.push(level);
             live[1] = Some(q);

@@ -40,9 +40,17 @@
 //!   `act_quant_fp8.cu` computes it: every tile takes its row's amax from its pair's partials,
 //!   then `fp8_scale` and each element's `fp8_quant_pre` and e4m3 cast over its 2,048 columns.
 //!
+//! - **The expert forms** (`Template::GemvTcExpert`, `GateUpTcExpert`) are B8 and the pair over
+//!   `gemv_fp8_tc.cu`'s `EXPERT` contract, narrow: a tile is one pick's (`GemvTcArgs::pick_tiles`
+//!   a pick), its activation box row 0 the pick's row alone (the `[a_rows, 1, k]` view, every
+//!   other row TMA's zero fill), its weight rows its expert's (`topk[pick]`), its epilogue the one
+//!   column, stored at the pick's row: the legacy expert launch's CTA for that pick, bit for bit.
+//!
 //! [`executor_near_miss`] is the template ABI's near-miss (E5): the same executor whose B8 skips
 //! its internal ring release on a data predicate (a tile whose first weight scale is 0). Its waits
-//! are bounded, so the hang the skip causes is reported, never waited out.
+//! are bounded, so the hang the skip causes is reported, never waited out. It does not dispatch the
+//! expert forms: their arms alone spill its bounded waits' registers (8 bytes), and the near-miss
+//! tests the ring's release, which the dense B8 shares.
 #![no_std]
 
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
@@ -293,34 +301,45 @@ unsafe fn member_of(args: *const GemvTcArgs, tile: u32) -> (u32, u32) {
     }
 }
 
-/// The tile `tile` of a ring step: its block of activation rows, its member and its index in the
-/// member (a pair's member is its gate). A step on B8's box is one block (`template::wide_box`:
-/// the box takes every row of the steps it plays), so only the wide box's tiles divide.
+/// The tile `tile` of a ring step: its block of activation rows, its member, its index in the
+/// member (a pair's member is its gate), its pick and the pick's expert. A step on B8's box is one
+/// block (`template::wide_box`: the box takes every row of the steps it plays), so only the wide
+/// box's tiles divide. The expert form (`EXPERT`, `GemvTcArgs::pick_tiles`): the pick's tiles are
+/// its expert's, its block its activation row (`pick / row_div`); a dense tile's pick and expert
+/// are 0.
 #[inline(always)]
-unsafe fn tile_of<const N: u32, const PAIR: bool>(
+unsafe fn tile_of<const N: u32, const PAIR: bool, const EXPERT: bool>(
     args: *const GemvTcArgs,
     tile: u32,
-) -> (u32, u32, u32) {
-    let (block, at) = if N > B8.act_rows {
+) -> (u32, u32, u32, u32, u32) {
+    let (block, at, pick, expert) = if EXPERT {
+        unsafe {
+            let pick_tiles = (*args).pick_tiles;
+            let pick = tile / pick_tiles;
+            let expert = *((*args).topk as *const i32).add(pick as usize) as u32;
+            (pick / (*args).row_div, tile % pick_tiles, pick, expert)
+        }
+    } else if N > B8.act_rows {
         let block_tiles = unsafe { (*args).block_tiles };
-        (tile / block_tiles, tile % block_tiles)
+        (tile / block_tiles, tile % block_tiles, 0, 0)
     } else {
-        (0, tile)
+        (0, tile, 0, 0)
     };
     let (member, local) = if PAIR {
         (0, at)
     } else {
         unsafe { member_of(args, at) }
     };
-    (block, member, local)
+    (block, member, local, pick, expert)
 }
 
 /// One ring stage's loads, issued by the producer's lane 0 at ring stage `st`, K step `j` of a tile
-/// of activation block `block`, index `local` in its member, whose map is `w_map`: the
-/// activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer
-/// quantizes into the box: its columns to `k`, and at the play's `first` load the pair's partial
-/// row maxima, `executor::FOLD_LANDING`), then the weight tile (one box, or the pair's gate and up
-/// halves of each atom).
+/// of activation block `block`, weight tile `local` of its member's map `w_map`: the activation
+/// box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer quantizes into
+/// the box: its columns to `k`, and at the play's `first` load the pair's partial row maxima,
+/// `executor::FOLD_LANDING`; with `EXPERT`, depth `block` of the `[a_rows, 1, k]` view: its row
+/// alone, the box's other rows TMA's zero fill), then the weight tile (one box, or the pair's gate
+/// and up halves of each atom).
 #[inline(always)]
 unsafe fn ring_issue<
     const N: u32,
@@ -328,6 +347,7 @@ unsafe fn ring_issue<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const EXPERT: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -358,7 +378,12 @@ unsafe fn ring_issue<
             tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
             let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
-            tma::load_async(xs, x, Coord::new(0, 0, block as i32, j as i32), arrived);
+            let at = if EXPERT {
+                Coord::new(0, block as i32, 0, j as i32)
+            } else {
+                Coord::new(0, 0, block as i32, j as i32)
+            };
+            tma::load_async(xs, x, at, arrived);
         }
         let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
         if PAIR {
@@ -380,15 +405,21 @@ unsafe fn ring_issue<
     }
 }
 
-/// A tile's activation block, its index in its member, and its member's weight map.
+/// A tile's activation block, its weight tile in its member's map (an expert form's past its
+/// expert's first, `GemvTcArgs::expert_tiles` a expert), and its member's weight map.
 #[inline(always)]
-unsafe fn tile_coords<const N: u32, const PAIR: bool>(
+unsafe fn tile_coords<const N: u32, const PAIR: bool, const EXPERT: bool>(
     args: *const GemvTcArgs,
     tile: u32,
 ) -> (u32, u32, u64) {
     unsafe {
-        let (block, m, local) = tile_of::<N, PAIR>(args, tile);
-        (block, local, member(&raw const (*args).w_map, m))
+        let (block, m, local, _, expert) = tile_of::<N, PAIR, EXPERT>(args, tile);
+        let first = if EXPERT {
+            expert * (*args).expert_tiles
+        } else {
+            0
+        };
+        (block, first + local, member(&raw const (*args).w_map, m))
     }
 }
 
@@ -407,6 +438,7 @@ unsafe fn ring_produce<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const EXPERT: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -432,10 +464,10 @@ unsafe fn ring_produce<
                 unsafe {
                     let k_steps = (*args).k_steps;
                     let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
-                    let tile = tile_coords::<N, PAIR>(args, first + t);
+                    let tile = tile_coords::<N, PAIR, EXPERT>(args, first + t);
                     let st = GemvRing::<N, C, BLOCKS>::stage(at);
                     let first = at == ring_base;
-                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile);
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD, EXPERT>(l, args, (st, j, first), tile);
                 }
             }
             *issued = at + 1;
@@ -444,7 +476,7 @@ unsafe fn ring_produce<
     }
     let k_steps = unsafe { (*args).k_steps };
     for t in 0..count {
-        let tile = unsafe { tile_coords::<N, PAIR>(args, first + t) };
+        let tile = unsafe { tile_coords::<N, PAIR, EXPERT>(args, first + t) };
         for j in 0..k_steps {
             let at = ring_base + t * k_steps + j;
             if !refill(at) {
@@ -453,7 +485,9 @@ unsafe fn ring_produce<
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
-                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile) };
+                unsafe {
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD, EXPERT>(l, args, (st, j, first), tile)
+                };
             }
             *issued = at + 1;
         }
@@ -493,7 +527,9 @@ fn gelu_tanh_mul(g: f32, u: f32) -> f32 {
 /// `16·j + 8·(k / 2) + 2·(lane % 4) + e`) is one output: weight row by activation row, the
 /// activation rows past `m` unstored. `NARROW` (`template::narrow_epilogue`) holds only the values
 /// of the first [`NARROW_ROWS`] activation rows past the K loop, the others dropped at compile
-/// time. The near-miss skips its ring release for a tile whose first weight scale is 0.
+/// time. The expert form (`EXPERT`, narrow) stores column 0 alone, its pick's: output row the
+/// pick, at its activation row's scale, its weight rows and scales its expert's. The near-miss
+/// skips its ring release for a tile whose first weight scale is 0.
 #[inline(always)]
 unsafe fn ring_consume<
     const NEAR: bool,
@@ -504,6 +540,7 @@ unsafe fn ring_consume<
     const PAIR: bool,
     const FOLD: bool,
     const NARROW: bool,
+    const EXPERT: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -519,30 +556,53 @@ unsafe fn ring_consume<
     // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]).
     let mut fold_scale = 0.0f32;
     for t in 0..count {
-        let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
+        let (block, m, local, pick, expert) =
+            unsafe { tile_of::<N, PAIR, EXPERT>(args, first + t) };
         let first_row = if PAIR {
             local * GATE_UP_ROWS
         } else {
             local * B8.rows
         };
-        let s0 = unsafe { member(&raw const (*args).w_scale, m) } as *const f32;
+        // A member's scales, from its tile's expert's (`GemvTcArgs::expert_rows` a expert).
+        let s0 = unsafe {
+            let s = member(&raw const (*args).w_scale, m) as *const f32;
+            if EXPERT {
+                s.add((expert * (*args).expert_rows) as usize)
+            } else {
+                s
+            }
+        };
         let skip = NEAR && unsafe { *s0.add(first_row as usize) } == 0.0;
         // The epilogue's inputs, loaded before the K loop so their latency runs under it: the
         // thread's two weight rows' scales (`16·(w % H) + g` and `+ 8`, `H` the warps a member's
         // rows take), the up's same rows for a pair, each of its activation columns' scale and,
         // with a residual, each value's residual; only for the step's rows (a column past them is
         // never stored). The residual is the step's input: no step writes it while this one runs.
-        let (rows, a_scale) = unsafe { ((*args).m, (*args).a_scale as *const f32) };
+        // An expert tile's one column is its pick's: its output row the pick, its scale its
+        // activation row's (the box's row 0, `block`).
+        let (rows, a_scale) = unsafe {
+            let rows = if EXPERT { 1 } else { (*args).m };
+            (rows, (*args).a_scale as *const f32)
+        };
+        let (out_row, a_row) = if EXPERT { (pick, block) } else { (0, 0) };
         let half = if PAIR { w % 2 } else { w };
         let wrow = |k: u32| first_row + 16 * half + g + 8 * (k % 2);
-        let col = |j: u32, k: u32, e: u32| block * N + 16 * j + 8 * (k / 2) + 2 * q + e;
+        let col = |j: u32, k: u32, e: u32| {
+            let base = if EXPERT { 0 } else { block * N };
+            base + 16 * j + 8 * (k / 2) + 2 * q + e
+        };
         // Whether value `(j, k, ·)` is a column the epilogue takes: a constant once unrolled.
         let held = |j: u32, k: u32| !NARROW || 16 * j + 8 * (k / 2) < NARROW_ROWS;
         let mut w_s = [0f32; 2];
         let mut a_s = [[[0f32; 2]; 2]; ACC];
         unsafe {
             let s = if PAIR && w >= 2 {
-                (*args).w_scale[1] as *const f32
+                let up = (*args).w_scale[1] as *const f32;
+                if EXPERT {
+                    up.add((expert * (*args).expert_rows) as usize)
+                } else {
+                    up
+                }
             } else {
                 s0
             };
@@ -555,7 +615,8 @@ unsafe fn ring_consume<
                         let c = col(j as u32, 2 * kk, e);
                         if held(j as u32, 2 * kk) && c < rows {
                             if !FOLD {
-                                a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                                a_s[j][kk as usize][e as usize] =
+                                    *a_scale.add((a_row + c) as usize);
                             }
                         }
                     });
@@ -575,7 +636,7 @@ unsafe fn ring_consume<
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
                         if held(j as u32, k) && c < rows {
-                            let at = c as usize * n as usize + wrow(k) as usize;
+                            let at = (out_row + c) as usize * n as usize + wrow(k) as usize;
                             r[j][k as usize][e as usize] =
                                 fmath::from_bf16(unsafe { *residual.add(at) }.0);
                         }
@@ -698,7 +759,7 @@ unsafe fn ring_consume<
                                     silu_mul(gv, u)
                                 };
                                 let b = fmath::to_bf16(a);
-                                let at = c as usize * n as usize + wrow(k) as usize;
+                                let at = (out_row + c) as usize * n as usize + wrow(k) as usize;
                                 unsafe { *out.add(at) = Bf16(b) };
                                 let m = &mut mx[j][(k / 2) as usize][e as usize];
                                 *m = fmath::max(*m, fmath::abs(fmath::from_bf16(b)));
@@ -723,7 +784,7 @@ unsafe fn ring_consume<
                             }
                             let c = col(j as u32, 2 * kk, e);
                             if g == 0 && held(j as u32, 2 * kk) && c < rows {
-                                unsafe { *amax.add((c * parts + part) as usize) = v };
+                                unsafe { *amax.add(((out_row + c) * parts + part) as usize) = v };
                             }
                         });
                     });
@@ -743,7 +804,7 @@ unsafe fn ring_consume<
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
                         if held(j as u32, k) && c < rows {
-                            let at = c as usize * n as usize + wrow(k) as usize;
+                            let at = (out_row + c) as usize * n as usize + wrow(k) as usize;
                             let mut v = scaled(j, k, e);
                             if add != 0 {
                                 v = fmath::add(fmath::round_bf16(v), r[j][k as usize][e as usize]);
@@ -898,6 +959,7 @@ unsafe fn ring_play<
     const PAIR: bool,
     const FOLD: bool,
     const NARROW: bool,
+    const EXPERT: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -906,9 +968,9 @@ unsafe fn ring_play<
 ) {
     unsafe {
         if ROLE == PRODUCER {
-            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
+            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD, EXPERT>(l, args, tiles, issued);
         } else {
-            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
+            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW, EXPERT>(l, args, tiles);
         }
     }
 }
@@ -978,49 +1040,63 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 let tiles = (b, n, ring_base);
                 let template = (*args).template;
                 if template == TemplateId::GemvTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvQuantTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true, false>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if !NEAR && template == TemplateId::GemvTcExpert as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true, true>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if !NEAR && template == TemplateId::GateUpTcExpert as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true, true>(
                         l,
                         args,
                         tiles,

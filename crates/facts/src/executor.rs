@@ -220,10 +220,16 @@ pub enum TemplateId {
     GemvTcNarrow = 7,
     /// [`Self::GateUpTc`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
     GateUpTcNarrow = 8,
+    /// [`Self::GemvTc`] in the expert form ([`GemvTcArgs::topk`]): a tile is one pick's, its
+    /// activation row alone in the box's row 0 and its expert's weight rows, its epilogue that
+    /// one column.
+    GemvTcExpert = 9,
+    /// [`Self::GateUpTc`] in the expert form, as [`Self::GemvTcExpert`].
+    GateUpTcExpert = 10,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
-pub const STEP_BYTES: usize = 192;
+pub const STEP_BYTES: usize = 224;
 
 /// The stages of a lane's ring: one sequence of loads over every template the lane plays (its
 /// semaphores' phases), so every ring template takes them.
@@ -308,8 +314,18 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
 /// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows). A
 /// [`TemplateId::GemvQuantTc`] loads its pair's with its play's first stage: `parts` of them, and
-/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
-/// 64-aligned global memory the runtime encoded at load.
+/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four.
+///
+/// The expert forms ([`TemplateId::GemvTcExpert`], [`TemplateId::GateUpTcExpert`],
+/// `gemv_fp8_tc.cu`'s `EXPERT`) take `pick_tiles` tiles a pick, pick-major: tile `t` is pick
+/// `p = t / pick_tiles`'s tile `t % pick_tiles`, of expert `topk[p]` (an `i32` a pick). Its
+/// activation map is the `[a_rows, 1, k]` view (each row its own depth), so the box's row 0 is row
+/// `p / row_div` and its other rows TMA's zero fill; a member's map is the bank's `[experts · rows,
+/// k]` view, expert `e`'s rows from box row `e · expert_tiles`, and its scales `[experts · rows]`,
+/// from `e · expert_rows`. Its output row is `p`. A dense step's `topk` is 0.
+///
+/// Every address a device address; every map 64-aligned global memory the runtime encoded at
+/// load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcArgs {
@@ -334,7 +350,12 @@ pub struct GemvTcArgs {
     pub parts: u32,
     pub x_bf16: u64,
     pub k: u32,
-    pub _pad: u32,
+    pub pick_tiles: u32,
+    pub topk: u64,
+    pub row_div: u32,
+    pub expert_rows: u32,
+    pub expert_tiles: u32,
+    pub _pad: [u32; 3],
 }
 
 impl GemvTcArgs {
@@ -363,7 +384,7 @@ pub struct QuantActArgs {
     pub q: u64,
     pub scale: u64,
     pub amax: u64,
-    pub _pad: [u64; 17],
+    pub _pad: [u64; 21],
 }
 
 const _: () = assert!(
@@ -423,7 +444,7 @@ mod tests {
         assert_eq!(THREADS, 384);
         assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
         assert_eq!(core::mem::size_of::<Op>(), 32);
-        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 192);
+        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 224);
     }
 
     #[test]

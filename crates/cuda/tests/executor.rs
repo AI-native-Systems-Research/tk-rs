@@ -21,6 +21,10 @@
 //!   and deadlock check the compiler's, against the legacy chain's launches on the same rows
 //!   (B8 at `pairs = m` into f32, `act_quant_fp8`, B8 for the down) bit for bit; each layer timed
 //!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
+//! - The routed experts' MLP (#86, #87): the expert gate/up → its act quantization over the picks'
+//!   rows → the expert down, one program over an fp8 bank at the 35B's and Gemma's shapes, against
+//!   the legacy chain (B8's expert form into f32, `act_quant_fp8`, B8's expert form for the down)
+//!   bit for bit; timed against it in three cache modes.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -34,12 +38,13 @@ use std::time::Instant;
 
 use common::fp8::quantize_rows;
 use common::numerics::bf16_inputs;
-use scratchy_target_cuda::kernels::{self, B8Store};
+use scratchy_target_cuda::kernels::{self, B8Experts, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
-    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
+    CudaStep, ExpertGateUpActBf16, ExpertGateUpTcFp8, ExpertGemvBf16, ExpertProjection,
+    GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16, GemvSplit,
+    GroupMember, MoeWeight, PairRows, QuantRowsFp8, fp8_moe_layout, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
@@ -441,6 +446,13 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: CudaEvent) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     fn cudaEventDestroy(event: CudaEvent) -> i32;
+    fn cudaMalloc(ptr: *mut *mut std::ffi::c_void, bytes: usize) -> i32;
+    fn cudaMemsetAsync(
+        ptr: *mut std::ffi::c_void,
+        value: i32,
+        bytes: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 type CudaEvent = *mut std::ffi::c_void;
@@ -937,4 +949,376 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
             );
         }
     }
+}
+
+/// One MoE layer's routed experts at decode: `experts` in an fp8 bank (`step::fp8_moe_layout`,
+/// with the router when `router`), `hidden` and `inter` wide, `top_k` picks of the one token row.
+#[derive(Clone, Copy)]
+struct Moe {
+    name: &'static str,
+    experts: u32,
+    hidden: u32,
+    inter: u32,
+    top_k: u32,
+    act: GatedOp,
+    router: bool,
+}
+
+/// The MoE's arena slots (`MLP_SLOT` apart): the picks' experts beside [`Mlp`]'s.
+const MOE_TOPK: u64 = MLP_RESIDUAL;
+
+impl Moe {
+    /// Projection `proj` of the bank (weight 0) as the decode lowering emits it.
+    fn gemv(&self, proj: ExpertProjection) -> ExpertGemvBf16 {
+        let at = |s: u64| ArenaOffset(s * MLP_SLOT);
+        let (a, rows, c) = match proj {
+            ExpertProjection::Down => (MLP_Q_ACT, PairRows::Pair, MLP_OUT),
+            ExpertProjection::Gate | ExpertProjection::Up => (MLP_IN, PairRows::Token, MLP_ACT),
+        };
+        ExpertGemvBf16 {
+            a: at(a),
+            rows,
+            bundle: WeightIx(0),
+            weight: match self.router {
+                true => MoeWeight::Fp8Bundle,
+                false => MoeWeight::Fp8Own,
+            },
+            proj,
+            topk_idx: at(MOE_TOPK),
+            c: at(c),
+            m: 1,
+            top_k: self.top_k,
+            experts: self.experts,
+            hidden: self.hidden,
+            inter: self.inter,
+        }
+    }
+
+    /// The three steps the decode lowering emits (`canonical`'s `gemv_tc` and
+    /// `quantize_fp8_inputs`): the expert gate/up, its act's quantization over the picks' rows,
+    /// the expert down.
+    fn steps(&self) -> [CudaStep; 3] {
+        let pair = ExpertGateUpTcFp8 {
+            fold: ExpertGateUpActBf16 {
+                gate: self.gemv(ExpertProjection::Gate),
+                up: self.gemv(ExpertProjection::Up),
+                out: ArenaOffset(MLP_ACT * MLP_SLOT),
+                act: self.act,
+            },
+        };
+        [
+            CudaStep::ExpertGateUpTcFp8(pair),
+            CudaStep::ActQuantFp8(pair.act_quant(ArenaOffset(MLP_Q_ACT * MLP_SLOT))),
+            CudaStep::ExpertGemvTcFp8(self.gemv(ExpertProjection::Down)),
+        ]
+    }
+
+    /// The bank's bytes: the router's (zero), then every expert's e4m3 gate/up and down rows and
+    /// their f32 scales, at the layout's offsets.
+    fn bank(&self) -> Vec<u8> {
+        let l = fp8_moe_layout(self.experts, self.hidden, self.inter, self.router).unwrap();
+        let (e, h, i) = (
+            self.experts as usize,
+            self.hidden as usize,
+            self.inter as usize,
+        );
+        let mut b = vec![0u8; l.experts.bytes as usize];
+        let mut next = stream(0xBA4C ^ u64::from(self.experts));
+        for (at, len) in [
+            (l.experts.gate_up, e * 2 * i * h),
+            (l.experts.down, e * h * i),
+        ] {
+            for x in &mut b[at as usize..][..len] {
+                let z = next();
+                let v = (z % 0x7F) as u8;
+                *x = if z & (1 << 40) != 0 { v | 0x80 } else { v };
+            }
+        }
+        for (at, rows) in [(l.gate_up_scale, e * 2 * i), (l.down_scale, e * h)] {
+            for r in 0..rows {
+                let s = (1.0 + (next() % 1024) as f32 / 512.0) / 1024.0;
+                b[at as usize + 4 * r..][..4].copy_from_slice(&s.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// The picks' experts: spread over the bank, its first and last among them, one repeated.
+    fn topk(&self) -> Vec<i32> {
+        let e = self.experts as i32;
+        let mut t: Vec<i32> = (0..self.top_k as i32).map(|p| (p * 37 + 5) % e).collect();
+        t[0] = e - 1;
+        t[1] = 0;
+        t[2] = t[3];
+        t
+    }
+
+    /// The layer's bytes floor: the picks' experts' weights (e4m3 and scales) once, the token row
+    /// read, the act written and read back as bf16, its quantization written and read back, the
+    /// output written; over 3.35 TB/s, in µs.
+    fn floor_us(&self) -> f64 {
+        let (h, i) = (u64::from(self.hidden), u64::from(self.inter));
+        let mut picked = self.topk();
+        picked.sort_unstable();
+        picked.dedup();
+        let p = u64::from(self.top_k);
+        let w = picked.len() as u64 * (3 * h * i + 4 * (2 * i + h));
+        let acts = (h + 4) + 2 * (p * i * 2) + 2 * (p * (i + 4)) + p * h * 2;
+        (w + acts) as f64 / 3.35e12 * 1e6
+    }
+}
+
+/// The MoE's world: the arena (`MLP_SLOTS` slots, poisoned 0xA5) with the token's quantized row
+/// and the picks' experts, and the bank.
+fn moe_world(device: &CudaDevice, moe: &Moe, bank: &[u8], seed: u64) -> World {
+    let mut arena = vec![0xA5u8; (MLP_SLOTS * MLP_SLOT) as usize];
+    let x = bf16_inputs(moe.hidden as usize, seed);
+    let q = quant_rows_bytes(&x, 1, moe.hidden);
+    arena[..q.len()].copy_from_slice(&q);
+    let t = (MOE_TOPK * MLP_SLOT) as usize;
+    for (p, e) in moe.topk().iter().enumerate() {
+        arena[t + 4 * p..][..4].copy_from_slice(&e.to_le_bytes());
+    }
+    World {
+        arena: DeviceBuffer::upload_bytes(device, &arena).unwrap(),
+        weights: vec![DeviceBuffer::upload_bytes(device, bank).unwrap()],
+    }
+}
+
+/// The legacy chain of `steps` (the worker's expert launches before the port): B8's expert form
+/// over the token row into the f32 gate and up rows (`row_div = top_k`), `act_quant_fp8` of the
+/// picks' rows into the act and its quantization, B8's expert form over the picks' rows for the
+/// down (`row_div = 1`). On the legacy default stream, not waited for.
+fn moe_legacy_async(w: &World, moe: &Moe, steps: &[CudaStep; 3]) {
+    let slot = |s: u64| w.arena.ptr().wrapping_byte_add((s * MLP_SLOT) as usize);
+    let off = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
+    let l = fp8_moe_layout(moe.experts, moe.hidden, moe.inter, moe.router).unwrap();
+    let bank = |at: u64| {
+        w.weights[0]
+            .ptr()
+            .wrapping_byte_add(at as usize)
+            .cast_const()
+    };
+    let rows = |a: ArenaOffset, m: u32, k: u32| {
+        let at = QuantRowsFp8 {
+            x: a,
+            q: a,
+            rows: m,
+            cols: k,
+        }
+        .scale_at()
+        .unwrap();
+        (off(a).cast_const(), off(ArenaOffset(a.0 + at)).cast_const())
+    };
+    let [
+        CudaStep::ExpertGateUpTcFp8(t),
+        CudaStep::ActQuantFp8(q),
+        CudaStep::ExpertGemvTcFp8(d),
+    ] = *steps
+    else {
+        unreachable!("a MoE's steps")
+    };
+    let (h, i) = (u64::from(moe.hidden), u64::from(moe.inter));
+    let (pairs, n) = (moe.top_k, moe.inter);
+    let (gate, up) = (slot(MLP_GATE_F32), slot(MLP_UP_F32));
+    let experts = |expert_rows| {
+        Some(B8Experts {
+            topk_idx: slot(MOE_TOPK).cast_const(),
+            experts: moe.experts,
+            expert_rows,
+        })
+    };
+    let (x, xs) = rows(t.fold.gate.a, 1, moe.hidden);
+    let (qa, sa) = rows(q.q, q.rows, q.cols);
+    let (dx, ds) = rows(d.a, pairs, moe.inter);
+    // SAFETY: every pointer is the arena's or the bank's (its regions at the layout's offsets),
+    // each slot wider than its operand; the launches are the worker's legacy arms on the default
+    // stream.
+    unsafe {
+        kernels::gemv_fp8_b8(
+            (x, xs, 1),
+            &[
+                ((bank(l.experts.gate_up), bank(l.gate_up_scale)), gate, n),
+                (
+                    (
+                        bank(l.experts.gate_up + i * h),
+                        bank(l.gate_up_scale + 4 * i),
+                    ),
+                    up,
+                    n,
+                ),
+            ],
+            moe.hidden,
+            (pairs, moe.top_k, experts(2 * moe.inter)),
+            B8Store::F32,
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy expert gate/up");
+        kernels::act_quant_fp8(
+            (gate.cast_const(), up.cast_const()),
+            (qa.cast_mut(), sa.cast_mut(), off(t.fold.out)),
+            (q.rows, q.cols),
+            t.fold.act.code(),
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy act + quantize");
+        kernels::gemv_fp8_b8(
+            (dx, ds, pairs),
+            &[(
+                (bank(l.experts.down), bank(l.down_scale)),
+                off(d.c),
+                moe.hidden,
+            )],
+            moe.inter,
+            (pairs, 1, experts(moe.hidden)),
+            B8Store::Bf16 { residual: None },
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy expert down");
+    }
+}
+
+/// The routed experts of the FP8 decode tapes: the 35B's (its router in the bank) and Gemma's
+/// (the down's K tail).
+const MOES: [Moe; 2] = [
+    Moe {
+        name: "35b",
+        experts: 256,
+        hidden: 2048,
+        inter: 512,
+        top_k: 8,
+        act: GatedOp::Silu,
+        router: true,
+    },
+    Moe {
+        name: "gemma",
+        experts: 128,
+        hidden: 2816,
+        inter: 704,
+        top_k: 8,
+        act: GatedOp::Gelu,
+        router: false,
+    },
+];
+
+#[test]
+fn the_experts_mlp_plays_the_legacy_chains_bits_and_is_timed() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    // Decode's cache mode evicts the executor's instructions by playing the near-miss entry,
+    // over a dense step (the near-miss does not dispatch the expert forms).
+    let evict = DeviceSegment::upload(
+        &device,
+        segment(&[flush_step]),
+        &[flush_step],
+        flush.operands(),
+    )
+    .expect("upload");
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: a plain allocation into a local out-pointer, freed with the process.
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
+    let mut failed = 0;
+    for moe in &MOES {
+        let bank = moe.bank();
+        let steps = moe.steps();
+        let seg = segment(&steps);
+        let waits: Vec<&[u32]> = seg.steps.iter().map(|s| s.waits).collect();
+        assert_eq!(
+            waits,
+            [&[][..], &[0], &[1]],
+            "{}: one segment of the MoE",
+            moe.name
+        );
+        let theirs = moe_world(&device, moe, &bank, 61);
+        {
+            let _bound = device.bind().unwrap();
+            moe_legacy_async(&theirs, moe, &steps);
+            sync(&device);
+        }
+        let ours = moe_world(&device, moe, &bank, 61);
+        let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
+        // Three launches, the last's bits read: every launch writes each pick's partial row
+        // maxima again (`executor::amax_parts`).
+        for _ in 0..3 {
+            play(&device, &dev, Entry::Executor);
+        }
+        let (h, i, p) = (moe.hidden as usize, moe.inter as usize, moe.top_k as usize);
+        let q_bytes = QuantRowsFp8 {
+            x: ArenaOffset(0),
+            q: ArenaOffset(0),
+            rows: moe.top_k,
+            cols: moe.inter,
+        }
+        .bytes()
+        .unwrap() as usize;
+        let mut line = format!("EXEC_MOE {}", moe.name);
+        let mut ok = true;
+        for (what, at, len) in [
+            ("act", MLP_ACT, 2 * p * i),
+            ("q_act", MLP_Q_ACT, q_bytes),
+            ("out", MLP_OUT, 2 * p * h),
+        ] {
+            let (a, b) = (
+                ours.read(at * MLP_SLOT, len),
+                theirs.read(at * MLP_SLOT, len),
+            );
+            assert!(
+                b.iter().any(|&x| x != 0xA5),
+                "{}: the legacy chain wrote its {what}",
+                moe.name
+            );
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            ok &= diff == 0;
+            line += &format!(" {what} {diff}");
+        }
+        println!(
+            "{line} bytes differ: {}",
+            if ok { "IDENTICAL" } else { "DIFFERS" }
+        );
+        failed += u32::from(!ok);
+        let bound = device.bind().unwrap();
+        // Each cache mode: warm (back to back); L2 flushed (a 125 MB legacy GEMV first); decode's
+        // (an 8 GB write past L2 and the TLB's reach, then other code: the near-miss entry, which
+        // evicts the executor's instructions).
+        for mode in ["warm", "flushed", "decode"] {
+            let before = || match mode {
+                "warm" => {}
+                "flushed" => legacy_async(&flush, &flush_step),
+                _ => unsafe {
+                    assert_eq!(
+                        cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()),
+                        0,
+                        "memset"
+                    );
+                    device
+                        .executor()
+                        .launch(&bound, Entry::NearMiss, &evict, std::ptr::null_mut())
+                        .expect("the near-miss launch");
+                },
+            };
+            let t_ours = timed(before, || unsafe {
+                device
+                    .executor()
+                    .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            });
+            let t_theirs = timed(before, || moe_legacy_async(&ours, moe, &steps));
+            let floor = moe.floor_us();
+            println!(
+                "EXEC_MOE_TIME {} {mode} executor_us {t_ours:.2} legacy_us {t_theirs:.2} floor_us \
+                 {floor:.2} ratio {:.3}",
+                moe.name,
+                t_ours / t_theirs
+            );
+        }
+    }
+    assert_eq!(failed, 0, "every MoE bit-identical to the legacy chain");
 }

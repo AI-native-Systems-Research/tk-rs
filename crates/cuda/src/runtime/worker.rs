@@ -47,14 +47,13 @@ use crate::rotary::{prebuilt_rotary_rows, rotary_rows_with_freq_dim};
 use crate::step::{
     ARGMAX_CHUNK, ATTN_D512_BF16_HEAD_DIM, ATTN_PREFILL_BF16_HEAD_DIM, AddBf16, AttnDecodeBf16,
     AttnDecodeSplit, AttnPrefillBf16, CudaStep, EmbedBf16, ExpertCombineBf16, ExpertGateUpActBf16,
-    ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16, ExpertGemvBf16,
-    ExpertGemvSplitBf16, ExpertProjection, ExpertSortBf16, GateApplyBf16, GateScaleBf16,
-    GateSplitBf16, GateUpKernel, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16, GdnScan,
-    GemmBf16, GemvBf16, GemvGroupBf16, GemvSplit, GroupMember, LayerScaleBf16, MOE_ROUTE_EXPERTS,
-    MatmulKernel, MoeRouteBf16, MoeWeight, NormAddBf16, NormKernel, PairRows, QuantRowsFp8,
-    RmsNormBf16, RmsNormUnitBf16, RopeAppendBf16, RopeBf16, RouteProgram, RouterLogitsBf16,
-    ScaleBf16, SiluMulBf16, SoftCapBf16, attn_decode_split_scratch_bytes, fp8_moe_layout,
-    fp8_weight,
+    ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16,
+    ExpertProjection, ExpertSortBf16, GateApplyBf16, GateScaleBf16, GateSplitBf16, GateUpKernel,
+    GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16, GdnScan, GemmBf16, GemvBf16,
+    GemvGroupBf16, GemvSplit, GroupMember, LayerScaleBf16, MOE_ROUTE_EXPERTS, MatmulKernel,
+    MoeRouteBf16, MoeWeight, NormAddBf16, NormKernel, PairRows, QuantRowsFp8, RmsNormBf16,
+    RmsNormUnitBf16, RopeAppendBf16, RopeBf16, RouteProgram, RouterLogitsBf16, ScaleBf16,
+    SiluMulBf16, SoftCapBf16, attn_decode_split_scratch_bytes, fp8_moe_layout, fp8_weight,
 };
 use crate::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, CudaTape, GdnTape, GreedyArgmax,
@@ -1758,12 +1757,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     | CudaStep::GemvGroupTcFp8(_)
                     | CudaStep::GateUpTcFp8(_)
                     | CudaStep::ActQuantFp8(_)
-                    | CudaStep::GemvQuantTcFp8(_) => {
+                    | CudaStep::GemvQuantTcFp8(_)
+                    | CudaStep::ExpertGemvTcFp8(_)
+                    | CudaStep::ExpertGateUpTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
-                    }
-                    CudaStep::ExpertGemvTcFp8(g) => Self::expert_gemv_tc(&g, slot, weights, stream),
-                    CudaStep::ExpertGateUpTcFp8(t) => {
-                        Self::expert_gate_up_tc(&t, slot, partials, weights, stream)
                     }
                     CudaStep::GemmFp8(GemmBf16 {
                         a, b, c, m, n, k, ..
@@ -3297,111 +3294,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 slot(g.c),
                 (g.max_tiles, n, k, g.experts, expert_rows),
                 g.n_tile,
-                stream.0,
-            )
-        }
-    }
-
-    /// A tensor-core expert GEMV (FP8 S8 T2): B8's expert form over the fp8 bank, the token row
-    /// (its `top_k` pairs) or the pairs' own rows, quantized in the quant scratch.
-    fn expert_gemv_tc(
-        g: &ExpertGemvBf16,
-        slot: impl Fn(ArenaOffset) -> *mut c_void,
-        weights: &[DeviceBuffer],
-        stream: &Queue<'_>,
-    ) -> Result<(), KernelError> {
-        let (n, k) = g.n_k();
-        let refused = KernelError::MoeShape {
-            kernel: "gemv_fp8_b8",
-            dims: [g.m, g.top_k, n, k],
-        };
-        let Some((b, expert_rows)) = Self::fp8_expert_slab(
-            weights,
-            (g.bundle, g.weight),
-            g.proj,
-            (g.experts, g.hidden, g.inter),
-        ) else {
-            return Err(refused);
-        };
-        let pairs = g.m.checked_mul(g.top_k).ok_or(refused)?;
-        let (a_rows, row_div) = match g.rows {
-            PairRows::Token => (g.m, g.top_k),
-            PairRows::Pair => (pairs, 1),
-        };
-        let (q, scale) = Self::fp8_rows(&slot, g.a, a_rows, k);
-        let experts = kernels::B8Experts {
-            topk_idx: slot(g.topk_idx).cast_const(),
-            experts: g.experts,
-            expert_rows,
-        };
-        // SAFETY: as `expert_gemv`'s fp8 launch, with the quantized rows (the quant scratch) in
-        // place of the bf16 ones.
-        unsafe {
-            kernels::gemv_fp8_b8(
-                (q, scale, a_rows),
-                &[(b, slot(g.c), n)],
-                k,
-                (pairs, row_div, Some(experts)),
-                kernels::B8Store::Bf16 { residual: None },
-                stream.0,
-            )
-        }
-    }
-
-    /// A tensor-core expert gate/up (FP8 S8 T2): B8's expert form for the gate and the up (f32,
-    /// into the GEMV scratch), then the act + quantize of the pairs' rows into `out` and `q_act`.
-    fn expert_gate_up_tc(
-        t: &ExpertGateUpTcFp8,
-        slot: impl Fn(ArenaOffset) -> *mut c_void,
-        partials: *mut c_void,
-        weights: &[DeviceBuffer],
-        stream: &Queue<'_>,
-    ) -> Result<(), KernelError> {
-        let g = t.fold.gate;
-        let (n, k) = g.n_k();
-        let refused = KernelError::MoeShape {
-            kernel: "gemv_fp8_b8",
-            dims: [g.m, g.top_k, n, k],
-        };
-        let slab = |p: &ExpertGemvBf16| {
-            Self::fp8_expert_slab(
-                weights,
-                (p.bundle, p.weight),
-                p.proj,
-                (p.experts, p.hidden, p.inter),
-            )
-        };
-        let (Some((gate_w, expert_rows)), Some((up_w, _))) = (slab(&g), slab(&t.fold.up)) else {
-            return Err(refused);
-        };
-        let pairs = g.m.checked_mul(g.top_k).ok_or(refused)?;
-        let up_at =
-            (u64::from(pairs) * u64::from(n) * 4).next_multiple_of(CUDA_ARENA_ALIGN) as usize;
-        let (gate, up) = (partials, partials.wrapping_byte_add(up_at));
-        let (q, scale) = Self::fp8_rows(&slot, g.a, g.m, k);
-        let (q_act, s_act) = Self::fp8_rows(&slot, t.q_act, pairs, n);
-        let experts = kernels::B8Experts {
-            topk_idx: slot(g.topk_idx).cast_const(),
-            experts: g.experts,
-            expert_rows,
-        };
-        // SAFETY: as `expert_gemv_tc`'s for the gate and the up (the GEMV scratch holds both f32
-        // rows, `validate` checked its bytes), then the act + quantize: `out` (`pairs·n` bf16) and
-        // `q_act` (the quant scratch's second slot, its bytes then its scales).
-        unsafe {
-            kernels::gemv_fp8_b8(
-                (q, scale, g.m),
-                &[(gate_w, gate, n), (up_w, up, n)],
-                k,
-                (pairs, g.top_k, Some(experts)),
-                kernels::B8Store::F32,
-                stream.0,
-            )?;
-            kernels::act_quant_fp8(
-                (gate.cast_const(), up.cast_const()),
-                (q_act.cast_mut(), s_act.cast_mut(), slot(t.fold.out)),
-                (pairs, n),
-                t.fold.act.code(),
                 stream.0,
             )
         }

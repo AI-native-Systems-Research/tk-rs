@@ -6,8 +6,9 @@ use scratchy_target_cuda::executor::{FOLD_LANDING, amax_parts};
 use scratchy_target_cuda::machine::WarpRole;
 use scratchy_target_cuda::program::{Entry, PROGRAM_SMS, SyncOp, Template};
 use scratchy_target_cuda::step::{
-    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16, act_quant_fold_takes,
+    CudaStep, ExpertGateUpActBf16, ExpertGateUpTcFp8, ExpertGemvBf16, ExpertProjection,
+    GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16, GemvSplit,
+    GroupMember, MoeWeight, PairRows, QuantRowsFp8, RmsNormBf16, act_quant_fold_takes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
@@ -423,6 +424,113 @@ fn a_steps_tiles_spread_evenly_over_the_grid() {
     assert!(
         twos.windows(2).all(|w| w[1] - w[0] >= SMS / 4 - 1),
         "{twos:?}"
+    );
+}
+
+/// The routed experts' projection `proj` of a MoE of `hidden` and `inter` (8 picks of 1 row over
+/// 128 experts): the gate and up over the token row in MLP slot 0, into slot 1; the down over the
+/// picks' quantized act rows in slot 2, into slot 3.
+fn expert(proj: ExpertProjection, hidden: u32, inter: u32) -> ExpertGemvBf16 {
+    let (a, rows, c) = match proj {
+        ExpertProjection::Down => (2, PairRows::Pair, 3),
+        ExpertProjection::Gate | ExpertProjection::Up => (0, PairRows::Token, 1),
+    };
+    ExpertGemvBf16 {
+        a: ArenaOffset(a * MLP_SLOT),
+        rows,
+        bundle: WeightIx(0),
+        weight: MoeWeight::Fp8Own,
+        proj,
+        topk_idx: ArenaOffset(4 * MLP_SLOT),
+        c: ArenaOffset(c * MLP_SLOT),
+        m: 1,
+        top_k: 8,
+        experts: 128,
+        hidden,
+        inter,
+    }
+}
+
+/// The routed experts' gate/up, act quantization and down of [`expert`]'s MoE.
+fn expert_mlp(hidden: u32, inter: u32) -> [CudaStep; 3] {
+    let t = ExpertGateUpTcFp8 {
+        fold: ExpertGateUpActBf16 {
+            gate: expert(ExpertProjection::Gate, hidden, inter),
+            up: expert(ExpertProjection::Up, hidden, inter),
+            out: ArenaOffset(MLP_SLOT),
+            act: GatedOp::Silu,
+        },
+    };
+    [
+        CudaStep::ExpertGateUpTcFp8(t),
+        CudaStep::ActQuantFp8(t.act_quant(ArenaOffset(2 * MLP_SLOT))),
+        CudaStep::ExpertGemvTcFp8(expert(ExpertProjection::Down, hidden, inter)),
+    ]
+}
+
+#[test]
+fn the_experts_mlp_is_one_segment_a_tile_a_pick() {
+    // The match, at the 35B's and Gemma's shapes: the expert forms tile each pick's expert (the
+    // pair's 32 gate rows, B8's 64 rows), the quantization takes the picks' rows, and the down
+    // waits on the quantization, the quantization on the pair.
+    for (hidden, inter) in [(2048, 512), (2816, 704)] {
+        let steps = expert_mlp(hidden, inter);
+        let ported: Vec<_> = (steps.iter())
+            .map(|s| template_of(s).map(|p| (p.template, p.tiles)))
+            .collect();
+        assert_eq!(
+            ported,
+            [
+                Some((Template::GateUpTcExpert, 8 * B8.pair_tiles(inter))),
+                Some((Template::QuantAct, ACT_QUANT.tiles(8, inter))),
+                Some((Template::GemvTcExpert, 8 * B8.tiles(hidden))),
+            ]
+        );
+        let segments = program(&steps, &flat(&steps)).unwrap();
+        let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+            panic!("{hidden}x{inter}: one segment, got {segments:?}")
+        };
+        let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+        assert_eq!(waits, [&[][..], &[0], &[1]], "{hidden}x{inter}");
+    }
+}
+
+#[test]
+fn an_expert_form_whose_rows_are_not_whole_tiles_is_refused() {
+    // Near-misses: a down of 32 rows past B8's tiles; a gate/up of 16 rows past the pair's. Each
+    // last tile of an expert would read the next expert's rows.
+    let down = CudaStep::ExpertGemvTcFp8(expert(ExpertProjection::Down, 2048 + 32, 512));
+    assert_eq!(
+        program(&[down], &[0]),
+        Err(ProgramError::ExpertTiles { step: 0 })
+    );
+    let [pair, ..] = expert_mlp(2048, 512 + 16);
+    assert_eq!(
+        program(&[pair], &[0]),
+        Err(ProgramError::ExpertTiles { step: 0 })
+    );
+    // The match beside them: a pair of whole 32-row tiles that are not whole 64-row ones.
+    let [pair, ..] = expert_mlp(2048, 512 + 32);
+    assert!(program(&[pair], &[0]).is_ok());
+}
+
+#[test]
+fn an_experts_act_quantization_takes_its_pairs_row_maxima_from_its_segment() {
+    // The match is the experts' MLP above. Near-misses: the quantization of the token's rows (one
+    // row, not the picks'); a dense pair's act at the experts' act's offset.
+    let [pair, quant, _] = expert_mlp(2048, 512);
+    let CudaStep::ActQuantFp8(q) = quant else {
+        unreachable!()
+    };
+    let token = CudaStep::ActQuantFp8(QuantRowsFp8 { rows: 1, ..q });
+    assert_eq!(
+        program(&[pair, token], &flat(&[pair, token])),
+        Err(ProgramError::Unpaired { step: 1 })
+    );
+    let dense = CudaStep::GateUpTcFp8(gate_up(1, 512, 2048));
+    assert_eq!(
+        program(&[dense, quant], &flat(&[dense, quant])),
+        Err(ProgramError::Unpaired { step: 1 })
     );
 }
 

@@ -2143,8 +2143,11 @@ impl CudaTape {
         };
         // The quant write before an fp8 expert GEMM reads that GEMM's input rows (inside the
         // sorted or the activation rows) and writes the quant scratch; `check_moe_step` checks
-        // the rows are the GEMM's.
-        if let (CudaStep::QuantRowsFp8(_), Some(moe), Some(read)) = (s, self.moe, e.reads[0]) {
+        // the rows are the GEMM's. A tensor-core expert gate/up's act quantization reads its act,
+        // the activation rows, the same way.
+        if let (CudaStep::QuantRowsFp8(_) | CudaStep::ActQuantFp8(_), Some(moe), Some(read)) =
+            (s, self.moe, e.reads[0])
+        {
             let rows = [moe.sort.map(|t| t.rows), Some(moe.act)];
             let inside = |r: &Option<ArenaSpan>| {
                 r.is_some_and(|r| r.offset == read.offset && read.bytes <= r.bytes)

@@ -28,8 +28,8 @@ use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
 use crate::step::act_quant_fold_takes;
 use crate::template::{
-    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvTcShape,
-    Lanes, narrow_epilogue, wide_box,
+    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GATE_UP_ROWS,
+    GemvTcShape, Lanes, narrow_epilogue, wide_box,
 };
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -60,6 +60,13 @@ pub enum Template {
     /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight and the
     /// stage's bf16 chunk of the act. Its one row takes the narrow epilogue.
     GemvQuantTc,
+    /// [`Self::GemvTcNarrow`] in the expert form (`step::CudaStep::ExpertGemvTcFp8`): a tile is
+    /// 64 output rows of one pick's expert, against that pick's activation row alone; its
+    /// epilogue the pick's column.
+    GemvTcExpert,
+    /// [`Self::GateUpTcNarrow`] in the expert form (`step::CudaStep::ExpertGateUpTcFp8`), as
+    /// [`Self::GemvTcExpert`]: a tile is 32 gate rows and the same 32 up rows of one pick's expert.
+    GateUpTcExpert,
 }
 
 const _: () = {
@@ -105,7 +112,9 @@ impl Template {
             | Self::GemvTcNarrow
             | Self::GateUpTc
             | Self::GateUpTcNarrow
-            | Self::GemvQuantTc => Some(&B8),
+            | Self::GemvQuantTc
+            | Self::GemvTcExpert
+            | Self::GateUpTcExpert => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::QuantAct => None,
         }
@@ -125,7 +134,9 @@ impl Template {
             | Self::GateUpTc
             | Self::GateUpTcNarrow
             | Self::GateUpTcWide
-            | Self::GemvQuantTc => TileOps {
+            | Self::GemvQuantTc
+            | Self::GemvTcExpert
+            | Self::GateUpTcExpert => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
@@ -141,9 +152,11 @@ impl Template {
     /// executor's warp roles and shared memory where it is declared).
     pub const fn lanes(self) -> Lanes {
         match self {
-            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc => B8_LANES,
+            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc | Self::GemvTcExpert => B8_LANES,
             Self::GemvTcWide => B8_WIDE_LANES,
-            Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide => GATE_UP_LANES,
+            Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide | Self::GateUpTcExpert => {
+                GATE_UP_LANES
+            }
             Self::QuantAct => ACT_QUANT_LANES,
         }
     }
@@ -192,6 +205,21 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             Some(ring(Template::gate_up(g.m), B8.pair_tiles(g.n), g.m, g.k))
         }
         CudaStep::GemvQuantTcFp8(g) => Some(ring(Template::GemvQuantTc, B8.tiles(g.n), g.m, g.k)),
+        // A pick's tiles a pick, each against its own activation row (one block).
+        CudaStep::ExpertGemvTcFp8(g) => {
+            let (n, k) = g.n_k();
+            Some(ring(Template::GemvTcExpert, B8.tiles(n) * g.pairs(), 1, k))
+        }
+        CudaStep::ExpertGateUpTcFp8(t) => {
+            let g = t.fold.gate;
+            let (n, k) = g.n_k();
+            Some(ring(
+                Template::GateUpTcExpert,
+                B8.pair_tiles(n) * g.pairs(),
+                1,
+                k,
+            ))
+        }
         CudaStep::ActQuantFp8(q) => Some(Ported {
             template: Template::QuantAct,
             tiles: ACT_QUANT.tiles(q.rows, q.cols),
@@ -199,6 +227,19 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
         }),
         _ => None,
     }
+}
+
+/// Whether an expert form's step (`step::CudaStep::ExpertGemvTcFp8`, `ExpertGateUpTcFp8`) spans
+/// whole tiles of each expert: its projection's rows a multiple of a tile's (B8's 64, the pair's
+/// 32 gate rows), so a pick's tiles end at its expert's last row and never read the next expert's.
+/// `true` for every other step.
+pub const fn expert_tiles_whole(step: &CudaStep) -> bool {
+    let (n, rows) = match step {
+        CudaStep::ExpertGemvTcFp8(g) => (g.n_k().0, B8.rows),
+        CudaStep::ExpertGateUpTcFp8(t) => (t.fold.gate.n_k().0, GATE_UP_ROWS),
+        _ => return true,
+    };
+    n > 0 && n.is_multiple_of(rows)
 }
 
 /// A TK-level device op: the TkTape's vocabulary.

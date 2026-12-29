@@ -320,7 +320,6 @@ pub struct GateUpTcFp8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ExpertGateUpTcFp8 {
     pub fold: ExpertGateUpActBf16,
-    pub q_act: ArenaOffset,
 }
 
 impl GateUpTcFp8 {
@@ -336,38 +335,15 @@ impl GateUpTcFp8 {
 }
 
 impl ExpertGateUpTcFp8 {
-    /// As [`GateUpTcFp8::quant_write`], over the pairs' rows.
-    pub const fn quant_write(&self) -> Option<QuantRowsFp8> {
-        let Some(rows) = self.fold.gate.m.checked_mul(self.fold.gate.top_k) else {
-            return None;
-        };
-        Some(QuantRowsFp8 {
+    /// As [`GateUpTcFp8::act_quant`], over the pairs' rows (one a pick).
+    pub const fn act_quant(&self, q: ArenaOffset) -> QuantRowsFp8 {
+        QuantRowsFp8 {
             x: self.fold.out,
-            q: self.q_act,
-            rows,
+            q,
+            rows: self.fold.gate.pairs(),
             cols: self.fold.gate.inter,
-        })
+        }
     }
-
-    /// As [`GateUpTcFp8::gemv_scratch`], over the pairs' rows.
-    pub const fn gemv_scratch(&self) -> Option<u64> {
-        let Some(rows) = self.fold.gate.m.checked_mul(self.fold.gate.top_k) else {
-            return None;
-        };
-        gemv_tc_f32_bytes(rows, self.fold.gate.inter)
-    }
-}
-
-/// The f32 gate and up rows a tensor-core gate/up writes into the GEMV scratch: `rows · n` f32
-/// each, the up's at the gate's bytes rounded up to [`crate::tape::CUDA_ARENA_ALIGN`]. `None` on
-/// overflow.
-pub const fn gemv_tc_f32_bytes(rows: u32, n: u32) -> Option<u64> {
-    let Some(one) =
-        (rows as u64 * n as u64 * 4).checked_next_multiple_of(crate::tape::CUDA_ARENA_ALIGN)
-    else {
-        return None;
-    };
-    one.checked_mul(2)
 }
 
 /// The weight bytes a decode fp8 GEMV launch reads at or above which it runs on the tensor cores
@@ -1961,6 +1937,12 @@ impl ExpertGemvBf16 {
     pub const fn n_k(&self) -> (u32, u32) {
         self.proj.n_k(self.hidden, self.inter)
     }
+
+    /// Its `m · top_k` pairs: a tensor-core expert step's are one row's `top_k` picks
+    /// (`m` is 1, `canonical`'s `gemv_tc`).
+    pub const fn pairs(&self) -> u32 {
+        self.m.saturating_mul(self.top_k)
+    }
 }
 
 /// `out[t, :] = Σ_j scores[t, j] · down[row(t, j), :]` over the `top_k` slots in order, in f32,
@@ -2445,7 +2427,6 @@ impl CudaStep {
             Self::QuantRowsFp8(q) | Self::ActQuantFp8(q) => Some(q),
             Self::ExpertActQuant(t) => Some(t.quant_write()),
             Self::ExpertGateUpGemmFp8(t) => Some(t.act.quant_write()),
-            Self::ExpertGateUpTcFp8(t) => t.quant_write(),
             Self::RmsNormQuantFp8(t) => Some(t.quant_write()),
             Self::AddRmsNormQuantFp8(t) => Some(t.quant_write()),
             _ => None,
@@ -2548,9 +2529,6 @@ impl CudaStep {
         }
         if let Self::ExpertGateUpAct(g) = self {
             return g.gemv_scratch();
-        }
-        if let Self::ExpertGateUpTcFp8(t) = self {
-            return t.gemv_scratch();
         }
         match self.gemv_split() {
             Some((n, pairs, splits)) => gemv_scratch_bytes(n, pairs, splits),
@@ -2852,18 +2830,11 @@ impl CudaStep {
             }
             // As `GateUpTcFp8`, over the experts' token row and picks.
             Self::ExpertGateUpTcFp8(t) => {
-                let (Some(e), Some(q)) = (
-                    Self::ExpertGemvTcFp8(t.fold.gate).extents(),
-                    t.quant_write(),
-                ) else {
-                    return None;
-                };
-                let Some(qb) = q.bytes() else {
+                let Some(e) = Self::ExpertGemvTcFp8(t.fold.gate).extents() else {
                     return None;
                 };
                 Some(StepExtents {
                     writes: span(t.fold.out, e.writes.bytes),
-                    second_write: Some(span(t.q_act, qb)),
                     ..e
                 })
             }
