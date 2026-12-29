@@ -1200,7 +1200,8 @@ const NORM_CASES: [NormCase; 5] = [
 /// The folded norm (#85): the norm folded into each consumer, one megakernel step, against the
 /// legacy `rms_norm_quant_row` + B8 chain on the same row, bit for bit: the consumer's outputs,
 /// and the bf16 `y` where the fold stores it (else left as poisoned). Three launches, the last
-/// read; then the step timed against the chain (L2 flushed before each).
+/// read; then the step timed against the chain and against its consumer alone in the executor
+/// (L2 flushed before each).
 #[test]
 fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
     let device = h100();
@@ -1275,8 +1276,27 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
             || legacy_async(&flush, &flush_step),
             || norm_legacy_async(&theirs, &norm, &consumer),
         );
+        // The consumer alone in the executor, over the legacy chain's quantization: what the fold
+        // adds is the folded step's time past it.
+        let alone = DeviceSegment::upload(
+            &device,
+            segment(&[consumer]),
+            &[consumer],
+            theirs.operands(),
+        )
+        .expect("upload");
+        let t_alone = timed(
+            || legacy_async(&flush, &flush_step),
+            || unsafe {
+                device
+                    .executor()
+                    .launch(&bound, Entry::Executor, &alone, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            },
+        );
         println!(
-            "EXEC_NORM_TIME {} executor_us {t_ours:.2} legacy_us {t_theirs:.2} ratio {:.3}",
+            "EXEC_NORM_TIME {} executor_us {t_ours:.2} gemv_alone_us {t_alone:.2} legacy_us \
+             {t_theirs:.2} ratio {:.3}",
             case.name,
             t_ours / t_theirs
         );

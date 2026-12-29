@@ -832,8 +832,8 @@ const _: () = assert!(
 /// partials (warp `l`'s chunks `l` and `l + 16`, from 0) and their tree, then
 /// `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s order. Then the normed row rounded to
 /// bf16, its amax (exact in any order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16
-/// row to it too. Unrolled, so each pass's loads are in flight at once: a play pays two load
-/// latencies (the row, then its gain), not one a chunk.
+/// row to it too, after the gain's loads. Unrolled, so each pass's loads are in flight at once: a
+/// play pays two load latencies (the row, then its gain), not one a column.
 #[inline(always)]
 unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
     const SLOTS: u32 = NORM_ROW.chunk_slots();
@@ -894,21 +894,29 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             f32::from_bits((*args).offset_bits),
         );
         let inv = fmath::rsqrt(fmath::fma(total, rcp, eps));
-        let y = (*args).y as *mut Bf16;
-        let store = store_y && !y.is_null();
+        // The normed row first, by loads alone, so every gain load is in flight at once: a store
+        // to `y` between them is one they could alias, which would order each after the last.
         let mut amax = 0f32;
         unroll!(SLOTS, |j| {
             if chunk(j) < chunks {
                 unroll!(COLS, |i| {
                     let g = (*gain.add(at(j, i))).0;
-                    let b = fmath::to_bf16(normed(v[j as usize][i as usize], inv, g, offset));
-                    if store {
-                        *y.add(at(j, i)) = Bf16(b);
-                    }
-                    amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
+                    let b = fmath::round_bf16(normed(v[j as usize][i as usize], inv, g, offset));
+                    v[j as usize][i as usize] = b;
+                    amax = fmath::max(amax, fmath::abs(b));
                 });
             }
         });
+        let y = (*args).y as *mut Bf16;
+        if store_y && !y.is_null() {
+            unroll!(SLOTS, |j| {
+                if chunk(j) < chunks {
+                    unroll!(COLS, |i| {
+                        *y.add(at(j, i)) = Bf16(fmath::to_bf16(v[j as usize][i as usize]));
+                    });
+                }
+            });
+        }
         unroll!(5, |s| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
         });
