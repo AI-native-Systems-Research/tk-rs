@@ -497,6 +497,12 @@ fn step_record(s: &CudaStep) -> Value {
             expert_gemv(g),
             Value::Null,
         ),
+        CudaStep::ExpertGemvQuantTcFp8(g) => (
+            "the megakernel's expert down with its act quantization (act_quant_fp8's + gemv_fp8_b8, \
+             per pair)",
+            expert_gemv(g),
+            Value::Null,
+        ),
         CudaStep::ExpertGateUpAct(g) => (
             "expert_gate_up_gemv (bf16 or fp8, by its weight)",
             json!({"gate": expert_gemv(&g.fold.gate), "up": expert_gemv(&g.fold.up),

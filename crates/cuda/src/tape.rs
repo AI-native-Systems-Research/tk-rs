@@ -1841,6 +1841,7 @@ impl CudaTape {
             | CudaStep::ExpertGemm(_)
             | CudaStep::ExpertGemv(_)
             | CudaStep::ExpertGemvTcFp8(_)
+            | CudaStep::ExpertGemvQuantTcFp8(_)
             | CudaStep::ExpertGateUpTcFp8(_)
             | CudaStep::ExpertCombine(_) => self.check_moe_step(step, s),
             // The gather reads `q_len` from the tape's KV sequence region.
@@ -2128,6 +2129,7 @@ impl CudaTape {
                 | CudaStep::ExpertGemm(_)
                 | CudaStep::ExpertGemv(_)
                 | CudaStep::ExpertGemvTcFp8(_)
+                | CudaStep::ExpertGemvQuantTcFp8(_)
                 | CudaStep::ExpertGateUpTcFp8(_)
                 | CudaStep::ExpertCombine(_)
         );
@@ -2361,7 +2363,13 @@ impl CudaTape {
                 want(output.0, c, output.1)
             }
             // The tensor-core expert GEMV (FP8 S8 T2): the GEMV's geometry and picks; its input is the
-            // quant scratch (`quant_chain` checks it), and its output the projection's region.
+            // quant scratch (`quant_chain` checks it), and its output the projection's region. A
+            // folded one's input is the down's input rows, the expert gate/up's bf16 act.
+            CudaStep::ExpertGemvQuantTcFp8(g) => {
+                let (input, _) = moe.projection_regions(g.proj, None);
+                want(input.0, g.a, input.1)?;
+                self.check_moe_step(step, &CudaStep::ExpertGemvTcFp8(g))
+            }
             CudaStep::ExpertGemvTcFp8(
                 g @ ExpertGemvBf16 {
                     topk_idx,

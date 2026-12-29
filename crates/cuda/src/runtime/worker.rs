@@ -1759,6 +1759,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     | CudaStep::ActQuantFp8(_)
                     | CudaStep::GemvQuantTcFp8(_)
                     | CudaStep::ExpertGemvTcFp8(_)
+                    | CudaStep::ExpertGemvQuantTcFp8(_)
                     | CudaStep::ExpertGateUpTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
                     }

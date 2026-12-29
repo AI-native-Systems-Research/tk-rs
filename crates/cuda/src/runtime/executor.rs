@@ -493,7 +493,8 @@ impl StepArgs {
                     ..*g
                 })
             }
-            (Template::GemvTcExpert, CudaStep::ExpertGemvTcFp8(g)) => {
+            (Template::GemvTcExpert, CudaStep::ExpertGemvTcFp8(g))
+            | (Template::GemvQuantTcExpert, CudaStep::ExpertGemvQuantTcFp8(g)) => {
                 let (n, k) = g.n_k();
                 let expert = Expert::of(&g)?;
                 Self::boxed(Gemv {
@@ -664,7 +665,10 @@ impl Gemv {
 
     /// Whether it quantizes its input, its pair's bf16 act, itself: no activation map.
     fn folds(&self) -> bool {
-        self.template == Template::GemvQuantTc
+        matches!(
+            self.template,
+            Template::GemvQuantTc | Template::GemvQuantTcExpert
+        )
     }
 
     /// Its first member's output: a pair's act.
@@ -689,7 +693,8 @@ impl Gemv {
             Template::GemvTc
             | Template::GemvTcNarrow
             | Template::GemvQuantTc
-            | Template::GemvTcExpert => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
+            | Template::GemvTcExpert
+            | Template::GemvQuantTcExpert => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
             Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcExpert => {
                 (GEMV_TC_ACT, GATE_UP_WEIGHT)
@@ -708,6 +713,7 @@ impl Gemv {
             Template::GemvQuantTc => TemplateId::GemvQuantTc,
             Template::GemvTcExpert => TemplateId::GemvTcExpert,
             Template::GateUpTcExpert => TemplateId::GateUpTcExpert,
+            Template::GemvQuantTcExpert => TemplateId::GemvQuantTcExpert,
             _ => TemplateId::GateUpTcWide,
         }
     }

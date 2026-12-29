@@ -21,10 +21,10 @@
 //!   and deadlock check the compiler's, against the legacy chain's launches on the same rows
 //!   (B8 at `pairs = m` into f32, `act_quant_fp8`, B8 for the down) bit for bit; each layer timed
 //!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
-//! - The routed experts' MLP (#86, #87): the expert gate/up → its act quantization over the picks'
-//!   rows → the expert down, one program over an fp8 bank at the 35B's and Gemma's shapes, against
-//!   the legacy chain (B8's expert form into f32, `act_quant_fp8`, B8's expert form for the down)
-//!   bit for bit; timed against it in three cache modes.
+//! - The routed experts' MLP (#86, #87): the expert gate/up → the expert down with the act
+//!   quantization over the picks' rows folded in, one program over an fp8 bank at the 35B's and
+//!   Gemma's shapes, against the legacy chain (B8's expert form into f32, `act_quant_fp8`, B8's
+//!   expert form for the down) bit for bit; timed against it in three cache modes.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -1013,6 +1013,12 @@ impl Moe {
         ]
     }
 
+    /// The steps the program plays: [`Self::steps`] under the lowering's fold, which folds the
+    /// quantization into the down (`fold_act_quants`).
+    fn program(&self) -> Vec<CudaStep> {
+        fold_act_quants(self.steps().to_vec(), vec![0, 1, 2]).0
+    }
+
     /// The bank's bytes: the router's (zero), then every expert's e4m3 gate/up and down rows and
     /// their f32 scales, at the layout's offsets.
     fn bank(&self) -> Vec<u8> {
@@ -1229,12 +1235,13 @@ fn the_experts_mlp_plays_the_legacy_chains_bits_and_is_timed() {
     for moe in &MOES {
         let bank = moe.bank();
         let steps = moe.steps();
-        let seg = segment(&steps);
+        let ours_steps = moe.program();
+        let seg = segment(&ours_steps);
         let waits: Vec<&[u32]> = seg.steps.iter().map(|s| s.waits).collect();
         assert_eq!(
             waits,
-            [&[][..], &[0], &[1]],
-            "{}: one segment of the MoE",
+            [&[][..], &[0]],
+            "{}: one segment of the MoE, its down folding the quantization",
             moe.name
         );
         let theirs = moe_world(&device, moe, &bank, 61);
@@ -1244,7 +1251,8 @@ fn the_experts_mlp_plays_the_legacy_chains_bits_and_is_timed() {
             sync(&device);
         }
         let ours = moe_world(&device, moe, &bank, 61);
-        let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
+        let dev =
+            DeviceSegment::upload(&device, seg, &ours_steps, ours.operands()).expect("upload");
         // Three launches, the last's bits read: every launch writes each pick's partial row
         // maxima again (`executor::amax_parts`).
         for _ in 0..3 {
@@ -1261,11 +1269,15 @@ fn the_experts_mlp_plays_the_legacy_chains_bits_and_is_timed() {
         .unwrap() as usize;
         let mut line = format!("EXEC_MOE {}", moe.name);
         let mut ok = true;
-        for (what, at, len) in [
-            ("act", MLP_ACT, 2 * p * i),
-            ("q_act", MLP_Q_ACT, q_bytes),
-            ("out", MLP_OUT, 2 * p * h),
-        ] {
+        // The folded program writes no quantization: its slot is left as it was poisoned.
+        assert!(
+            ours.read(MLP_Q_ACT * MLP_SLOT, q_bytes)
+                .iter()
+                .all(|&x| x == 0xA5),
+            "{}: the folded down writes no quantization",
+            moe.name
+        );
+        for (what, at, len) in [("act", MLP_ACT, 2 * p * i), ("out", MLP_OUT, 2 * p * h)] {
             let (a, b) = (
                 ours.read(at * MLP_SLOT, len),
                 theirs.read(at * MLP_SLOT, len),

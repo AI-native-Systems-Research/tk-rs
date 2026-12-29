@@ -226,6 +226,9 @@ pub enum TemplateId {
     GemvTcExpert = 9,
     /// [`Self::GateUpTc`] in the expert form, as [`Self::GemvTcExpert`].
     GateUpTcExpert = 10,
+    /// [`Self::GemvQuantTc`] in the expert form: each tile quantizes its pick's row of the expert
+    /// gate/up's act, at that row's partial row maxima, which each tile's first stage lands.
+    GemvQuantTcExpert = 11,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
@@ -322,7 +325,9 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// activation map is the `[a_rows, 1, k]` view (each row its own depth), so the box's row 0 is row
 /// `p / row_div` and its other rows TMA's zero fill; a member's map is the bank's `[experts · rows,
 /// k]` view, expert `e`'s rows from box row `e · expert_tiles`, and its scales `[experts · rows]`,
-/// from `e · expert_rows`. Its output row is `p`. A dense step's `topk` is 0.
+/// from `e · expert_rows`. Its output row is `p`. A dense step's `topk` is 0. The folded expert form
+/// ([`TemplateId::GemvQuantTcExpert`]) reads pick `p`'s act row at `x_bf16 + p · k` and lands its
+/// `parts` partial row maxima from `amax + p · parts` with each tile's first stage.
 ///
 /// Every address a device address; every map 64-aligned global memory the runtime encoded at
 /// load.

@@ -110,7 +110,7 @@ pub struct RoleFacts {
 /// ```
 /// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
 /// const SPLIT: WarpSpecFacts = WarpSpecFacts::new(
-///     [RoleFacts { warps: 4, regs: 40 }, RoleFacts { warps: 8, regs: 232 }],
+///     [RoleFacts { warps: 4, regs: 48 }, RoleFacts { warps: 8, regs: 232 }],
 ///     &H100_SXM,
 /// );
 /// ```
@@ -219,10 +219,12 @@ impl WarpSpecFacts {
 }
 
 /// The executor's split on the H100: TK's interpreter shape (`prototype/interpreter/`) — one
-/// producer warpgroup at 40 registers, two consumer warpgroups at 232, the lcf GEMMs' split.
+/// producer warpgroup and two consumer warpgroups at 232, the lcf GEMMs' consumers. The producers
+/// take the register file's rest, 48 (`4 · 32 · 48 + 8 · 32 · 232 = 65,536`): the folded expert
+/// down's issue, a pick's expert and its act row's offsets beside the ring's, spills at 40.
 pub const H100_WARP_SPEC: WarpSpecFacts = WarpSpecFacts::new(
     [
-        RoleFacts { warps: 4, regs: 40 },
+        RoleFacts { warps: 4, regs: 48 },
         RoleFacts {
             warps: 8,
             regs: 232,

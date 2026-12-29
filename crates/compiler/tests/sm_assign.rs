@@ -535,6 +535,95 @@ fn an_experts_act_quantization_takes_its_pairs_row_maxima_from_its_segment() {
 }
 
 #[test]
+fn the_experts_down_takes_its_act_quantization_folded_in() {
+    // The match, at the 35B's and Gemma's shapes: the pair, then the down over the pair's bf16
+    // act at the quantization's level, one segment, the down waiting on the pair.
+    for (hidden, inter) in [(2048, 512), (2816, 704)] {
+        let [pair, _, down] = expert_mlp(hidden, inter);
+        let CudaStep::ExpertGemvTcFp8(d) = down else {
+            unreachable!()
+        };
+        let steps = expert_mlp(hidden, inter);
+        let (folded, levels) = fold_act_quants(steps.to_vec(), vec![0, 1, 2]);
+        let want = CudaStep::ExpertGemvQuantTcFp8(ExpertGemvBf16 {
+            a: ArenaOffset(MLP_SLOT),
+            ..d
+        });
+        assert_eq!(folded, [pair, want], "{hidden}x{inter}");
+        assert_eq!(levels, [0, 1]);
+        assert_eq!(
+            template_of(&want).map(|p| (p.template, p.tiles)),
+            Some((Template::GemvQuantTcExpert, 8 * B8.tiles(hidden)))
+        );
+        let segments = program(&folded, &levels).unwrap();
+        let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+            panic!("{hidden}x{inter}: one segment, got {segments:?}")
+        };
+        let waits: Vec<&[u32]> = mega.steps.iter().map(|s| s.waits.as_slice()).collect();
+        assert_eq!(waits, [&[][..], &[0]], "{hidden}x{inter}");
+    }
+}
+
+#[test]
+fn the_experts_act_quantization_is_not_folded_into_a_down_it_does_not_match() {
+    // Near-misses, each left as it was: a down over the token's rows (the gate's form); a down of
+    // another input; a step between the quantization and the down; a dense pair's quantization
+    // before the experts' down; another reader of the quantization after the down.
+    let unchanged = |steps: &[CudaStep], what: &str| assert_eq!(fold(steps), steps, "{what}");
+    let [pair, quant, down] = expert_mlp(2048, 512);
+    let CudaStep::ExpertGemvTcFp8(d) = down else {
+        unreachable!()
+    };
+    let with = |g: ExpertGemvBf16| [pair, quant, CudaStep::ExpertGemvTcFp8(g)];
+    unchanged(
+        &with(ExpertGemvBf16 {
+            rows: PairRows::Token,
+            ..d
+        }),
+        "the token's rows",
+    );
+    unchanged(
+        &with(ExpertGemvBf16 {
+            a: ArenaOffset(5 * MLP_SLOT),
+            ..d
+        }),
+        "another input",
+    );
+    unchanged(&[pair, quant, norm(9, 10), down], "a step before the down");
+    let dense = CudaStep::GateUpTcFp8(gate_up(8, 512, 2048));
+    unchanged(&[dense, quant, down], "a dense pair's quantization");
+    let again = CudaStep::ExpertGemvTcFp8(ExpertGemvBf16 {
+        c: ArenaOffset(5 * MLP_SLOT),
+        ..d
+    });
+    unchanged(&[pair, quant, down, again], "a second reader");
+}
+
+#[test]
+fn a_folded_experts_down_takes_its_pairs_row_maxima_from_its_segment() {
+    // Its amax is the experts' pair's: alone it does not compile; over the token's rows (the
+    // gate's form, whose picks share one row) it is unfoldable.
+    let [pair, ..] = expert_mlp(2048, 512);
+    let [_, down] = <[CudaStep; 2]>::try_from(fold(&expert_mlp(2048, 512))).unwrap();
+    assert!(program(&[pair, down], &[0, 1]).is_ok());
+    assert_eq!(
+        program(&[down], &[0]),
+        Err(ProgramError::Unpaired { step: 0 })
+    );
+    let CudaStep::ExpertGemvQuantTcFp8(d) = down else {
+        unreachable!()
+    };
+    let token = CudaStep::ExpertGemvQuantTcFp8(ExpertGemvBf16 {
+        rows: PairRows::Token,
+        ..d
+    });
+    assert_eq!(
+        program(&[pair, token], &[0, 1]),
+        Err(ProgramError::Unfoldable { step: 1 })
+    );
+}
+
+#[test]
 fn a_template_with_no_tiles_is_refused() {
     assert_eq!(
         program(&[gemv(0, 1, 0, 5120)], &[0]),

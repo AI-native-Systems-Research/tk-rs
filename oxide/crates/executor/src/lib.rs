@@ -362,9 +362,15 @@ unsafe fn ring_issue<
             let parts = if first { (*args).parts } else { 0 };
             tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols + 4 * parts);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
-            let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
+            // The expert form's row is its pick's (`block`), its maxima that row's.
+            let (x_row, amax_row) = if EXPERT {
+                (block * k, block * (*args).parts)
+            } else {
+                (0, 0)
+            };
+            let src = ((*args).x_bf16 as *const Bf16).add((x_row + j * C) as usize);
             tma::load_async_bytes(xs.base + FOLD_LANDING.chunk, src, 2 * cols, arrived);
-            let row = (*args).amax as *const f32;
+            let row = ((*args).amax as *const f32).add(amax_row as usize);
             let [(at0, run0), (at1, _)] = FOLD_LANDING.parts;
             let head = if parts < run0 { parts } else { run0 };
             if head > 0 {
@@ -466,7 +472,7 @@ unsafe fn ring_produce<
                     let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
                     let tile = tile_coords::<N, PAIR, EXPERT>(args, first + t);
                     let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                    let first = at == ring_base;
+                    let first = if EXPERT { j == 0 } else { at == ring_base };
                     ring_issue::<N, C, BLOCKS, PAIR, FOLD, EXPERT>(l, args, (st, j, first), tile);
                 }
             }
@@ -484,7 +490,9 @@ unsafe fn ring_produce<
             }
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
-                let first = at == ring_base;
+                // A folded play lands its row's maxima with its first stage; an expert form's
+                // rows are its tiles' picks', so each tile's first stage lands its own.
+                let first = if EXPERT { j == 0 } else { at == ring_base };
                 unsafe {
                     ring_issue::<N, C, BLOCKS, PAIR, FOLD, EXPERT>(l, args, (st, j, first), tile)
                 };
@@ -658,7 +666,7 @@ unsafe fn ring_consume<
                     return;
                 }
                 if FOLD {
-                    if t == 0 && j == 0 {
+                    if (t == 0 || EXPERT) && j == 0 {
                         fold_scale = fold_scale_of(xs.base, (*args).parts);
                     }
                     // The stage's activation row 0: its two columns of the landed bf16 chunk,
@@ -1090,6 +1098,13 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                     );
                 } else if !NEAR && template == TemplateId::GemvTcExpert as u32 {
                     ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true, true>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if !NEAR && template == TemplateId::GemvQuantTcExpert as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true, true>(
                         l,
                         args,
                         tiles,

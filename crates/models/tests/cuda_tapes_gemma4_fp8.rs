@@ -26,13 +26,12 @@ const ARCH: &str = "gemma4-moe";
 /// The decode tape's greedy argmax width (W7): the model's vocab, its whole logits row.
 const GREEDY_WIDTH: u32 = 262_144;
 
-const DECODE_STEPS: [(&str, usize); 23] = [
-    ("ActQuantFp8", 30),
+const DECODE_STEPS: [(&str, usize); 22] = [
     ("AttnDecode", 30),
     ("Embed", 1),
     ("ExpertCombine", 30),
     ("ExpertGateUpTcFp8", 30),
-    ("ExpertGemvTcFp8", 30),
+    ("ExpertGemvQuantTcFp8", 30),
     ("GateUpTcFp8", 30),
     ("Gemv", 1),
     ("GemvGroupTcFp8", 30),
@@ -53,7 +52,7 @@ const DECODE_STEPS: [(&str, usize); 23] = [
 ];
 /// The decode tape's quant writes and their readers (FP8 S8 T2).
 const DECODE_QUANTS: usize = 90;
-const DECODE_QUANT_READERS: usize = 150;
+const DECODE_QUANT_READERS: usize = 120;
 const PREFILL_STEPS: [(&str, usize); 23] = [
     ("AttnPrefill", 30),
     ("Embed", 1),

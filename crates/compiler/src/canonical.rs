@@ -39,11 +39,11 @@ use scratchy_target_cuda::op_abi::{
 use scratchy_target_cuda::step::{
     ACT_QUANT_MAX_COLS, AddRmsNormQuantFp8, CUDA_KV_BLOCK_SIZE, CUDA_MAX_BLOCKS_PER_SEQ, CudaStep,
     EXPERT_GATE_UP_FP8_INTER_MULTIPLE, EXPERT_GATE_UP_FP8_K_MULTIPLE, ExpertActQuantFp8,
-    ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
+    ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16, ExpertGemvBf16,
     ExpertGemvSplitBf16, ExpertProjection, GDN_SEQUENCE_BYTES, GateUpKernel, GateUpTcFp8, GatedOp,
-    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8,
-    RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes,
-    norm_row_takes, quant_chain,
+    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, PairRows, QuantChainError,
+    QuantRowsFp8, RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes,
+    expert_act_quant_fold_takes, gdn_scratch, gemv_tc_takes, norm_row_takes, quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, GreedyArgmax, KvClass, MoeSortTape,
@@ -1639,6 +1639,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
             | CudaStep::GemvTcFp8(_)
             | CudaStep::GateUpTcFp8(_)
             | CudaStep::ExpertGemvTcFp8(_)
+            | CudaStep::ExpertGemvQuantTcFp8(_)
             | CudaStep::ExpertGateUpTcFp8(_) => {
                 let w = s.extents()?.weight?;
                 Some((w.ix.0, w.bytes))
@@ -2089,9 +2090,11 @@ fn fold_norm_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>, V
 
 /// A tensor-core GEMV right after the act quantization it reads, the quantization right after
 /// its gate/up pair, with the quantization folded into the GEMV ([`act_quant_fold_takes`],
-/// [`CudaStep::GemvQuantTcFp8`]): the GEMV reads the pair's bf16 act and quantizes it itself, one
-/// step fewer. Matched on the three steps' operands alone: the quantization's `x` is the pair's
-/// act and its rows and columns the pair's (`GateUpTcFp8::act_quant`), the GEMV's input is the
+/// [`CudaStep::GemvQuantTcFp8`]; the experts' down over the picks' rows,
+/// [`expert_act_quant_fold_takes`], [`CudaStep::ExpertGemvQuantTcFp8`]): the GEMV reads the pair's
+/// bf16 act and quantizes it itself, one step fewer. Matched on the three steps' operands alone:
+/// the quantization's `x` is the pair's act and its rows and columns the pair's (`act_quant`),
+/// the GEMV's input is the
 /// quantization's `q` at its rows and columns, and no other step reads the quantization (the
 /// slot's next write, or the tape's end, comes before any other reader). Every other step is as it
 /// was. Runs after [`quant_chain`] has held the chain the fold leaves out.
@@ -2104,7 +2107,7 @@ pub fn fold_act_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>
             // The pair, then the GEMV at the quantization's level (its earliest reader's).
             out.push(steps[i]);
             out_levels.push(levels[i]);
-            out.push(CudaStep::GemvQuantTcFp8(g));
+            out.push(g);
             out_levels.push(levels[i + 1]);
             i += 3;
             continue;
@@ -2117,15 +2120,40 @@ pub fn fold_act_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>
 }
 
 /// The folded GEMV of the gate/up pair at `steps[i]`, its quantization and its GEMV after it, when
-/// [`fold_act_quants`] folds them.
-fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<GemmBf16> {
-    let (
-        Some(&CudaStep::GateUpTcFp8(t)),
-        Some(&CudaStep::ActQuantFp8(q)),
-        Some(&CudaStep::GemvTcFp8(g)),
-    ) = (steps.get(i), steps.get(i + 1), steps.get(i + 2))
+/// [`fold_act_quants`] folds them: a dense pair's one-row down ([`CudaStep::GemvQuantTcFp8`]), or
+/// the experts' down over the picks' rows ([`CudaStep::ExpertGemvQuantTcFp8`]).
+fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<CudaStep> {
+    let (Some(pair), Some(&CudaStep::ActQuantFp8(q)), Some(down)) =
+        (steps.get(i), steps.get(i + 1), steps.get(i + 2))
     else {
         return None;
+    };
+    // The pair's act quantization, and the GEMV's input `(a, rows, cols)` and its fold.
+    let (act, input, takes, folded) = match (*pair, *down) {
+        (CudaStep::GateUpTcFp8(t), CudaStep::GemvTcFp8(g)) => (
+            t.act_quant(q.q),
+            (g.a, g.m, g.k),
+            act_quant_fold_takes(g.m, g.k),
+            CudaStep::GemvQuantTcFp8(GemmBf16 { a: q.x, ..g }),
+        ),
+        (
+            CudaStep::ExpertGateUpTcFp8(t),
+            CudaStep::ExpertGemvTcFp8(
+                g @ ExpertGemvBf16 {
+                    rows: PairRows::Pair,
+                    ..
+                },
+            ),
+        ) => {
+            let k = g.n_k().1;
+            (
+                t.act_quant(q.q),
+                (g.a, g.pairs(), k),
+                expert_act_quant_fold_takes(k),
+                CudaStep::ExpertGemvQuantTcFp8(ExpertGemvBf16 { a: q.x, ..g }),
+            )
+        }
+        _ => return None,
     };
     let reads_q = |s: &CudaStep| s.quantized_input().is_some_and(|(a, _, _)| a == q.q);
     let rewrites_q = |s: &CudaStep| s.quant_write().is_some_and(|w| w.q == q.q);
@@ -2134,11 +2162,8 @@ fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<GemmBf16> {
         Some(end) => later[..end].iter().any(reads_q),
         None => later.iter().any(reads_q),
     };
-    let folds = t.act_quant(q.q) == q
-        && (g.a, g.m, g.k) == (q.q, q.rows, q.cols)
-        && act_quant_fold_takes(g.m, g.k)
-        && !other_reader;
-    folds.then_some(GemmBf16 { a: q.x, ..g })
+    let folds = act == q && input == (q.q, q.rows, q.cols) && takes && !other_reader;
+    folds.then_some(folded)
 }
 
 /// The KV pool of one canonical: its layers, ascending, its geometry (class 0's), and each

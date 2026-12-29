@@ -244,6 +244,12 @@ pub enum CudaStep {
     /// [`Self::ExpertGemv`] over an fp8 bank on the tensor cores (B8's expert form): `a` the
     /// quant scratch's rows, as [`Self::GemvTcFp8`]'s.
     ExpertGemvTcFp8(ExpertGemvBf16),
+    /// [`Self::ExpertGemvTcFp8`] of the pairs' own rows with the [`Self::ActQuantFp8`] of its
+    /// input folded in ([`expert_act_quant_fold_takes`]), a megakernel step
+    /// (`program::Template::GemvQuantTcExpert`): `a` is its expert gate/up's bf16 act, whose pick's
+    /// row each tile quantizes as [`Self::GemvQuantTcFp8`]'s does its row. The same bits as the
+    /// quantization and the expert GEMV, one step and one cross-SM wait fewer.
+    ExpertGemvQuantTcFp8(ExpertGemvBf16),
     /// [`Self::ExpertGateUpAct`] over an fp8 bank on the tensor cores, as [`Self::GateUpTcFp8`]:
     /// B8's expert form for the gate and the up (f32), then the act + quantize of the pairs' rows.
     ExpertGateUpTcFp8(ExpertGateUpTcFp8),
@@ -299,7 +305,15 @@ impl AddRmsNormQuantFp8 {
 /// quantizes its K step's two columns a thread each stage and the row's scale once a play; at
 /// `rows` rows each is `rows` times that, and every tile of the GEMV reads the whole act again.
 pub const fn act_quant_fold_takes(rows: u32, cols: u32) -> bool {
-    rows == 1 && FOLD_LANDING.lands(amax_parts(cols))
+    rows == 1 && expert_act_quant_fold_takes(cols)
+}
+
+/// Whether an expert GEMV over the pairs' rows reading an expert gate/up's act quantization of
+/// `cols` columns takes it folded in ([`CudaStep::ExpertGemvQuantTcFp8`]): each tile is one pick's,
+/// one row, so its play's first stage of the tile lands that row's partial row maxima, at any
+/// number of picks.
+pub const fn expert_act_quant_fold_takes(cols: u32) -> bool {
+    FOLD_LANDING.lands(amax_parts(cols))
 }
 
 /// Whether a norm, add-norm or norm-add of `rows` × `cols` plays the one-row norm (FP8 S8 N3):
@@ -2208,6 +2222,7 @@ impl CudaStep {
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
+            | Self::ExpertGemvQuantTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
             | Self::AddRmsNormQuantFp8(_) => None,
@@ -2274,6 +2289,7 @@ impl CudaStep {
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
+            | Self::ExpertGemvQuantTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
             | Self::AddRmsNormQuantFp8(_) => None,
@@ -2295,6 +2311,7 @@ impl CudaStep {
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
             | Self::ExpertGemvTcFp8(_)
+            | Self::ExpertGemvQuantTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::QuantRowsFp8(_)
             | Self::GemmFp8(_)
@@ -2861,6 +2878,8 @@ impl CudaStep {
                     ..e
                 })
             }
+            // The expert GEMV's, its input the pairs' bf16 act rows it quantizes.
+            Self::ExpertGemvQuantTcFp8(g) => Self::ExpertGemv(ExpertGemvSplitBf16::of(g)).extents(),
             // The token rows and the picks; the activation rows.
             Self::ExpertGateUpAct(ExpertGateUpGemvBf16 { fold: g, split }) => {
                 let Some(e) = Self::ExpertGemv(ExpertGemvSplitBf16 {
@@ -3669,6 +3688,7 @@ impl CudaStep {
                 ..
             })
             | Self::ExpertGemvTcFp8(ExpertGemvBf16 { bundle, .. })
+            | Self::ExpertGemvQuantTcFp8(ExpertGemvBf16 { bundle, .. })
             | Self::ExpertGateUpAct(ExpertGateUpGemvBf16 {
                 fold:
                     ExpertGateUpActBf16 {

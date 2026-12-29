@@ -27,15 +27,14 @@ const ARCH: &str = "qwen3-5-moe";
 /// The decode tape's greedy argmax width (W7): the model's vocab, its whole logits row.
 const GREEDY_WIDTH: u32 = 248_320;
 
-const DECODE_STEPS: [(&str, usize); 24] = [
-    ("ActQuantFp8", 40),
+const DECODE_STEPS: [(&str, usize); 23] = [
     ("AddRmsNorm", 30),
     ("AddRmsNormQuantFp8", 10),
     ("AttnDecode", 10),
     ("Embed", 1),
     ("ExpertCombine", 40),
     ("ExpertGateUpTcFp8", 40),
-    ("ExpertGemvTcFp8", 40),
+    ("ExpertGemvQuantTcFp8", 40),
     ("GateApply", 10),
     ("GateScale", 40),
     ("GateSplit", 10),
@@ -55,7 +54,7 @@ const DECODE_STEPS: [(&str, usize); 24] = [
 ];
 /// The decode tape's quant writes and their readers (FP8 S8 T2).
 const DECODE_QUANTS: usize = 50;
-const DECODE_QUANT_READERS: usize = 140;
+const DECODE_QUANT_READERS: usize = 100;
 const PREFILL_STEPS: [(&str, usize); 25] = [
     ("AddRmsNorm", 80),
     ("AttnPrefill", 10),

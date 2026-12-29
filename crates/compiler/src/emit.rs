@@ -722,7 +722,9 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
             role(&CudaStep::GemvFp8(GemvBf16::of(g)))
         }
         CudaStep::GateUpTcFp8(t) => role(&CudaStep::GemvFp8(GemvBf16::of(t.fold.gate))),
-        CudaStep::ExpertGemvTcFp8(g) => role(&CudaStep::ExpertGemv(ExpertGemvSplitBf16::of(g))),
+        CudaStep::ExpertGemvTcFp8(g) | CudaStep::ExpertGemvQuantTcFp8(g) => {
+            role(&CudaStep::ExpertGemv(ExpertGemvSplitBf16::of(g)))
+        }
         CudaStep::ExpertGateUpTcFp8(t) => {
             role(&CudaStep::ExpertGemv(ExpertGemvSplitBf16::of(t.fold.gate)))
         }

@@ -129,6 +129,7 @@ fn histogram(tape: &CudaTape) -> BTreeMap<&'static str, usize> {
             CudaStep::GemvGroupTcFp8(_) => "GemvGroupTcFp8",
             CudaStep::GateUpTcFp8(_) => "GateUpTcFp8",
             CudaStep::ExpertGemvTcFp8(_) => "ExpertGemvTcFp8",
+            CudaStep::ExpertGemvQuantTcFp8(_) => "ExpertGemvQuantTcFp8",
             CudaStep::ExpertGateUpTcFp8(_) => "ExpertGateUpTcFp8",
             CudaStep::RmsNormQuantFp8(_) => "RmsNormQuantFp8",
             CudaStep::AddRmsNormQuantFp8(_) => "AddRmsNormQuantFp8",
@@ -213,6 +214,7 @@ fn every_tape_has_the_fp8_steps() {
                     ..
                 })
                 | CudaStep::ExpertGemvTcFp8(ExpertGemvBf16 { weight, .. })
+                | CudaStep::ExpertGemvQuantTcFp8(ExpertGemvBf16 { weight, .. })
                 | CudaStep::ExpertGateUpAct(ExpertGateUpGemvBf16 {
                     fold:
                         ExpertGateUpActBf16 {

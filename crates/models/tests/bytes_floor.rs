@@ -191,7 +191,7 @@ impl<'t> Cx<'t> {
             }
             CudaStep::ExpertGemm(g) => (g.weight, g.n_k()),
             CudaStep::ExpertGemv(g) => (g.gemv.weight, g.gemv.n_k()),
-            CudaStep::ExpertGemvTcFp8(g) => (g.weight, g.n_k()),
+            CudaStep::ExpertGemvTcFp8(g) | CudaStep::ExpertGemvQuantTcFp8(g) => (g.weight, g.n_k()),
             CudaStep::ExpertGateUpTcFp8(t) => (t.fold.gate.weight, t.fold.gate.n_k()),
             _ => return None,
         };

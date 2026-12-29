@@ -67,6 +67,9 @@ pub enum Template {
     /// [`Self::GateUpTcNarrow`] in the expert form (`step::CudaStep::ExpertGateUpTcFp8`), as
     /// [`Self::GemvTcExpert`]: a tile is 32 gate rows and the same 32 up rows of one pick's expert.
     GateUpTcExpert,
+    /// [`Self::GemvTcExpert`] whose tile quantizes its pick's act row itself, as
+    /// [`Self::GemvQuantTc`] does its row (`step::CudaStep::ExpertGemvQuantTcFp8`).
+    GemvQuantTcExpert,
 }
 
 const _: () = {
@@ -114,7 +117,8 @@ impl Template {
             | Self::GateUpTcNarrow
             | Self::GemvQuantTc
             | Self::GemvTcExpert
-            | Self::GateUpTcExpert => Some(&B8),
+            | Self::GateUpTcExpert
+            | Self::GemvQuantTcExpert => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::QuantAct => None,
         }
@@ -136,7 +140,8 @@ impl Template {
             | Self::GateUpTcWide
             | Self::GemvQuantTc
             | Self::GemvTcExpert
-            | Self::GateUpTcExpert => TileOps {
+            | Self::GateUpTcExpert
+            | Self::GemvQuantTcExpert => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
@@ -152,7 +157,11 @@ impl Template {
     /// executor's warp roles and shared memory where it is declared).
     pub const fn lanes(self) -> Lanes {
         match self {
-            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc | Self::GemvTcExpert => B8_LANES,
+            Self::GemvTc
+            | Self::GemvTcNarrow
+            | Self::GemvQuantTc
+            | Self::GemvTcExpert
+            | Self::GemvQuantTcExpert => B8_LANES,
             Self::GemvTcWide => B8_WIDE_LANES,
             Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide | Self::GateUpTcExpert => {
                 GATE_UP_LANES
@@ -210,6 +219,15 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             let (n, k) = g.n_k();
             Some(ring(Template::GemvTcExpert, B8.tiles(n) * g.pairs(), 1, k))
         }
+        CudaStep::ExpertGemvQuantTcFp8(g) => {
+            let (n, k) = g.n_k();
+            Some(ring(
+                Template::GemvQuantTcExpert,
+                B8.tiles(n) * g.pairs(),
+                1,
+                k,
+            ))
+        }
         CudaStep::ExpertGateUpTcFp8(t) => {
             let g = t.fold.gate;
             let (n, k) = g.n_k();
@@ -235,7 +253,7 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
 /// `true` for every other step.
 pub const fn expert_tiles_whole(step: &CudaStep) -> bool {
     let (n, rows) = match step {
-        CudaStep::ExpertGemvTcFp8(g) => (g.n_k().0, B8.rows),
+        CudaStep::ExpertGemvTcFp8(g) | CudaStep::ExpertGemvQuantTcFp8(g) => (g.n_k().0, B8.rows),
         CudaStep::ExpertGateUpTcFp8(t) => (t.fold.gate.n_k().0, GATE_UP_ROWS),
         _ => return true,
     };

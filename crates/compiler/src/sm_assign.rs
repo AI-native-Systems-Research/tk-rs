@@ -40,7 +40,9 @@ use scratchy_target_cuda::program::{
     expert_tiles_whole,
 };
 pub use scratchy_target_cuda::program::{Ported, template_of};
-use scratchy_target_cuda::step::{CudaStep, QuantRowsFp8, act_quant_fold_takes};
+use scratchy_target_cuda::step::{
+    CudaStep, PairRows, QuantRowsFp8, act_quant_fold_takes, expert_act_quant_fold_takes,
+};
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
 
 /// The arena spans a step reads and writes (`CudaStep::extents`, every part's through
@@ -79,8 +81,8 @@ pub enum ProgramError {
     /// which only its segment's pair writes.
     Unpaired { step: u32 },
     /// A GEMV that quantizes its input at a shape the fold does not take
-    /// (`step::act_quant_fold_takes`): its play's first stage could not land the pair's row
-    /// maxima.
+    /// (`step::act_quant_fold_takes`, `step::expert_act_quant_fold_takes` over the picks' rows):
+    /// its play's first stage could not land the pair's row maxima.
     Unfoldable { step: u32 },
     /// An expert form whose projection's rows are not whole tiles (`program::expert_tiles_whole`):
     /// its last tile of an expert would read the next expert's rows.
@@ -204,9 +206,14 @@ fn mega(
         {
             return Err(ProgramError::Unpaired { step });
         }
-        if let CudaStep::GemvQuantTcFp8(g) = steps[i]
-            && !act_quant_fold_takes(g.m, g.k)
-        {
+        let foldable = match steps[i] {
+            CudaStep::GemvQuantTcFp8(g) => act_quant_fold_takes(g.m, g.k),
+            CudaStep::ExpertGemvQuantTcFp8(g) => {
+                g.rows == PairRows::Pair && expert_act_quant_fold_takes(g.n_k().1)
+            }
+            _ => true,
+        };
+        if !foldable {
             return Err(ProgramError::Unfoldable { step });
         }
         if !expert_tiles_whole(&steps[i]) {
@@ -266,8 +273,8 @@ fn mega(
 }
 
 /// The act a step quantizes at its gate/up pair's row maxima, as the quantization of it: an act
-/// quantization's own, a folded GEMV's input (`CudaStep::GemvQuantTcFp8`); `None` for every other
-/// step.
+/// quantization's own, a folded GEMV's input (`CudaStep::GemvQuantTcFp8`, the experts'
+/// `ExpertGemvQuantTcFp8`); `None` for every other step.
 fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
     match *step {
         CudaStep::ActQuantFp8(q) => Some(q),
@@ -276,6 +283,12 @@ fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
             q: g.a,
             rows: g.m,
             cols: g.k,
+        }),
+        CudaStep::ExpertGemvQuantTcFp8(g) => Some(QuantRowsFp8 {
+            x: g.a,
+            q: g.a,
+            rows: g.pairs(),
+            cols: g.n_k().1,
         }),
         _ => None,
     }
