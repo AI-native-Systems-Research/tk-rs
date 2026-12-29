@@ -39,7 +39,9 @@ use scratchy_target_cuda::program::{
     Counter, Entry, MAX_WAITS, MegaSegment, MegaStep, PROGRAM_SMS, SyncOp, Template,
 };
 pub use scratchy_target_cuda::program::{Ported, template_of};
-use scratchy_target_cuda::step::{CudaStep, QuantRowsFp8, act_quant_fold_takes};
+use scratchy_target_cuda::step::{
+    CudaStep, NormConsumer, NormTcFp8, QuantRowsFp8, act_quant_fold_takes,
+};
 use scratchy_target_cuda::tape::{ArenaSpan, overlap};
 
 /// The arena spans a step reads and writes (`CudaStep::extents`, every part's through
@@ -79,7 +81,8 @@ pub enum ProgramError {
     Unpaired { step: u32 },
     /// A GEMV that quantizes its input at a shape the fold does not take
     /// (`step::act_quant_fold_takes`): its play's first stage could not land the pair's row
-    /// maxima.
+    /// maxima; or a GEMV that norms its input whose input is not its norm's one row at a shape the
+    /// fold takes (`step::NormTcFp8::folds`).
     Unfoldable { step: u32 },
 }
 
@@ -196,9 +199,12 @@ fn mega(
         {
             return Err(ProgramError::Unpaired { step });
         }
-        if let CudaStep::GemvQuantTcFp8(g) = steps[i]
-            && !act_quant_fold_takes(g.m, g.k)
-        {
+        let unfoldable = match steps[i] {
+            CudaStep::GemvQuantTcFp8(g) => !act_quant_fold_takes(g.m, g.k),
+            CudaStep::NormTcFp8(t) => !t.folds(),
+            _ => false,
+        };
+        if unfoldable {
             return Err(ProgramError::Unfoldable { step });
         }
         let (reads, writes) = spans(&steps[i]);
@@ -274,8 +280,16 @@ fn amax_reader(step: &CudaStep) -> Option<QuantRowsFp8> {
 /// quantizes: the last write of `q.x` a pair's act of `q`'s rows and columns.
 fn paired(before: &[CudaStep], q: QuantRowsFp8) -> bool {
     let writes_x = |s: &CudaStep| spans(s).1.iter().any(|w| w.offset == q.x);
-    match before.iter().rev().find(|s| writes_x(s)) {
-        Some(CudaStep::GateUpTcFp8(t)) => {
+    let pair = match before.iter().rev().find(|s| writes_x(s)) {
+        Some(CudaStep::GateUpTcFp8(t))
+        | Some(CudaStep::NormTcFp8(NormTcFp8 {
+            consumer: NormConsumer::GateUp(t),
+            ..
+        })) => Some(t),
+        _ => None,
+    };
+    match pair {
+        Some(t) => {
             let a = t.act_quant(q.q);
             (a.x, a.rows, a.cols) == (q.x, q.rows, q.cols)
         }

@@ -21,6 +21,9 @@
 //!   and deadlock check the compiler's, against the legacy chain's launches on the same rows
 //!   (B8 at `pairs = m` into f32, `act_quant_fp8`, B8 for the down) bit for bit; each layer timed
 //!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
+//! - The folded norm (#85): a one-row norm folded into each tensor-core consumer (a GEMV, a group,
+//!   the gate/up pair) at the 27B's, Gemma's and the widest row's columns, against the legacy
+//!   `rms_norm_quant_row` + B8 chain bit for bit, its bf16 row where it stores it; each timed.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -38,8 +41,9 @@ use scratchy_target_cuda::kernels::{self, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
-    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
+    CudaStep, GainConvention, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16,
+    GemmGroupBf16, GemvSplit, GroupMember, NormConsumer, NormKernel, NormTcFp8, QuantRowsFp8,
+    RmsNormBf16, RmsNormQuantFp8, fp8_weight,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
@@ -937,4 +941,348 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
             );
         }
     }
+}
+
+/// The folded norm's slots (`MLP_SLOT` apart): the norm's input row, its bf16 `y`, its
+/// quantization (the legacy chain's), the GEMV's outputs, the legacy pair's f32 rows.
+const NORM_X: u64 = 0;
+const NORM_Y: u64 = 1;
+const NORM_Q: u64 = 2;
+const NORM_OUT: u64 = 3;
+const NORM_F32: u64 = 6;
+/// The legacy act's quantization (its bytes, then its scale half a slot on), which nothing
+/// compares.
+const NORM_ACT_Q: u64 = 8;
+const NORM_SLOTS: u64 = 9;
+
+/// One folded-norm case: the norm's columns and gain convention, the GEMV it folds into and
+/// whether it stores its bf16 row.
+struct NormCase {
+    name: &'static str,
+    cols: u32,
+    convention: GainConvention,
+    consumer: fn(u32) -> CudaStep,
+    writes_y: bool,
+}
+
+fn norm_at(s: u64) -> ArenaOffset {
+    ArenaOffset(s * MLP_SLOT)
+}
+
+/// The norm of `cols` columns as the decode lowering emits it, its quantization at `NORM_Q`.
+fn norm_quant(cols: u32, convention: GainConvention) -> RmsNormQuantFp8 {
+    RmsNormQuantFp8 {
+        norm: RmsNormBf16 {
+            x: norm_at(NORM_X),
+            gain: WeightIx(0),
+            y: norm_at(NORM_Y),
+            rows: 1,
+            cols,
+            eps_bits: 1e-6f32.to_bits(),
+            convention,
+            kernel: NormKernel::Row,
+        },
+        q: norm_at(NORM_Q),
+    }
+}
+
+/// The 27B's and Gemma's consumers, reading the quantization.
+fn norm_gemv(k: u32) -> CudaStep {
+    CudaStep::GemvTcFp8(GemmBf16 {
+        a: norm_at(NORM_Q),
+        b: WeightIx(1),
+        c: norm_at(NORM_OUT),
+        m: 1,
+        n: 6144,
+        k,
+        residual: None,
+    })
+}
+
+fn norm_group(k: u32) -> CudaStep {
+    let m = |i: u32, n| GroupMember {
+        b: WeightIx(1 + i),
+        c: norm_at(NORM_OUT + u64::from(i)),
+        n,
+    };
+    CudaStep::GemvGroupTcFp8(GemmGroupBf16 {
+        a: norm_at(NORM_Q),
+        m: 1,
+        k,
+        first: m(0, 4096),
+        second: m(1, 2048),
+        third: Some(m(2, 2048)),
+    })
+}
+
+fn norm_gate_up(k: u32) -> CudaStep {
+    let proj = |b, c| GemmBf16 {
+        a: norm_at(NORM_Q),
+        b: WeightIx(b),
+        c: norm_at(c),
+        m: 1,
+        n: 17_408,
+        k,
+        residual: None,
+    };
+    CudaStep::GateUpTcFp8(GateUpTcFp8 {
+        fold: GateUpActBf16 {
+            gate: proj(1, NORM_F32),
+            up: proj(2, NORM_F32 + 1),
+            out: norm_at(NORM_OUT),
+            kernel: GateUpKernel::GemvFp8(GemvSplit { splits: 1 }),
+            act: GatedOp::Silu,
+        },
+    })
+}
+
+/// The consumer's weights, `(n, k)` each in member order.
+fn norm_weights(step: &CudaStep) -> Vec<(u32, u32)> {
+    match *step {
+        CudaStep::GemvTcFp8(g) => vec![(g.n, g.k)],
+        CudaStep::GemvGroupTcFp8(g) => (g.members().iter().flatten()).map(|m| (m.n, g.k)).collect(),
+        CudaStep::GateUpTcFp8(t) => vec![(t.fold.gate.n, t.fold.gate.k); 2],
+        _ => unreachable!("a tensor-core consumer"),
+    }
+}
+
+/// The consumer's outputs `(arena byte, bytes)`: a pair's act, or each member's.
+fn norm_outputs(step: &CudaStep) -> Vec<(u64, usize)> {
+    match *step {
+        CudaStep::GateUpTcFp8(t) => vec![(t.fold.out.0, 2 * t.fold.gate.n as usize)],
+        s => outputs(&s),
+    }
+}
+
+/// The norm's world: the arena (poisoned 0xA5) with the norm's input row, the gain (bf16, about
+/// ±1, so `offset + gain` spans both conventions' range) then the consumer's weights.
+fn norm_world(device: &CudaDevice, case: &NormCase, seed: u64) -> World {
+    let mut arena = vec![0xA5u8; (NORM_SLOTS * MLP_SLOT) as usize];
+    let x = bf16_inputs(case.cols as usize, seed);
+    for (i, v) in x.iter().enumerate() {
+        arena[2 * i..][..2].copy_from_slice(&v.to_le_bytes());
+    }
+    let gain: Vec<u8> = (bf16_inputs(case.cols as usize, seed ^ 0x6A1).iter())
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let consumer = (case.consumer)(case.cols);
+    let mut weights = vec![gain];
+    for (i, (n, k)) in norm_weights(&consumer).into_iter().enumerate() {
+        weights.push(weight(n, k, 0x4E0 ^ i as u64, &[]));
+    }
+    World {
+        arena: DeviceBuffer::upload_bytes(device, &arena).unwrap(),
+        weights: (weights.iter())
+            .map(|w| DeviceBuffer::upload_bytes(device, w).unwrap())
+            .collect(),
+    }
+}
+
+/// The legacy chain: `rms_norm_quant_row` into `y` and the quantization, then the consumer's
+/// legacy launches from the quantization. On the legacy default stream, not waited for.
+fn norm_legacy_async(w: &World, norm: &RmsNormQuantFp8, consumer: &CudaStep) {
+    let off = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
+    let n = norm.norm;
+    let scale = norm.quant_write().scale_at().unwrap();
+    // SAFETY: every pointer is the arena's or a weight's, each slot wider than its operand.
+    unsafe {
+        kernels::rms_norm_quant_row(
+            (
+                off(n.x).cast_const(),
+                std::ptr::null(),
+                w.weights[0].ptr().cast_const(),
+            ),
+            (off(n.y), std::ptr::null_mut()),
+            Some((off(norm.q), off(ArenaOffset(norm.q.0 + scale)))),
+            (1, n.cols),
+            (0, n.eps(), n.convention.offset()),
+            std::ptr::null_mut(),
+        )
+        .expect("the legacy norm");
+    }
+    match *consumer {
+        CudaStep::GateUpTcFp8(t) => {
+            let (g, u) = (t.fold.gate, t.fold.up);
+            let weight = |b: WeightIx, n: u32, k: u32| {
+                let p = w.weights[b.0 as usize].ptr();
+                let at = fp8_weight(n, k).unwrap().scale as usize;
+                (p.cast_const(), p.wrapping_byte_add(at).cast_const())
+            };
+            let (gate, up) = (off(g.c), off(u.c));
+            // SAFETY: as above; the worker's legacy gate/up arms (f32 rows, then the act).
+            unsafe {
+                kernels::gemv_fp8_b8(
+                    (
+                        off(g.a).cast_const(),
+                        off(ArenaOffset(g.a.0 + scale)).cast_const(),
+                        1,
+                    ),
+                    &[
+                        (weight(g.b, g.n, g.k), gate, g.n),
+                        (weight(u.b, u.n, u.k), up, u.n),
+                    ],
+                    g.k,
+                    (1, 1, None),
+                    B8Store::F32,
+                    std::ptr::null_mut(),
+                )
+                .expect("the legacy gate/up");
+                kernels::act_quant_fp8(
+                    (gate.cast_const(), up.cast_const()),
+                    (
+                        off(norm_at(NORM_ACT_Q)),
+                        off(ArenaOffset(norm_at(NORM_ACT_Q).0 + MLP_SLOT / 2)),
+                        off(t.fold.out),
+                    ),
+                    (1, g.n),
+                    t.fold.act.code(),
+                    std::ptr::null_mut(),
+                )
+                .expect("the legacy act");
+            }
+        }
+        s => legacy_async(w, &s),
+    }
+}
+
+const NORM_CASES: [NormCase; 5] = [
+    NormCase {
+        name: "27b qkvz group",
+        cols: 5120,
+        convention: GainConvention::OnePlusScale,
+        consumer: |k| match norm_group(k) {
+            CudaStep::GemvGroupTcFp8(g) => CudaStep::GemvGroupTcFp8(GemmGroupBf16 {
+                first: GroupMember {
+                    n: 10_240,
+                    ..g.first
+                },
+                second: GroupMember {
+                    n: 6144,
+                    ..g.second
+                },
+                third: None,
+                ..g
+            }),
+            _ => unreachable!(),
+        },
+        writes_y: true,
+    },
+    NormCase {
+        name: "27b gate/up",
+        cols: 5120,
+        convention: GainConvention::OnePlusScale,
+        consumer: norm_gate_up,
+        writes_y: false,
+    },
+    NormCase {
+        name: "27b gemv",
+        cols: 5120,
+        convention: GainConvention::OnePlusScale,
+        consumer: norm_gemv,
+        writes_y: false,
+    },
+    NormCase {
+        name: "gemma qkv group",
+        cols: 2816,
+        convention: GainConvention::Scale,
+        consumer: norm_group,
+        writes_y: false,
+    },
+    NormCase {
+        name: "widest row gemv",
+        cols: 8192,
+        convention: GainConvention::Scale,
+        consumer: norm_gemv,
+        writes_y: true,
+    },
+];
+
+/// The folded norm (#85): the norm folded into each consumer, one megakernel step, against the
+/// legacy `rms_norm_quant_row` + B8 chain on the same row, bit for bit: the consumer's outputs,
+/// and the bf16 `y` where the fold stores it (else left as poisoned). Three launches, the last
+/// read; then the step timed against the chain (L2 flushed before each).
+#[test]
+fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    let mut failed = 0;
+    for case in &NORM_CASES {
+        let norm = norm_quant(case.cols, case.convention);
+        let consumer = (case.consumer)(case.cols);
+        let folded = NormTcFp8 {
+            norm: norm.norm,
+            writes_y: case.writes_y,
+            consumer: NormConsumer::of(consumer, norm.norm.x).unwrap(),
+        };
+        assert!(folded.folds(), "{}", case.name);
+        let steps = [CudaStep::NormTcFp8(folded)];
+        let seg = segment(&steps);
+        let theirs = norm_world(&device, case, 51);
+        {
+            let _bound = device.bind().unwrap();
+            norm_legacy_async(&theirs, &norm, &consumer);
+            sync(&device);
+        }
+        let ours = norm_world(&device, case, 51);
+        let dev = DeviceSegment::upload(&device, seg, &steps, ours.operands()).expect("upload");
+        for _ in 0..3 {
+            play(&device, &dev, Entry::Executor);
+        }
+        let mut line = format!("EXEC_NORM {}", case.name);
+        let mut ok = true;
+        let y_bytes = 2 * case.cols as usize;
+        let y = ours.read(NORM_Y * MLP_SLOT, y_bytes);
+        if case.writes_y {
+            let diff = (y.iter().zip(&theirs.read(NORM_Y * MLP_SLOT, y_bytes)))
+                .filter(|(a, b)| a != b)
+                .count();
+            ok &= diff == 0;
+            line += &format!(" y {diff}");
+        } else {
+            assert!(y.iter().all(|&b| b == 0xA5), "{}: no y stored", case.name);
+        }
+        for (at, len) in norm_outputs(&consumer) {
+            let (a, b) = (ours.read(at, len), theirs.read(at, len));
+            assert!(
+                b.iter().any(|&x| x != 0xA5),
+                "{}: the legacy chain wrote",
+                case.name
+            );
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            ok &= diff == 0;
+            line += &format!(" out@{} {diff}", at / MLP_SLOT);
+        }
+        println!(
+            "{line} bytes differ: {}",
+            if ok { "IDENTICAL" } else { "DIFFERS" }
+        );
+        failed += u32::from(!ok);
+        let bound = device.bind().unwrap();
+        let t_ours = timed(
+            || legacy_async(&flush, &flush_step),
+            || unsafe {
+                device
+                    .executor()
+                    .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            },
+        );
+        let t_theirs = timed(
+            || legacy_async(&flush, &flush_step),
+            || norm_legacy_async(&theirs, &norm, &consumer),
+        );
+        println!(
+            "EXEC_NORM_TIME {} executor_us {t_ours:.2} legacy_us {t_theirs:.2} ratio {:.3}",
+            case.name,
+            t_ours / t_theirs
+        );
+    }
+    assert_eq!(
+        failed, 0,
+        "every folded norm bit-identical to the legacy chain"
+    );
 }

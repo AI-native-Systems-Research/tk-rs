@@ -26,7 +26,7 @@ use serde::Serialize;
 use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
-use crate::step::act_quant_fold_takes;
+use crate::step::{NormConsumer, act_quant_fold_takes, norm_fold_takes};
 use crate::template::{
     ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvTcShape,
     Lanes, narrow_epilogue, wide_box,
@@ -60,9 +60,24 @@ pub enum Template {
     /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight and the
     /// stage's bf16 chunk of the act. Its one row takes the narrow epilogue.
     GemvQuantTc,
+    /// [`Self::GemvTcNarrow`] of one row whose tile norms and quantizes its input, a one-row
+    /// norm's (`step::CudaStep::NormTcFp8`): a play's first tile sums the norm's input row from
+    /// global memory, then its ring loads the weight and the stage's bf16 chunk of the row and of
+    /// the gain.
+    NormGemvTc,
+    /// [`Self::GateUpTcNarrow`] whose input is normed and quantized as [`Self::NormGemvTc`]'s.
+    NormGateUpTc,
 }
 
 const _: () = {
+    let mut m = 1;
+    while m <= B8_WIDE.act_rows {
+        assert!(
+            !norm_fold_takes(m, B8.k_step) || narrow_epilogue(m),
+            "a folded norm's rows take the narrow epilogue"
+        );
+        m += 1;
+    }
     let mut m = 1;
     while m <= B8_WIDE.act_rows {
         assert!(
@@ -105,7 +120,9 @@ impl Template {
             | Self::GemvTcNarrow
             | Self::GateUpTc
             | Self::GateUpTcNarrow
-            | Self::GemvQuantTc => Some(&B8),
+            | Self::GemvQuantTc
+            | Self::NormGemvTc
+            | Self::NormGateUpTc => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::QuantAct => None,
         }
@@ -118,14 +135,18 @@ impl Template {
             // scales, the residual or the act) and the store of the tile's outputs. A folded
             // quantization's TMA load brings its stage's chunk of the pair's bf16 act, which the
             // WGMMA's warps quantize into the activation box; a play's first load also brings its
-            // pair's partial row maxima (`executor::FOLD_LANDING`).
+            // pair's partial row maxima (`executor::FOLD_LANDING`). A folded norm's brings its
+            // stage's chunk of the norm's input row and its gain (`executor::NORM_LANDING`), and
+            // its consumer warps read the whole row once a play, by ordinary loads.
             Self::GemvTc
             | Self::GemvTcNarrow
             | Self::GemvTcWide
             | Self::GateUpTc
             | Self::GateUpTcNarrow
             | Self::GateUpTcWide
-            | Self::GemvQuantTc => TileOps {
+            | Self::GemvQuantTc
+            | Self::NormGemvTc
+            | Self::NormGateUpTc => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
@@ -141,9 +162,11 @@ impl Template {
     /// executor's warp roles and shared memory where it is declared).
     pub const fn lanes(self) -> Lanes {
         match self {
-            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc => B8_LANES,
+            Self::GemvTc | Self::GemvTcNarrow | Self::GemvQuantTc | Self::NormGemvTc => B8_LANES,
             Self::GemvTcWide => B8_WIDE_LANES,
-            Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide => GATE_UP_LANES,
+            Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide | Self::NormGateUpTc => {
+                GATE_UP_LANES
+            }
             Self::QuantAct => ACT_QUANT_LANES,
         }
     }
@@ -192,6 +215,15 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             Some(ring(Template::gate_up(g.m), B8.pair_tiles(g.n), g.m, g.k))
         }
         CudaStep::GemvQuantTcFp8(g) => Some(ring(Template::GemvQuantTc, B8.tiles(g.n), g.m, g.k)),
+        // The tiles of the GEMV it folds the norm into.
+        CudaStep::NormTcFp8(t) => {
+            let p = template_of(&t.consumer.step())?;
+            let template = match t.consumer {
+                NormConsumer::GateUp(_) => Template::NormGateUpTc,
+                NormConsumer::Gemv(_) | NormConsumer::Group(_) => Template::NormGemvTc,
+            };
+            Some(Ported { template, ..p })
+        }
         CudaStep::ActQuantFp8(q) => Some(Ported {
             template: Template::QuantAct,
             tiles: ACT_QUANT.tiles(q.rows, q.cols),

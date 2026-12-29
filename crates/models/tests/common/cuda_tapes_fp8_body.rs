@@ -132,6 +132,7 @@ fn histogram(tape: &CudaTape) -> BTreeMap<&'static str, usize> {
             CudaStep::ExpertGateUpTcFp8(_) => "ExpertGateUpTcFp8",
             CudaStep::RmsNormQuantFp8(_) => "RmsNormQuantFp8",
             CudaStep::AddRmsNormQuantFp8(_) => "AddRmsNormQuantFp8",
+            CudaStep::NormTcFp8(_) => "NormTcFp8",
         };
         *h.entry(kind).or_default() += 1;
     }

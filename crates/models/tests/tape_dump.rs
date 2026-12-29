@@ -57,8 +57,8 @@ use scratchy_target_cuda::registry::{self, CudaModelEntry};
 use scratchy_target_cuda::step::{
     AddRmsNormBf16, AttnPrefillBf16, CudaStep, ExpertGemmBf16, ExpertGemvBf16, ExpertProjection,
     GainConvention, GateUpActBf16, GateUpKernel, GatedDeltaNetBf16, GatedOp, GdnScan, GemmBf16,
-    GemmGroupBf16, GemvSplit, MatmulKernel, MoeWeight, NormKernel, PairRows, RmsNormBf16,
-    RopeLanes, RouteProgram, SiluMulBf16,
+    GemmGroupBf16, GemvSplit, MatmulKernel, MoeWeight, NormConsumer, NormKernel, PairRows,
+    RmsNormBf16, RopeLanes, RouteProgram, SiluMulBf16,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, CudaTape, RotaryTable, WeightIx};
 use serde_json::{Map, Value, json};
@@ -553,6 +553,18 @@ fn step_record(s: &CudaStep) -> Value {
             json!({"fold": gate_up(&t.fold)}),
             Value::Null,
         ),
+        CudaStep::NormTcFp8(t) => {
+            let consumer = match t.consumer {
+                NormConsumer::Gemv(g) => json!({"gemv": gemm(&g)}),
+                NormConsumer::Group(g) => json!({"group": group(&g)}),
+                NormConsumer::GateUp(g) => json!({"gate_up": gate_up(&g.fold)}),
+            };
+            (
+                "the megakernel's GEMV with its norm and quantization (rms_norm_quant_row + gemv_fp8_b8)",
+                json!({"norm": norm(&t.norm), "writes_y": t.writes_y, "consumer": consumer}),
+                Value::Null,
+            )
+        }
         CudaStep::ActQuantFp8(q) => (
             "the megakernel's act quantization (quant_rows_fp8)",
             json!({"x": off(q.x), "q": off(q.q), "rows": q.rows, "cols": q.cols}),

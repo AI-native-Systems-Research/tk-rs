@@ -254,6 +254,81 @@ pub enum CudaStep {
     RmsNormQuantFp8(RmsNormQuantFp8),
     /// [`Self::AddRmsNorm`] of one row and the quantization of its `y`, as [`Self::RmsNormQuantFp8`].
     AddRmsNormQuantFp8(AddRmsNormQuantFp8),
+    /// A [`Self::RmsNormQuantFp8`] folded into the tensor-core GEMV that reads its quantization
+    /// ([`norm_fold_takes`]), a megakernel step (`program::Template::NormGemvTc`,
+    /// `NormGateUpTc`): each tile norms the bf16 row itself, in the one-row norm's order
+    /// (`template::NORM_ROW`), and quantizes it into its activation box, as the norm's quant write
+    /// does. The same bits as the norm and the GEMV, one step and one cross-SM wait fewer.
+    NormTcFp8(NormTcFp8),
+}
+
+/// [`CudaStep::NormTcFp8`]: the norm, whether it stores its bf16 `y` (a later step reads it), and
+/// the GEMV, its input `a` the norm's input row `x`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NormTcFp8 {
+    pub norm: RmsNormBf16,
+    pub writes_y: bool,
+    pub consumer: NormConsumer,
+}
+
+/// The tensor-core GEMV a [`NormTcFp8`] folds its norm into: the step it was, its input the
+/// norm's input row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum NormConsumer {
+    Gemv(GemmBf16),
+    Group(GemmGroupBf16),
+    GateUp(GateUpTcFp8),
+}
+
+impl NormConsumer {
+    /// The step it is on its own.
+    pub const fn step(self) -> CudaStep {
+        match self {
+            Self::Gemv(g) => CudaStep::GemvTcFp8(g),
+            Self::Group(g) => CudaStep::GemvGroupTcFp8(g),
+            Self::GateUp(t) => CudaStep::GateUpTcFp8(t),
+        }
+    }
+
+    /// Its input `(a, m, k)`.
+    pub const fn input(self) -> (ArenaOffset, u32, u32) {
+        match self {
+            Self::Gemv(g) => (g.a, g.m, g.k),
+            Self::Group(g) => (g.a, g.m, g.k),
+            Self::GateUp(t) => (t.fold.gate.a, t.fold.gate.m, t.fold.gate.k),
+        }
+    }
+
+    /// The tensor-core GEMV `step` is, reading `a`: `None` for every other step.
+    pub const fn of(step: CudaStep, a: ArenaOffset) -> Option<Self> {
+        match step {
+            CudaStep::GemvTcFp8(g) => Some(Self::Gemv(GemmBf16 { a, ..g })),
+            CudaStep::GemvGroupTcFp8(g) => Some(Self::Group(GemmGroupBf16 { a, ..g })),
+            CudaStep::GateUpTcFp8(t) => {
+                let fold = t.fold;
+                Some(Self::GateUp(GateUpTcFp8 {
+                    fold: GateUpActBf16 {
+                        gate: GemmBf16 { a, ..fold.gate },
+                        up: GemmBf16 { a, ..fold.up },
+                        ..fold
+                    },
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl NormTcFp8 {
+    /// Whether its consumer reads its norm's input row at the norm's rows and columns, at a shape
+    /// the fold takes: the one fact of its operands `CudaTape::validate` holds it to.
+    pub const fn folds(&self) -> bool {
+        let (a, m, k) = self.consumer.input();
+        a.0 == self.norm.x.0
+            && m == self.norm.rows
+            && k == self.norm.cols
+            && norm_fold_takes(self.norm.rows, self.norm.cols)
+    }
 }
 
 /// [`CudaStep::RmsNormQuantFp8`]: the norm, and where its quantization goes.
@@ -307,6 +382,14 @@ pub const fn act_quant_fold_takes(rows: u32, cols: u32) -> bool {
 /// row kernels (`kernels/rms_norm_bf16.cu`).
 pub const fn norm_row_takes(rows: u32, cols: u32) -> bool {
     rows == 1 && cols.is_multiple_of(NORM_ROW_COLS) && cols <= NORM_ROW_MAX_COLS
+}
+
+/// Whether a one-row norm of `rows` × `cols` whose quantization a tensor-core GEMV reads folds
+/// into it ([`CudaStep::NormTcFp8`]): the one-row norm's shape ([`norm_row_takes`], whose order
+/// each tile sums in). Its chunks are whole K steps of B8 (`executor::NORM_LANDING`'s assertion),
+/// so a folded norm has no K tail.
+pub const fn norm_fold_takes(rows: u32, cols: u32) -> bool {
+    norm_row_takes(rows, cols)
 }
 
 /// [`CudaStep::GateUpTcFp8`]: the gate/up fold it computes (its `kernel` the CUDA-core one,
@@ -2228,7 +2311,8 @@ impl CudaStep {
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
-            | Self::AddRmsNormQuantFp8(_) => None,
+            | Self::AddRmsNormQuantFp8(_)
+            | Self::NormTcFp8(_) => None,
         }
     }
 
@@ -2294,7 +2378,8 @@ impl CudaStep {
             | Self::ExpertGemvTcFp8(_)
             | Self::ExpertGateUpTcFp8(_)
             | Self::RmsNormQuantFp8(_)
-            | Self::AddRmsNormQuantFp8(_) => None,
+            | Self::AddRmsNormQuantFp8(_)
+            | Self::NormTcFp8(_) => None,
         }
     }
 
@@ -2357,7 +2442,8 @@ impl CudaStep {
             | Self::ExpertGateUpAct(_)
             | Self::GdnDecode(_)
             | Self::RmsNormQuantFp8(_)
-            | Self::AddRmsNormQuantFp8(_) => None,
+            | Self::AddRmsNormQuantFp8(_)
+            | Self::NormTcFp8(_) => None,
         }
     }
 
@@ -2455,9 +2541,19 @@ impl CudaStep {
     /// The kernel steps the step's launch computes: a grouped GEMM's members, each as the GEMM
     /// whose bits it writes, in order; every other step itself. `CudaTape::validate` checks each
     /// part as a step of its own, and a grouped step's members against each other.
-    pub fn parts(&self) -> [Option<CudaStep>; 3] {
+    pub fn parts(&self) -> [Option<CudaStep>; 4] {
         if let Some((kind, g)) = self.group() {
-            return g.members().map(|m| m.map(|m| kind.step(g.member(m))));
+            let [a, b, c] = g.members().map(|m| m.map(|m| kind.step(g.member(m))));
+            return [a, b, c, None];
+        }
+        // A norm folded into its GEMV: itself (the norm's input row, its gain and its bf16 row when
+        // it stores it), then its GEMV's parts, each reading the norm's input row.
+        if let Self::NormTcFp8(t) = self {
+            let mut parts = [Some(*self), None, None, None];
+            for (at, p) in parts[1..].iter_mut().zip(t.consumer.step().parts()) {
+                *at = p;
+            }
+            return parts;
         }
         // A gate/up step's GEMMs, each its own kernel step, then the activation over their
         // colours: what the chain it folds computes, each part checked as that step.
@@ -2466,6 +2562,7 @@ impl CudaStep {
                 Some(g.kernel.step(g.gate)),
                 Some(g.kernel.step(g.up)),
                 Some(g.act.step(g.activation())),
+                None,
             ];
         }
         // The prefill's fused expert gate + up + act (FP8 S8 P3(b)): the chain it folds.
@@ -2474,6 +2571,7 @@ impl CudaStep {
                 Some(Self::ExpertGemm(t.gate)),
                 Some(Self::ExpertGemm(t.up)),
                 Some(Self::ExpertActQuant(t.act)),
+                None,
             ];
         }
         if let Self::ExpertGateUpAct(ExpertGateUpGemvBf16 { fold: g, split }) = self {
@@ -2487,23 +2585,39 @@ impl CudaStep {
                     split: *split,
                 })),
                 Some(g.act.step(g.activation())),
+                None,
             ];
         }
         // A tensor-core gate/up: itself (the quantized row, the gate's weight, the activation and
         // its quantization), then its up as the GEMV it is on its own (its weight).
         if let Self::GateUpTcFp8(t) = self {
-            return [Some(*self), Some(Self::GemvTcFp8(t.fold.up)), None];
+            return [Some(*self), Some(Self::GemvTcFp8(t.fold.up)), None, None];
         }
         if let Self::ExpertGateUpTcFp8(t) = self {
-            return [Some(*self), Some(Self::ExpertGemvTcFp8(t.fold.up)), None];
+            return [
+                Some(*self),
+                Some(Self::ExpertGemvTcFp8(t.fold.up)),
+                None,
+                None,
+            ];
         }
         // A norm with its quantization (FP8 S8 N3): itself (the norm's operands), then the
         // quantization as the quant write it equals.
         if let Self::RmsNormQuantFp8(t) = self {
-            return [Some(*self), Some(Self::QuantRowsFp8(t.quant_write())), None];
+            return [
+                Some(*self),
+                Some(Self::QuantRowsFp8(t.quant_write())),
+                None,
+                None,
+            ];
         }
         if let Self::AddRmsNormQuantFp8(t) = self {
-            return [Some(*self), Some(Self::QuantRowsFp8(t.quant_write())), None];
+            return [
+                Some(*self),
+                Some(Self::QuantRowsFp8(t.quant_write())),
+                None,
+                None,
+            ];
         }
         // A rope append with its query rope folded in (FP8 S8 W4c): the append, then the query rope
         // as the step it is on its own, so `validate` checks its spans too.
@@ -2523,9 +2637,10 @@ impl CudaStep {
                     pairing: r.pairing,
                 })),
                 None,
+                None,
             ];
         }
-        [Some(*self), None, None]
+        [Some(*self), None, None, None]
     }
 
     /// The split scratch bytes the step writes: [`gemv_scratch_bytes`] of [`Self::gemv_split`], 0
@@ -2907,6 +3022,33 @@ impl CudaStep {
             // The norm's; its quantization is its second part's ([`Self::parts`]).
             Self::RmsNormQuantFp8(t) => Self::RmsNorm(t.norm).extents(),
             Self::AddRmsNormQuantFp8(t) => Self::AddRmsNorm(t.fold).extents(),
+            // The norm's input row and gain, and its bf16 row when it stores it (an empty span at
+            // `y` when it does not); its GEMV's are its other parts' ([`Self::parts`]).
+            Self::NormTcFp8(t) => {
+                let RmsNormBf16 {
+                    x,
+                    gain,
+                    y,
+                    rows,
+                    cols,
+                    ..
+                } = t.norm;
+                let (Some(xb), Some(gb)) = (bf16_bytes(rows, cols), bf16_bytes(1, cols)) else {
+                    return None;
+                };
+                Some(StepExtents {
+                    reads: [Some(span(x, xb)), None, None, None],
+                    writes: span(y, if t.writes_y { xb } else { 0 }),
+                    second_write: None,
+                    weight: Some(WeightRead {
+                        ix: gain,
+                        bytes: gb,
+                    }),
+                    kv: None,
+                    gdn: None,
+                    in_place: false,
+                })
+            }
             // The norm's gain and both inputs; the sum, then the norm.
             Self::AddRmsNorm(f) => {
                 let RmsNormBf16 {
@@ -3676,6 +3818,10 @@ impl CudaStep {
                         ..
                     },
                 ..
+            })
+            | Self::NormTcFp8(NormTcFp8 {
+                norm: RmsNormBf16 { gain, .. },
+                ..
             }) => Some(gain),
             Self::LayerScale(LayerScaleBf16 { scale, .. }) => Some(scale),
             Self::MoeRoute(MoeRouteBf16 { program, .. }) => match program {
@@ -3806,6 +3952,27 @@ impl CudaStep {
                 norms: Some(HeadNorms { q_gain, k_gain, .. }),
                 ..
             }) => vec![q_gain, k_gain],
+            // The norm's gain, then its GEMV's weights.
+            Self::NormTcFp8(t) => {
+                let NormTcFp8 { norm, consumer, .. } = t;
+                let mut all = vec![&mut norm.gain];
+                match consumer {
+                    NormConsumer::Gemv(g) => all.push(&mut g.b),
+                    NormConsumer::Group(GemmGroupBf16 {
+                        first,
+                        second,
+                        third,
+                        ..
+                    }) => {
+                        all.extend([&mut first.b, &mut second.b]);
+                        all.extend(third.as_mut().map(|t| &mut t.b));
+                    }
+                    NormConsumer::GateUp(GateUpTcFp8 {
+                        fold: GateUpActBf16 { gate, up, .. },
+                    }) => all.extend([&mut gate.b, &mut up.b]),
+                }
+                all
+            }
             other => other.weight_mut().into_iter().collect(),
         }
     }

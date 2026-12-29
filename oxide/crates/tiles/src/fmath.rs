@@ -144,6 +144,16 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     r
 }
 
+/// `rsqrtf(a)` under `--use_fast_math`, `rsqrt.approx.ftz.f32` (`scratchy::ops::rms_inv_fused`'s).
+#[inline(always)]
+pub fn rsqrt(a: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("rsqrt.approx.ftz.f32 %0, %1;", out("=f") r, in("f") a, options(register_only))
+    };
+    r
+}
+
 /// `a == b` on floats, `setp.eq.ftz.f32`: under `-ftz=true` a subnormal compares as zero.
 #[inline(always)]
 pub fn eq(a: f32, b: f32) -> bool {

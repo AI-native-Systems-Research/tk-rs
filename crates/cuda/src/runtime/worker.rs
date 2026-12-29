@@ -1802,7 +1802,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     // its megakernel segment, which the arm above launches.
                     CudaStep::GateUpTcFp8(_)
                     | CudaStep::ActQuantFp8(_)
-                    | CudaStep::GemvQuantTcFp8(_) => {
+                    | CudaStep::GemvQuantTcFp8(_)
+                    | CudaStep::NormTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
                     }
                     CudaStep::ExpertGemvTcFp8(g) => Self::expert_gemv_tc(&g, slot, weights, stream),

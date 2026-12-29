@@ -39,10 +39,17 @@
 //! - **The quantization** (`Template::QuantAct`): `quant_rows_fp8` of the act's rows, as
 //!   `act_quant_fp8.cu` computes it: every tile takes its row's amax from its pair's partials,
 //!   then `fp8_scale` and each element's `fp8_quant_pre` and e4m3 cast over its 2,048 columns.
+//! - **The folded norm** (`Template::NormGemvTc`, `NormGateUpTc`): B8 or the pair over a one-row
+//!   norm's input. A play's first tile sums the bf16 row from global memory in
+//!   `rms_norm_quant_row.cu`'s order ([`norm_scales`]: its 16 warps' chunk sums, then their tree)
+//!   for `inv`, then its normed bf16 row's amax and scale; the play of the step's tile 0 also
+//!   stores that row. Each stage then norms and quantizes its landed chunk into the box's row 0.
 //!
 //! [`executor_near_miss`] is the template ABI's near-miss (E5): the same executor whose B8 skips
 //! its internal ring release on a data predicate (a tile whose first weight scale is 0). Its waits
-//! are bounded, so the hang the skip causes is reported, never waited out.
+//! are bounded, so the hang the skip causes is reported, never waited out. It plays the ring
+//! templates without the folded norm's: the registers its bounded waits take are the ones the
+//! norm's arms would, and the skip it shows is the ring's, which the norm's templates share.
 #![no_std]
 
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
@@ -52,13 +59,13 @@ use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
     ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_TC_ACT,
     GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES,
-    MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
-    STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
+    MAP_BYTES, NORM_LANDING, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs,
+    RING_STAGES, SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
-    ACT_QUANT, B8, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS, NARROW_ROWS,
-    SMEM_ALIGN, named_barrier,
+    ACT_QUANT, ActQuantShape, B8, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS,
+    NARROW_ROWS, NORM_ROW, SMEM_ALIGN, named_barrier,
 };
 use scratchy_target_cuda_tiles::convert::{e4m3x2_from_f32x2, e4m3x4_from_f32x4};
 use scratchy_target_cuda_tiles::dtype::Bf16;
@@ -319,7 +326,8 @@ unsafe fn tile_of<const N: u32, const PAIR: bool>(
 /// of activation block `block`, index `local` in its member, whose map is `w_map`: the
 /// activation box (with `FOLD`, the stage's bf16 chunk of the row instead, which the consumer
 /// quantizes into the box: its columns to `k`, and at the play's `first` load the pair's partial
-/// row maxima, `executor::FOLD_LANDING`), then the weight tile (one box, or the pair's gate and up
+/// row maxima, `executor::FOLD_LANDING`; with `NORM`, the stage's chunk of the norm's input row and
+/// of its gain, `executor::NORM_LANDING`), then the weight tile (one box, or the pair's gate and up
 /// halves of each atom).
 #[inline(always)]
 unsafe fn ring_issue<
@@ -328,6 +336,7 @@ unsafe fn ring_issue<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const NORM: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -336,14 +345,21 @@ unsafe fn ring_issue<
 ) {
     unsafe {
         let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
-        if FOLD {
+        if FOLD || NORM {
+            // The stage's chunk of the row (a norm's input row, or a pair's act, to `k`), then a
+            // norm's chunk of its gain, or at the play's first load the pair's partial row maxima.
             let k = (*args).k;
             let cols = if k - j * C < C { k - j * C } else { C };
-            let parts = if first { (*args).parts } else { 0 };
-            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols + 4 * parts);
+            let parts = if FOLD && first { (*args).parts } else { 0 };
+            let extra = if NORM { 2 * cols } else { 4 * parts };
+            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols + extra);
             let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
             let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
-            tma::load_async_bytes(xs.base + FOLD_LANDING.chunk, src, 2 * cols, arrived);
+            tma::load_async_bytes(xs.base + NORM_LANDING.x, src, 2 * cols, arrived);
+            if NORM {
+                let gain = ((*args).gain as *const Bf16).add((j * C) as usize);
+                tma::load_async_bytes(xs.base + NORM_LANDING.gain, gain, 2 * cols, arrived);
+            }
             let row = (*args).amax as *const f32;
             let [(at0, run0), (at1, _)] = FOLD_LANDING.parts;
             let head = if parts < run0 { parts } else { run0 };
@@ -407,6 +423,7 @@ unsafe fn ring_produce<
     const BLOCKS: bool,
     const PAIR: bool,
     const FOLD: bool,
+    const NORM: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -435,7 +452,7 @@ unsafe fn ring_produce<
                     let tile = tile_coords::<N, PAIR>(args, first + t);
                     let st = GemvRing::<N, C, BLOCKS>::stage(at);
                     let first = at == ring_base;
-                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile);
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, (st, j, first), tile);
                 }
             }
             *issued = at + 1;
@@ -453,7 +470,9 @@ unsafe fn ring_produce<
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
-                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile) };
+                unsafe {
+                    ring_issue::<N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, (st, j, first), tile)
+                };
             }
             *issued = at + 1;
         }
@@ -504,6 +523,7 @@ unsafe fn ring_consume<
     const PAIR: bool,
     const FOLD: bool,
     const NARROW: bool,
+    const NORM: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -516,8 +536,12 @@ unsafe fn ring_consume<
     let w = Warpgroup::warpid();
     let (g, q) = (laneid() / 4, laneid() % 4);
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
-    // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]).
+    // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]), or
+    // a folded norm's, with its `inv`, once a play before its first stage ([`norm_scales`]).
     let mut fold_scale = 0.0f32;
+    if NORM && count > 0 {
+        fold_scale = unsafe { norm_scales(l, args, first == 0) };
+    }
     for t in 0..count {
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
         let first_row = if PAIR {
@@ -554,7 +578,7 @@ unsafe fn ring_consume<
                     unroll!(2, |e| {
                         let c = col(j as u32, 2 * kk, e);
                         if held(j as u32, 2 * kk) && c < rows {
-                            if !FOLD {
+                            if !FOLD && !NORM {
                                 a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
                             }
                         }
@@ -616,6 +640,21 @@ unsafe fn ring_consume<
                     let pair = e4m3x2_from_f32x2([q(v), q(v >> 16)]).0;
                     Bf16::sts(xs.idx(0, 2 * tid), Bf16(pair));
                 }
+                if NORM {
+                    // The stage's activation row 0: its two columns of the landed chunk, normed as
+                    // `rms_norm_quant_row.cu`'s elements (`x · inv · (offset + gain)`, rounded to
+                    // bf16), then quantized into the box. Rows 1.. are WGMMA columns no store reads.
+                    let x = i32::lds(xs.base + NORM_LANDING.x + 4 * tid) as u32;
+                    let g = i32::lds(xs.base + NORM_LANDING.gain + 4 * tid) as u32;
+                    let offset = f32::from_bits((*args).offset_bits);
+                    let inv = f32::lds(l.exchange() + NORM_INV);
+                    let q = |x: u32, g: u32| {
+                        let y = normed(fmath::from_bf16(x as u16), inv, g as u16, offset);
+                        quant(fmath::round_bf16(y), fold_scale)
+                    };
+                    let pair = e4m3x2_from_f32x2([q(x, g), q(x >> 16, g >> 16)]).0;
+                    Bf16::sts(xs.idx(0, 2 * tid), Bf16(pair));
+                }
                 // Read at the last step only: a load between the wait and the WGMMAs is on every
                 // stage's path.
                 let tail = j == k_steps - 1 && (*args).tail_from < (*args).tail_to;
@@ -639,7 +678,7 @@ unsafe fn ring_consume<
                         i += Warpgroup::GROUP_THREADS;
                     }
                 }
-                if FOLD || tail {
+                if FOLD || NORM || tail {
                     mma_fence(&mut acc);
                     Warpgroup::sync(barrier);
                 }
@@ -654,7 +693,7 @@ unsafe fn ring_consume<
         // legacy order of its two scales.
         let scaled = |j: usize, k: u32, e: u32| {
             let v = column(acc.tiles[0][j].data[k as usize].0[e as usize]);
-            let a = if FOLD {
+            let a = if FOLD || NORM {
                 fold_scale
             } else {
                 a_s[j][(k / 2) as usize][e as usize]
@@ -754,6 +793,131 @@ unsafe fn ring_consume<
                 });
             });
         }
+    }
+}
+
+/// A normed element as `rms_norm_quant_row.cu` computes it before its bf16 rounding: `x · inv`,
+/// then times `offset + gain` (TK's `warp::add`, `warp::mul`, `warp::mul`).
+#[inline(always)]
+fn normed(x: f32, inv: f32, gain: u16, offset: f32) -> f32 {
+    fmath::mul(
+        fmath::mul(x, inv),
+        fmath::add(fmath::from_bf16(gain), offset),
+    )
+}
+
+/// `scratchy::ops::fp8_quant_pre` of `y` at `scale`, saturated to e4m3's range.
+#[inline(always)]
+fn quant(y: f32, scale: f32) -> f32 {
+    fmath::max(-E4M3_MAX, fmath::min(fmath::div_rn(y, scale), E4M3_MAX))
+}
+
+/// Where a folded norm's warps meet in the lane's exchange: past the pair's up values, the row's
+/// chunk sums, then the four warps' maxima.
+const NORM_SUMS: u32 = B8.pair_exchange();
+const NORM_MAXIMA: u32 = NORM_SUMS + 4 * NORM_ROW.max_chunks();
+/// Where a folded norm's consumer keeps its `inv` for the K loop, past the maxima: read each
+/// stage, not held, so the accumulators keep the registers.
+const NORM_INV: u32 = NORM_MAXIMA + 4 * ActQuantShape::WARPS;
+const _: () = assert!(NORM_LANDING.x == FOLD_LANDING.chunk);
+const _: () = assert!(
+    NORM_INV + 4 <= EXCHANGE_BYTES && NORM_ROW.legacy_warps == 16,
+    "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
+);
+
+/// A folded norm's `inv` and its row scale, on the lane's consumer warpgroup: the input row's
+/// `k` columns (at most `NORM_ROW.max_cols`) from global memory, warp `w` its chunks `w + 4·j`,
+/// each lane a chunk's columns `32·i + lane`; each chunk's sum of squares (a lane's eight in
+/// order, then the warp's shuffle tree), the 16 legacy warps' partials (warp `l`'s chunks `l` and
+/// `l + 16`, from 0) and their tree, then `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s
+/// order. Then the normed row rounded to bf16 (the row read again, from cache: a chunk's values
+/// held across the barrier would take the accumulators' registers), its amax (exact in any order)
+/// and `fp8_scale`, returned; `inv` to the lane's exchange (`NORM_INV`). With `store_y` and the
+/// step's `y`, the bf16 row to it too. The chunks are a
+/// loop, not unrolled: the code a play runs once is the code it fetches cold (#69).
+#[inline(always)]
+unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
+    const COLS: u32 = NORM_ROW.lane_cols();
+    let barrier = named_barrier(l.lane, WarpRole::Consumer);
+    let (w, lane) = (Warpgroup::warpid(), laneid());
+    let (sums, maxima) = (l.exchange() + NORM_SUMS, l.exchange() + NORM_MAXIMA);
+    unsafe {
+        let (k, x, gain) = (
+            (*args).k,
+            (*args).x_bf16 as *const Bf16,
+            (*args).gain as *const Bf16,
+        );
+        let chunks = k / NORM_ROW.chunk;
+        let at = |c: u32, i: u32| (c * NORM_ROW.chunk + 32 * i + lane) as usize;
+        let mut c = w;
+        while c < chunks {
+            let mut v = [0f32; COLS as usize];
+            unroll!(COLS, |i| {
+                v[i as usize] = fmath::from_bf16((*x.add(at(c, i))).0);
+            });
+            let mut acc = fmath::mul(v[0], v[0]);
+            unroll!(COLS - 1, |i| {
+                acc = fmath::fma(v[i as usize + 1], v[i as usize + 1], acc);
+            });
+            unroll!(5, |s| {
+                acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
+            });
+            if lane == 0 {
+                f32::sts(sums + 4 * c, acc);
+            }
+            c += ActQuantShape::WARPS;
+        }
+        Warpgroup::sync(barrier);
+        let legacy = NORM_ROW.legacy_warps;
+        let mut p = 0f32;
+        if lane < legacy {
+            if lane < chunks {
+                p = fmath::add(0.0, f32::lds(sums + 4 * lane));
+            }
+            if lane + legacy < chunks {
+                p = fmath::add(p, f32::lds(sums + 4 * (lane + legacy)));
+            }
+        }
+        unroll!(4, |s| {
+            p = fmath::add(p, warp::shuffle_down_f32_sync(u32::MAX, p, 8 >> s));
+        });
+        let total = warp::shuffle_f32_sync(u32::MAX, p, 0);
+        let (eps, rcp, offset) = (
+            f32::from_bits((*args).eps_bits),
+            f32::from_bits((*args).rcp_bits),
+            f32::from_bits((*args).offset_bits),
+        );
+        let inv = fmath::rsqrt(fmath::fma(total, rcp, eps));
+        let y = (*args).y as *mut Bf16;
+        let store = store_y && !y.is_null();
+        let mut amax = 0f32;
+        let mut c = w;
+        while c < chunks {
+            unroll!(COLS, |i| {
+                let v = fmath::from_bf16((*x.add(at(c, i))).0);
+                let b = fmath::to_bf16(normed(v, inv, (*gain.add(at(c, i))).0, offset));
+                if store {
+                    *y.add(at(c, i)) = Bf16(b);
+                }
+                amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
+            });
+            c += ActQuantShape::WARPS;
+        }
+        unroll!(5, |s| {
+            amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
+        });
+        if lane == 0 {
+            f32::sts(maxima + 4 * w, amax);
+        }
+        Warpgroup::sync(barrier);
+        unroll!(ActQuantShape::WARPS, |i| {
+            amax = fmath::max(amax, f32::lds(maxima + 4 * i));
+        });
+        if Warpgroup::laneid() == 0 {
+            f32::sts(l.exchange() + NORM_INV, inv);
+        }
+        Warpgroup::sync(barrier);
+        fmath::max(fmath::div_rn(amax, E4M3_MAX), MIN_SCALE)
     }
 }
 
@@ -898,6 +1062,7 @@ unsafe fn ring_play<
     const PAIR: bool,
     const FOLD: bool,
     const NARROW: bool,
+    const NORM: bool,
 >(
     l: &Lane,
     args: *const GemvTcArgs,
@@ -906,9 +1071,9 @@ unsafe fn ring_play<
 ) {
     unsafe {
         if ROLE == PRODUCER {
-            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
+            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, tiles, issued);
         } else {
-            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
+            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW, NORM>(l, args, tiles);
         }
     }
 }
@@ -978,49 +1143,63 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 let tiles = (b, n, ring_base);
                 let template = (*args).template;
                 if template == TemplateId::GemvTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false>(
+                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvQuantTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true>(
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true, false>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if !NEAR && template == TemplateId::NormGemvTc as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true, true>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if !NEAR && template == TemplateId::NormGateUpTc as u32 {
+                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true, true>(
                         l,
                         args,
                         tiles,

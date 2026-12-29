@@ -25,7 +25,7 @@ use crate::counter::Target;
 use crate::machine::{BarrierClass, H100_SXM, H100_WARP_SPEC, WarpRole};
 use crate::template::{
     ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, Footprint, GATE_UP_BOX_COLS,
-    GATE_UP_FOOTPRINT, GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, SMEM_ALIGN,
+    GATE_UP_FOOTPRINT, GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, NORM_ROW, SMEM_ALIGN,
 };
 use crate::tma::TileBox;
 
@@ -220,10 +220,19 @@ pub enum TemplateId {
     GemvTcNarrow = 7,
     /// [`Self::GateUpTc`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
     GateUpTcNarrow = 8,
+    /// [`Self::GemvTc`] of one row whose input is a one-row norm's output, normed and quantized
+    /// by the tile itself: each tile sums the norm's input row in `template::NORM_ROW`'s order
+    /// from global memory once a play (its `inv`, then its bf16 row's amax and scale), then each
+    /// stage's chunk of the row and of the gain, loaded beside its weight ([`NORM_LANDING`]),
+    /// normed, rounded to bf16 and quantized into the activation box; the tile `j % tiles` of the
+    /// step also stores chunk `j` of the bf16 row. Its epilogue is the narrow one.
+    NormGemvTc = 9,
+    /// [`Self::GateUpTcNarrow`] whose input is normed and quantized as [`Self::NormGemvTc`]'s.
+    NormGateUpTc = 10,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
-pub const STEP_BYTES: usize = 192;
+pub const STEP_BYTES: usize = 224;
 
 /// The stages of a lane's ring: one sequence of loads over every template the lane plays (its
 /// semaphores' phases), so every ring template takes them.
@@ -295,6 +304,42 @@ const _: () = {
     );
 };
 
+/// Where a folded norm's ring stage lands its loads in its activation box ([`GEMV_TC_ACT`]), past
+/// each atom's row 0 (the quantized row the tile writes, as [`FOLD_LANDING`]'s): the stage's bf16
+/// chunk of the norm's input row at `x` (atom 1's rows 1..), the same chunk of the gain at `gain`
+/// (atom 0's rows 1..). Each a byte offset in the box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormLanding {
+    pub x: u32,
+    pub gain: u32,
+}
+
+pub const NORM_LANDING: NormLanding = NormLanding {
+    x: FOLD_LANDING.chunk,
+    gain: FOLD_LANDING.parts[0].0,
+};
+
+const _: () = {
+    let b = GEMV_TC_ACT;
+    let atom = b.rows * b.swizzle_bytes;
+    let (l, chunk) = (NORM_LANDING, 2 * B8.k_step);
+    assert!(
+        l.x.is_multiple_of(16) && l.gain.is_multiple_of(16),
+        "each landing is 16-aligned"
+    );
+    assert!(
+        l.gain >= b.swizzle_bytes
+            && l.gain + chunk <= atom
+            && l.x >= atom + b.swizzle_bytes
+            && l.x + chunk <= 2 * atom,
+        "each chunk lies past its atom's row 0, inside its atom"
+    );
+    assert!(
+        NORM_ROW.chunk.is_multiple_of(B8.k_step),
+        "a norm row's columns are whole K steps: a folded norm has no K tail"
+    );
+};
+
 /// The members a [`GemvTcArgs`] holds: B8's.
 pub const GEMV_TC_MEMBERS: usize = 3;
 
@@ -308,7 +353,10 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
 /// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows). A
 /// [`TemplateId::GemvQuantTc`] loads its pair's with its play's first stage: `parts` of them, and
-/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
+/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A [`TemplateId::NormGemvTc`] or
+/// [`TemplateId::NormGateUpTc`] reads its norm's input row at `x_bf16` (`k` columns), its gain at
+/// `gain`, and `eps`, `rcp` (`1 / k`) and the gain's `offset` (each an f32's bits), and stores its bf16 row at `y`
+/// (none when 0). A GEMV reads none of these. Every address a device address; every map
 /// 64-aligned global memory the runtime encoded at load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +382,12 @@ pub struct GemvTcArgs {
     pub parts: u32,
     pub x_bf16: u64,
     pub k: u32,
-    pub _pad: u32,
+    pub eps_bits: u32,
+    pub gain: u64,
+    pub y: u64,
+    pub rcp_bits: u32,
+    pub offset_bits: u32,
+    pub _pad: [u32; 2],
 }
 
 impl GemvTcArgs {
@@ -363,7 +416,7 @@ pub struct QuantActArgs {
     pub q: u64,
     pub scale: u64,
     pub amax: u64,
-    pub _pad: [u64; 17],
+    pub _pad: [u64; 21],
 }
 
 const _: () = assert!(
@@ -423,7 +476,7 @@ mod tests {
         assert_eq!(THREADS, 384);
         assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
         assert_eq!(core::mem::size_of::<Op>(), 32);
-        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 192);
+        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 224);
     }
 
     #[test]

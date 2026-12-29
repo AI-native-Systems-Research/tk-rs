@@ -41,9 +41,9 @@ use scratchy_target_cuda::step::{
     EXPERT_GATE_UP_FP8_INTER_MULTIPLE, EXPERT_GATE_UP_FP8_K_MULTIPLE, ExpertActQuantFp8,
     ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
     ExpertGemvSplitBf16, ExpertProjection, GDN_SEQUENCE_BYTES, GateUpKernel, GateUpTcFp8, GatedOp,
-    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8,
-    RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes,
-    norm_row_takes, quant_chain,
+    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, NormConsumer, NormTcFp8,
+    QuantChainError, QuantRowsFp8, RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes,
+    gdn_scratch, gemv_tc_takes, norm_fold_takes, norm_row_takes, quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, GreedyArgmax, KvClass, MoeSortTape,
@@ -1718,6 +1718,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         }
     };
     let (steps, levels, total_bytes) = quantize_fp8_inputs(steps, levels, total_bytes)?;
+    let (steps, levels) = fold_norms(steps, levels, result);
     Ok(CudaCanonical {
         bucket_m: arena.bucket_m,
         colour_bytes: arena.bytes,
@@ -2113,6 +2114,97 @@ pub fn fold_act_quants(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>
         i += 1;
     }
     (out, out_levels)
+}
+
+/// A one-row norm with its quantization right before the tensor-core GEMV that reads it, with the
+/// norm folded into the GEMV ([`norm_fold_takes`], [`CudaStep::NormTcFp8`]): the GEMV reads the
+/// norm's input row and norms and quantizes it itself, one step fewer. Matched on the two steps'
+/// operands alone: the GEMV (a [`CudaStep::GemvTcFp8`], [`CudaStep::GemvGroupTcFp8`] or
+/// [`CudaStep::GateUpTcFp8`]) reads the norm's quantization at its rows and columns, and no other
+/// step reads the quantization (the slot's next write, or the tape's end, comes before any other
+/// reader). The folded step stores the norm's bf16 `y` when a later step reads it before its next
+/// write, or it is the tape's `result`. Every other step is as it was. Runs after [`quant_chain`]
+/// has held the chain the fold leaves out.
+pub fn fold_norms(
+    steps: Vec<CudaStep>,
+    levels: Vec<u32>,
+    result: ArenaSpan,
+) -> (Vec<CudaStep>, Vec<u32>) {
+    let mut out: Vec<CudaStep> = Vec::with_capacity(steps.len());
+    let mut out_levels = Vec::with_capacity(levels.len());
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some(t) = norm_fold(&steps, i, result) {
+            // The GEMV, at the norm's level (its quantization's).
+            out.push(CudaStep::NormTcFp8(t));
+            out_levels.push(levels[i]);
+            i += 2;
+            continue;
+        }
+        out.push(steps[i]);
+        out_levels.push(levels[i]);
+        i += 1;
+    }
+    (out, out_levels)
+}
+
+/// The folded step of the norm at `steps[i]` and the GEMV after it, when [`fold_norms`] folds
+/// them.
+fn norm_fold(steps: &[CudaStep], i: usize, result: ArenaSpan) -> Option<NormTcFp8> {
+    let (Some(&CudaStep::RmsNormQuantFp8(n)), Some(&next)) = (steps.get(i), steps.get(i + 1))
+    else {
+        return None;
+    };
+    let q = n.quant_write();
+    let consumer = NormConsumer::of(next, n.norm.x)?;
+    let reads_q = |s: &CudaStep| s.quantized_input().is_some_and(|(a, _, _)| a == q.q);
+    let rewrites_q = |s: &CudaStep| s.quant_write().is_some_and(|w| w.q == q.q);
+    let later = &steps[i + 2..];
+    let other_reader = match later.iter().position(rewrites_q) {
+        Some(end) => later[..end].iter().any(reads_q),
+        None => later.iter().any(reads_q),
+    };
+    let folds = next.quantized_input() == Some((q.q, q.rows, q.cols))
+        && norm_fold_takes(n.norm.rows, n.norm.cols)
+        && !other_reader;
+    if !folds {
+        return None;
+    }
+    let y = ArenaSpan {
+        offset: n.norm.y,
+        bytes: u64::from(n.norm.rows) * u64::from(n.norm.cols) * CUDA_ACT_BYTES,
+    };
+    Some(NormTcFp8 {
+        norm: n.norm,
+        writes_y: reads_before_write(&steps[i + 1..], y) || overlap(y, result),
+        consumer,
+    })
+}
+
+/// Whether a step of `steps` reads a byte of `span` before a step writes over all of it (a step
+/// with no extents may read anything).
+fn reads_before_write(steps: &[CudaStep], span: ArenaSpan) -> bool {
+    for s in steps {
+        let parts: Vec<_> = s.parts().into_iter().flatten().collect();
+        let Some(extents) = parts
+            .iter()
+            .map(CudaStep::extents)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return true;
+        };
+        if (extents.iter()).any(|e| e.reads.iter().flatten().any(|&r| overlap(r, span))) {
+            return true;
+        }
+        let writes = (extents.iter()).flat_map(|e| [Some(e.writes), e.second_write]);
+        let covers = |w: ArenaSpan| {
+            w.offset.0 <= span.offset.0 && span.offset.0 + span.bytes <= w.offset.0 + w.bytes
+        };
+        if writes.flatten().any(covers) {
+            return false;
+        }
+    }
+    false
 }
 
 /// The folded GEMV of the gate/up pair at `steps[i]`, its quantization and its GEMV after it, when

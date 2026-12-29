@@ -14,9 +14,9 @@
 //!   Every lane of every SM plays its entries in this one order.
 //! - **Lanes.** A segment's lanes are the fewest of its templates' ([`Template::lanes`]): each
 //!   template's lanes fit the warp roles and the shared memory, so the fewest fit every template at
-//!   once. Each SM's run of a step splits into contiguous parts, one a lane, sized so the lanes
-//!   finish as evenly as one tile allows: a tile costs its ops on its busiest role
-//!   (`TileOps::per_role`), a unit an op.
+//!   once. Each SM's run of a step splits into contiguous parts, one a lane, each lane's within
+//!   one tile of the others', the extra tiles to the lanes that finish soonest: a tile costs its
+//!   ops on its busiest role (`TileOps::per_role`), a unit an op.
 //!
 //! [`check`] then holds the streams to the capacities and the order, and is what the emitter
 //! refuses a program by; its near-miss fixtures are `tests/warp_colour.rs`'.
@@ -104,16 +104,21 @@ pub fn play_order(steps: &[BuiltStep]) -> Vec<usize> {
     order
 }
 
-/// Each lane's tiles of a run of `count`, given each lane's busy time: one at a time to the lane
-/// that finishes it soonest (the lowest such lane), then laid out contiguously in lane order.
+/// Each lane's tiles of a run of `count`, given each lane's busy time: `count / lanes` each, and
+/// the rest one each to the lanes that finish soonest (the lowest such lanes), then laid out
+/// contiguously in lane order. Every lane's share of a step is within one tile of the others': a
+/// lane that ran a costlier step before is no reason to take another's share of this one, whose
+/// waits hold every lane until its producers end.
 fn split(busy: &mut [u64], count: u32, cost: u64) -> Vec<u32> {
-    let mut parts = vec![0u32; busy.len()];
-    for _ in 0..count {
-        let lane = (0..busy.len())
-            .min_by_key(|&l| (busy[l] + cost, l))
-            .expect("a segment has a lane");
-        busy[lane] += cost;
+    let lanes = busy.len() as u32;
+    let mut parts = vec![count / lanes; busy.len()];
+    let mut order: Vec<usize> = (0..busy.len()).collect();
+    order.sort_by_key(|&l| (busy[l], l));
+    for &lane in order.iter().take((count % lanes) as usize) {
         parts[lane] += 1;
+    }
+    for (b, &n) in busy.iter_mut().zip(&parts) {
+        *b += u64::from(n) * cost;
     }
     parts
 }

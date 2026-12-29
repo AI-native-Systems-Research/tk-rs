@@ -259,8 +259,8 @@ kernel_consts! {
     /// The one-row norm's column granule and widest row (FP8 S8 N3, `kernels/rms_norm_quant_row.cu`:
     /// 16 warps × 2 chunks of 256 columns), which [`norm_row_takes`](crate::step::norm_row_takes)
     /// picks it by.
-    NORM_ROW_COLS: u32 = 256;
-    NORM_ROW_MAX_COLS: u32 = 8192;
+    NORM_ROW_COLS: u32 = ::scratchy_target_cuda_facts::template::NORM_ROW.chunk;
+    NORM_ROW_MAX_COLS: u32 = ::scratchy_target_cuda_facts::template::NORM_ROW.max_cols;
     /// The one-row norm's forms, its launcher's `form` codes: the norm, the add then the norm (its
     /// sum written), and the norm then the add.
     NORM_ROW_FORM_NORM: u32 = 0;

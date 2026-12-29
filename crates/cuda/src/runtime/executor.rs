@@ -23,7 +23,7 @@ use crate::executor::{
     SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
-use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
+use crate::step::{CudaStep, GemmBf16, NormTcFp8, QuantRowsFp8, RmsNormBf16, fp8_weight};
 use crate::tape::{ArenaOffset, WeightIx};
 use crate::template::{ACT_QUANT, B8, GemvTcShape};
 use crate::tma::{TileBox, View};
@@ -300,7 +300,7 @@ impl DeviceSegment {
                 map_at += size_of::<MapBytes>() as u64;
             };
             let (x_box, w_box) = g.boxes();
-            if !g.folds() {
+            if !g.quantizes() {
                 push(map(x_box, at.slot(g.a), g.m, g.k)?);
             }
             for m in &g.members {
@@ -360,6 +360,21 @@ enum StepArgs {
 impl StepArgs {
     /// `step` as a step of `template`: the opcodes `program::template_of` ports to it.
     fn of(step: &CudaStep, template: Template) -> Option<Self> {
+        // A folded norm: its GEMV's operands at the GEMV's template, then the norm's.
+        if let (Template::NormGemvTc | Template::NormGateUpTc, CudaStep::NormTcFp8(t)) =
+            (template, *step)
+        {
+            let NormTcFp8 { norm, consumer, .. } = t;
+            let inner = crate::program::template_of(&consumer.step())?.template;
+            let Some(Self::Gemv(g)) = Self::of(&consumer.step(), inner) else {
+                return None;
+            };
+            return Some(Self::Gemv(Gemv {
+                template,
+                norm: Some((norm, t.writes_y)),
+                ..g
+            }));
+        }
         let member = |b, c, n| Some(Member { b, c, n });
         let gemv = |template, a, (m, k), members, residual| {
             Some(Self::Gemv(Gemv {
@@ -370,6 +385,7 @@ impl StepArgs {
                 members: MemberList(members),
                 residual,
                 act: 0,
+                norm: None,
             }))
         };
         match (template, *step) {
@@ -432,7 +448,7 @@ impl StepArgs {
     /// quantizes its own input) and a map a member.
     fn maps(&self) -> usize {
         match self {
-            Self::Gemv(g) => usize::from(!g.folds()) + g.members.into_iter().count(),
+            Self::Gemv(g) => usize::from(!g.quantizes()) + g.members.into_iter().count(),
             Self::Quant(_) => 0,
         }
     }
@@ -449,6 +465,8 @@ struct Gemv {
     residual: Option<ArenaOffset>,
     /// A gate/up pair's act code (`step::GatedOp::code`); 0 for a GEMV.
     act: u32,
+    /// A folded norm's, its input `a`, and whether it stores its bf16 row.
+    norm: Option<(RmsNormBf16, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -496,7 +514,7 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
         parts: amax_parts(q.cols),
         _pad0: 0,
         amax,
-        _pad: [0; 17],
+        _pad: [0; 21],
     }
 }
 
@@ -504,13 +522,22 @@ impl Gemv {
     fn pair(&self) -> bool {
         matches!(
             self.template,
-            Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcWide
+            Template::GateUpTc
+                | Template::GateUpTcNarrow
+                | Template::GateUpTcWide
+                | Template::NormGateUpTc
         )
     }
 
     /// Whether it quantizes its input, its pair's bf16 act, itself: no activation map.
     fn folds(&self) -> bool {
         self.template == Template::GemvQuantTc
+    }
+
+    /// Whether it quantizes its input itself, a pair's act or a norm's row: no activation map
+    /// and no input scales.
+    fn quantizes(&self) -> bool {
+        self.folds() || self.norm.is_some()
     }
 
     /// Its first member's output: a pair's act.
@@ -532,11 +559,14 @@ impl Gemv {
     /// The activation box its map is encoded by, and a member's weight box.
     fn boxes(&self) -> (TileBox, TileBox) {
         match self.template {
-            Template::GemvTc | Template::GemvTcNarrow | Template::GemvQuantTc => {
-                (GEMV_TC_ACT, GEMV_TC_WEIGHT)
-            }
+            Template::GemvTc
+            | Template::GemvTcNarrow
+            | Template::GemvQuantTc
+            | Template::NormGemvTc => (GEMV_TC_ACT, GEMV_TC_WEIGHT),
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
-            Template::GateUpTc | Template::GateUpTcNarrow => (GEMV_TC_ACT, GATE_UP_WEIGHT),
+            Template::GateUpTc | Template::GateUpTcNarrow | Template::NormGateUpTc => {
+                (GEMV_TC_ACT, GATE_UP_WEIGHT)
+            }
             _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
         }
     }
@@ -549,6 +579,8 @@ impl Gemv {
             Template::GateUpTc => TemplateId::GateUpTc,
             Template::GateUpTcNarrow => TemplateId::GateUpTcNarrow,
             Template::GemvQuantTc => TemplateId::GemvQuantTc,
+            Template::NormGemvTc => TemplateId::NormGemvTc,
+            Template::NormGateUpTc => TemplateId::NormGateUpTc,
             _ => TemplateId::GateUpTcWide,
         }
     }
@@ -558,7 +590,7 @@ impl Gemv {
     /// is its pair's bf16 act, its scale the pair's row maxima: `amax`, which the caller sets).
     /// Absent members repeat the last (never read: their tiles are none).
     fn args(&self, at: Operands<'_>, map: impl Fn(usize) -> u64) -> GemvTcArgs {
-        let x_maps = usize::from(!self.folds());
+        let x_maps = usize::from(!self.quantizes());
         let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.shape(), self.k);
         let present: Vec<&Member> = self.members.into_iter().collect();
         let last = present.len() - 1;
@@ -593,8 +625,8 @@ impl Gemv {
             block_tiles,
             act: self.act,
             amax: 0,
-            x_map: if self.folds() { 0 } else { map(0) },
-            a_scale: if self.folds() {
+            x_map: if self.quantizes() { 0 } else { map(0) },
+            a_scale: if self.quantizes() {
                 0
             } else {
                 scales(at, self.a, self.m, self.k)
@@ -608,9 +640,24 @@ impl Gemv {
             }),
             n: [0, 1, 2].map(|i| pick(i).n),
             parts: if self.folds() { amax_parts(self.k) } else { 0 },
-            x_bf16: if self.folds() { at.slot(self.a) } else { 0 },
+            x_bf16: if self.quantizes() { at.slot(self.a) } else { 0 },
             k: self.k,
-            _pad: 0,
+            eps_bits: self.norm.map_or(0, |(n, _)| n.eps_bits),
+            gain: self
+                .norm
+                .map_or(0, |(n, _)| at.weights[n.gain.0 as usize].ptr() as u64),
+            y: match self.norm {
+                Some((n, true)) => at.slot(n.y),
+                _ => 0,
+            },
+            // The legacy launcher's `1.0f / float(cols)`.
+            rcp_bits: self
+                .norm
+                .map_or(0, |(n, _)| (1.0f32 / n.cols as f32).to_bits()),
+            offset_bits: self
+                .norm
+                .map_or(0, |(n, _)| n.convention.offset().to_bits()),
+            _pad: [0; 2],
         }
     }
 }

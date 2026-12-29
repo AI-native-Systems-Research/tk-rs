@@ -163,6 +163,50 @@ impl ActQuantShape {
 /// The quantization: 2,048 columns a tile, 16 a thread (two 16-byte loads).
 pub const ACT_QUANT: ActQuantShape = ActQuantShape { cols: 2048 };
 
+/// The one-row norm's summing order (FP8 S8 N3, `kernels/rms_norm_quant_row.cu`): the row's
+/// `chunk`-column chunks, each a warp's sum of its lanes' `chunk / 32` squares (lane `l` holding
+/// columns `32·i + l`, in `i` order) then the warp's tree; `legacy_warps` warps' partials, warp `w`
+/// adding chunks `w` and `w + legacy_warps` in order; then their tree. The widest row is two chunks
+/// a warp. A tile that folds the norm in (`step::norm_fold_takes`) sums in this order on its
+/// warpgroup, each warp `chunk_slots()` chunks, so its bits are the legacy kernel's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormRowShape {
+    pub chunk: u32,
+    pub legacy_warps: u32,
+    pub max_cols: u32,
+}
+
+impl NormRowShape {
+    /// The most chunks a row holds.
+    pub const fn max_chunks(&self) -> u32 {
+        self.max_cols / self.chunk
+    }
+
+    /// The chunks each warp of a consumer warpgroup sums of the widest row.
+    pub const fn chunk_slots(&self) -> u32 {
+        self.max_chunks() / ActQuantShape::WARPS
+    }
+
+    /// The columns one lane holds of a chunk.
+    pub const fn lane_cols(&self) -> u32 {
+        self.chunk / 32
+    }
+}
+
+pub const NORM_ROW: NormRowShape = NormRowShape {
+    chunk: 256,
+    legacy_warps: 16,
+    max_cols: 8192,
+};
+
+const _: () = assert!(
+    NORM_ROW.max_cols == NORM_ROW.legacy_warps * 2 * NORM_ROW.chunk
+        && NORM_ROW.max_chunks().is_multiple_of(ActQuantShape::WARPS)
+        && NORM_ROW.chunk.is_multiple_of(32)
+        && NORM_ROW.legacy_warps <= 32,
+    "the legacy kernel's two chunks a warp; whole chunks a consumer warp; a partial a lane"
+);
+
 const _: () = assert!(
     ACT_QUANT.thread_cols() == 16
         && GATE_UP_ROWS == 2 * 16

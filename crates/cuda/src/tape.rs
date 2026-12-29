@@ -20,9 +20,9 @@ use crate::step::{
     ExpertCombineBf16, ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection,
     ExpertSortBf16, GDN_CONV_KERNEL_RANGE, GDN_HEAD_K, GDN_HEAD_V_MAX, GDN_HEAD_V_MULTIPLE,
     GDN_SEQUENCE_BYTES, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16, GemmBf16, GemvBf16,
-    MoeRouteBf16, MoeWeight, QuantChainError, RmsNormBf16, RmsNormQuantFp8, RopeAppendBf16,
-    RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch, quant_chain,
-    sort_index_regions,
+    MoeRouteBf16, MoeWeight, NormTcFp8, QuantChainError, RmsNormBf16, RmsNormQuantFp8,
+    RopeAppendBf16, RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch,
+    quant_chain, sort_index_regions,
 };
 
 /// Bytes per activation element: CUDA's activations are bf16.
@@ -720,6 +720,10 @@ pub enum TapeError {
     /// way round, or a megakernel segment's steps are not consecutive steps after the last
     /// segment's, or its template, tiles or stages are not its step's (`program::template_of`).
     Mega { step: usize },
+    /// The `step`-th step folds a norm into a GEMV (`CudaStep::NormTcFp8`) whose input is not the
+    /// norm's input row at its rows and columns, or at a shape the fold does not take
+    /// (`step::norm_fold_takes`).
+    NormFold { step: usize },
     /// The `step`-th step's rope reads `table`, which is not the tape's rotary table (`None`
     /// when the tape has none).
     RotaryMismatch {
@@ -1013,6 +1017,11 @@ impl std::fmt::Display for TapeError {
                 f,
                 "step {step} touches the quant scratch {span:?}, which only a quant write writes \
                  and only a multi-row fp8 GEMM reads, at one aligned span over no other region"
+            ),
+            Self::NormFold { step } => write!(
+                f,
+                "step {step} folds a norm into a GEMV that does not read the norm's one row at a \
+                 shape the fold takes"
             ),
             Self::Mega { step } => write!(
                 f,
@@ -1814,6 +1823,13 @@ impl CudaTape {
             | CudaStep::GemvQuantTcFp8(_)
             | CudaStep::RmsNormQuantFp8(_)
             | CudaStep::AddRmsNormQuantFp8(_) => self.one_row(step, s),
+            CudaStep::NormTcFp8(t) => {
+                self.one_row(step, s)?;
+                match t.folds() {
+                    true => Ok(()),
+                    false => Err(TapeError::NormFold { step }),
+                }
+            }
             // Gemma's router norm writes the scratch's router-norm region, whole.
             CudaStep::RouterNorm(RmsNormBf16 { y, rows, cols, .. }) => match self.moe {
                 Some(moe)
@@ -2457,6 +2473,7 @@ impl CudaTape {
                 ..
             }) => rows,
             CudaStep::RmsNormQuantFp8(RmsNormQuantFp8 { norm, .. })
+            | CudaStep::NormTcFp8(NormTcFp8 { norm, .. })
             | CudaStep::AddRmsNormQuantFp8(AddRmsNormQuantFp8 {
                 fold: AddRmsNormBf16 { norm, .. },
                 ..
@@ -4034,6 +4051,7 @@ mod tests {
                 error: QuantChainError::Overwritten { step: 1 },
             },
             TapeError::Mega { step: 1 },
+            TapeError::NormFold { step: 1 },
         ];
         for e in &all {
             match e {
@@ -4083,7 +4101,8 @@ mod tests {
                 | TapeError::GemvScratch { .. }
                 | TapeError::QuantScratch { .. }
                 | TapeError::QuantChain { .. }
-                | TapeError::Mega { .. } => {}
+                | TapeError::Mega { .. }
+                | TapeError::NormFold { .. } => {}
             }
         }
         all

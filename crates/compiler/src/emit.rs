@@ -145,6 +145,8 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
                 "ExpertGateUpGemmFp8",
                 "RmsNormQuantFp8",
                 "AddRmsNormQuantFp8",
+                "NormTcFp8",
+                "NormConsumer",
             ],
         },
         ModuleRow {
@@ -729,6 +731,8 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
         // A norm with its quantization (FP8 S8 N3) reads its norm's gain.
         CudaStep::RmsNormQuantFp8(t) => role(&CudaStep::RmsNorm(t.norm)),
         CudaStep::AddRmsNormQuantFp8(t) => role(&CudaStep::AddRmsNorm(t.fold)),
+        // A norm folded into its GEMV: itself the norm's gain; its GEMV's are its other parts'.
+        CudaStep::NormTcFp8(t) => role(&CudaStep::RmsNorm(t.norm)),
         CudaStep::GemvGroupTcFp8(_) => None,
     }
 }
