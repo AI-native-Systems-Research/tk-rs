@@ -825,18 +825,18 @@ const _: () = assert!(
     "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
 );
 
-/// A folded norm's `inv` and its row scale, on the lane's consumer warpgroup: the input row's
-/// `k` columns (at most `NORM_ROW.max_cols`) from global memory, warp `w` its chunks `w + 4·j`,
-/// each lane a chunk's columns `32·i + lane`; each chunk's sum of squares (a lane's eight in
-/// order, then the warp's shuffle tree), the 16 legacy warps' partials (warp `l`'s chunks `l` and
-/// `l + 16`, from 0) and their tree, then `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s
-/// order. Then the normed row rounded to bf16 (the row read again, from cache: a chunk's values
-/// held across the barrier would take the accumulators' registers), its amax (exact in any order)
-/// and `fp8_scale`, returned; `inv` to the lane's exchange (`NORM_INV`). With `store_y` and the
-/// step's `y`, the bf16 row to it too. The chunks are a
-/// loop, not unrolled: the code a play runs once is the code it fetches cold (#69).
+/// A folded norm's row scale, on the lane's consumer warpgroup, and its `inv` to the lane's
+/// exchange (`NORM_INV`): the input row's `k` columns (at most `NORM_ROW.max_cols`) from global
+/// memory, warp `w` its chunks `w + 4·j`, each lane a chunk's columns `32·i + lane`; each chunk's
+/// sum of squares (a lane's eight in order, then the warp's shuffle tree), the 16 legacy warps'
+/// partials (warp `l`'s chunks `l` and `l + 16`, from 0) and their tree, then
+/// `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s order. Then the normed row rounded to
+/// bf16, its amax (exact in any order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16
+/// row to it too. Unrolled, so each pass's loads are in flight at once: a play pays two load
+/// latencies (the row, then its gain), not one a chunk.
 #[inline(always)]
 unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
+    const SLOTS: u32 = NORM_ROW.chunk_slots();
     const COLS: u32 = NORM_ROW.lane_cols();
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     let (w, lane) = (Warpgroup::warpid(), laneid());
@@ -848,25 +848,31 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             (*args).gain as *const Bf16,
         );
         let chunks = k / NORM_ROW.chunk;
-        let at = |c: u32, i: u32| (c * NORM_ROW.chunk + 32 * i + lane) as usize;
-        let mut c = w;
-        while c < chunks {
-            let mut v = [0f32; COLS as usize];
-            unroll!(COLS, |i| {
-                v[i as usize] = fmath::from_bf16((*x.add(at(c, i))).0);
-            });
-            let mut acc = fmath::mul(v[0], v[0]);
-            unroll!(COLS - 1, |i| {
-                acc = fmath::fma(v[i as usize + 1], v[i as usize + 1], acc);
-            });
-            unroll!(5, |s| {
-                acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
-            });
-            if lane == 0 {
-                f32::sts(sums + 4 * c, acc);
+        let chunk = |j: u32| w + ActQuantShape::WARPS * j;
+        let at = |j: u32, i: u32| (chunk(j) * NORM_ROW.chunk + 32 * i + lane) as usize;
+        let mut v = [[0f32; COLS as usize]; SLOTS as usize];
+        unroll!(SLOTS, |j| {
+            if chunk(j) < chunks {
+                unroll!(COLS, |i| {
+                    v[j as usize][i as usize] = fmath::from_bf16((*x.add(at(j, i))).0);
+                });
             }
-            c += ActQuantShape::WARPS;
-        }
+        });
+        unroll!(SLOTS, |j| {
+            if chunk(j) < chunks {
+                let v = &v[j as usize];
+                let mut acc = fmath::mul(v[0], v[0]);
+                unroll!(COLS - 1, |i| {
+                    acc = fmath::fma(v[i as usize + 1], v[i as usize + 1], acc);
+                });
+                unroll!(5, |s| {
+                    acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
+                });
+                if lane == 0 {
+                    f32::sts(sums + 4 * chunk(j), acc);
+                }
+            }
+        });
         Warpgroup::sync(barrier);
         let legacy = NORM_ROW.legacy_warps;
         let mut p = 0f32;
@@ -891,32 +897,31 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         let y = (*args).y as *mut Bf16;
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
-        let mut c = w;
-        while c < chunks {
-            unroll!(COLS, |i| {
-                let v = fmath::from_bf16((*x.add(at(c, i))).0);
-                let b = fmath::to_bf16(normed(v, inv, (*gain.add(at(c, i))).0, offset));
-                if store {
-                    *y.add(at(c, i)) = Bf16(b);
-                }
-                amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
-            });
-            c += ActQuantShape::WARPS;
-        }
+        unroll!(SLOTS, |j| {
+            if chunk(j) < chunks {
+                unroll!(COLS, |i| {
+                    let g = (*gain.add(at(j, i))).0;
+                    let b = fmath::to_bf16(normed(v[j as usize][i as usize], inv, g, offset));
+                    if store {
+                        *y.add(at(j, i)) = Bf16(b);
+                    }
+                    amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
+                });
+            }
+        });
         unroll!(5, |s| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
         });
         if lane == 0 {
             f32::sts(maxima + 4 * w, amax);
         }
-        Warpgroup::sync(barrier);
-        unroll!(ActQuantShape::WARPS, |i| {
-            amax = fmath::max(amax, f32::lds(maxima + 4 * i));
-        });
         if Warpgroup::laneid() == 0 {
             f32::sts(l.exchange() + NORM_INV, inv);
         }
         Warpgroup::sync(barrier);
+        unroll!(ActQuantShape::WARPS, |i| {
+            amax = fmath::max(amax, f32::lds(maxima + 4 * i));
+        });
         fmath::max(fmath::div_rn(amax, E4M3_MAX), MIN_SCALE)
     }
 }
