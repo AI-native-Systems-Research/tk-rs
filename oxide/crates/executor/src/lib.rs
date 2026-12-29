@@ -832,8 +832,8 @@ const _: () = assert!(
 /// partials (warp `l`'s chunks `l` and `l + 16`, from 0) and their tree, then
 /// `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s order. Then the normed row rounded to
 /// bf16, its amax (exact in any order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16
-/// row to it too, after the gain's loads. Unrolled, so each pass's loads are in flight at once: a
-/// play pays two load latencies (the row, then its gain), not one a column.
+/// row to it too. Unrolled, with the gain loaded beside the row: a play pays one load latency, not
+/// one a column or one a pass.
 #[inline(always)]
 unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
     const SLOTS: u32 = NORM_ROW.chunk_slots();
@@ -850,20 +850,25 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         let chunks = k / NORM_ROW.chunk;
         let chunk = |j: u32| w + ActQuantShape::WARPS * j;
         let at = |j: u32, i: u32| (chunk(j) * NORM_ROW.chunk + 32 * i + lane) as usize;
-        let mut v = [[0f32; COLS as usize]; SLOTS as usize];
+        // Each column's input and gain in one register, both loaded at once: the gain waits on
+        // nothing, so the row and its gain cost one load latency.
+        let mut xg = [[0u32; COLS as usize]; SLOTS as usize];
         unroll!(SLOTS, |j| {
             if chunk(j) < chunks {
                 unroll!(COLS, |i| {
-                    v[j as usize][i as usize] = fmath::from_bf16((*x.add(at(j, i))).0);
+                    let (xv, gv) = ((*x.add(at(j, i))).0, (*gain.add(at(j, i))).0);
+                    xg[j as usize][i as usize] = u32::from(xv) | (u32::from(gv) << 16);
                 });
             }
         });
+        let x_of = |b: u32| fmath::from_bf16(b as u16);
         unroll!(SLOTS, |j| {
             if chunk(j) < chunks {
-                let v = &v[j as usize];
-                let mut acc = fmath::mul(v[0], v[0]);
+                let v = &xg[j as usize];
+                let mut acc = fmath::mul(x_of(v[0]), x_of(v[0]));
                 unroll!(COLS - 1, |i| {
-                    acc = fmath::fma(v[i as usize + 1], v[i as usize + 1], acc);
+                    let e = x_of(v[i as usize + 1]);
+                    acc = fmath::fma(e, e, acc);
                 });
                 unroll!(5, |s| {
                     acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
@@ -894,29 +899,21 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             f32::from_bits((*args).offset_bits),
         );
         let inv = fmath::rsqrt(fmath::fma(total, rcp, eps));
-        // The normed row first, by loads alone, so every gain load is in flight at once: a store
-        // to `y` between them is one they could alias, which would order each after the last.
+        let y = (*args).y as *mut Bf16;
+        let store = store_y && !y.is_null();
         let mut amax = 0f32;
         unroll!(SLOTS, |j| {
             if chunk(j) < chunks {
                 unroll!(COLS, |i| {
-                    let g = (*gain.add(at(j, i))).0;
-                    let b = fmath::round_bf16(normed(v[j as usize][i as usize], inv, g, offset));
-                    v[j as usize][i as usize] = b;
-                    amax = fmath::max(amax, fmath::abs(b));
+                    let v = xg[j as usize][i as usize];
+                    let b = fmath::to_bf16(normed(x_of(v), inv, (v >> 16) as u16, offset));
+                    if store {
+                        *y.add(at(j, i)) = Bf16(b);
+                    }
+                    amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
                 });
             }
         });
-        let y = (*args).y as *mut Bf16;
-        if store_y && !y.is_null() {
-            unroll!(SLOTS, |j| {
-                if chunk(j) < chunks {
-                    unroll!(COLS, |i| {
-                        *y.add(at(j, i)) = Bf16(fmath::to_bf16(v[j as usize][i as usize]));
-                    });
-                }
-            });
-        }
         unroll!(5, |s| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
         });
