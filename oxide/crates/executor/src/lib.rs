@@ -479,6 +479,10 @@ unsafe fn ring_produce<
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
+                if NORM && first {
+                    let token = (l.epoch << 20) ^ (ring_base + 1);
+                    while unsafe { i32::lds(l.exchange() + NORM_GO) } as u32 != token {}
+                }
                 unsafe {
                     ring_issue::<N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, (st, j, first), tile)
                 };
@@ -552,7 +556,7 @@ unsafe fn ring_consume<
         unsafe { stamp(l, 0) };
     }
     if NORM && count > 0 {
-        fold_scale = unsafe { norm_scales(l, args, first == 0) };
+        fold_scale = unsafe { norm_scales(l, args, first == 0, ring_base) };
     }
     if count > 0 {
         unsafe { stamp(l, 1) };
@@ -847,8 +851,11 @@ const NORM_MAXIMA: u32 = NORM_SUMS + 4 * NORM_ROW.max_chunks();
 /// stage, not held, so the accumulators keep the registers.
 const NORM_INV: u32 = NORM_MAXIMA + 4 * ActQuantShape::WARPS;
 const _: () = assert!(NORM_LANDING.x == FOLD_LANDING.chunk);
+/// SCRATCH: the play token the consumers raise once they have read the norm's row, which the
+/// producer waits for before the play's first weight issue.
+const NORM_GO: u32 = NORM_INV + 4;
 const _: () = assert!(
-    NORM_INV + 4 <= EXCHANGE_BYTES && NORM_ROW.legacy_warps == 16,
+    NORM_GO + 4 <= EXCHANGE_BYTES && NORM_ROW.legacy_warps == 16,
     "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
 );
 
@@ -889,7 +896,7 @@ unsafe fn prefetch_l2(at: *const u8) {
 /// warp's chunks, not unrolled, its next chunk's loads issued before this one's arithmetic, and the
 /// whole row and gain prefetched into L2 first, so a pass waits on one load latency, not one a chunk.
 #[inline(always)]
-unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
+unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_base: u32) -> f32 {
     const COLS: u32 = NORM_ROW.lane_cols();
     const STRIDE: u32 = ActQuantShape::WARPS;
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
@@ -938,6 +945,12 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         }
         stamp(l, 7);
         Warpgroup::sync(barrier);
+        if Warpgroup::laneid() == 0 {
+            f32::sts(
+                l.exchange() + NORM_GO,
+                f32::from_bits((l.epoch << 20) ^ (ring_base + 1)),
+            );
+        }
         stamp(l, 8);
         let legacy = NORM_ROW.legacy_warps;
         let mut p = 0f32;
