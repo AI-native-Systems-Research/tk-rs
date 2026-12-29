@@ -445,6 +445,13 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: CudaEvent) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     fn cudaEventDestroy(event: CudaEvent) -> i32;
+    fn cudaMalloc(ptr: *mut *mut std::ffi::c_void, bytes: usize) -> i32;
+    fn cudaMemsetAsync(
+        ptr: *mut std::ffi::c_void,
+        value: i32,
+        bytes: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 type CudaEvent = *mut std::ffi::c_void;
@@ -1200,8 +1207,8 @@ const NORM_CASES: [NormCase; 5] = [
 /// The folded norm (#85): the norm folded into each consumer, one megakernel step, against the
 /// legacy `rms_norm_quant_row` + B8 chain on the same row, bit for bit: the consumer's outputs,
 /// and the bf16 `y` where the fold stores it (else left as poisoned). Three launches, the last
-/// read; then the step timed against the chain and against its consumer alone in the executor
-/// (L2 flushed before each).
+/// read; then the step timed against the chain and against its consumer alone in the executor, in
+/// each cache mode.
 #[test]
 fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
     let device = h100();
@@ -1210,6 +1217,13 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
     let flush_w = [weight(flush_n, flush_k, 99, &[])];
     let flush = world(&device, &flush_w, flush_k, 98);
     let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: an out-pointer to a local; never freed (the test process exits).
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
     let mut failed = 0;
     for case in &NORM_CASES {
         let norm = norm_quant(case.cols, case.convention);
@@ -1262,20 +1276,6 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
             if ok { "IDENTICAL" } else { "DIFFERS" }
         );
         failed += u32::from(!ok);
-        let bound = device.bind().unwrap();
-        let t_ours = timed(
-            || legacy_async(&flush, &flush_step),
-            || unsafe {
-                device
-                    .executor()
-                    .launch(&bound, Entry::Executor, &dev, std::ptr::null_mut())
-                    .expect("the executor's launch")
-            },
-        );
-        let t_theirs = timed(
-            || legacy_async(&flush, &flush_step),
-            || norm_legacy_async(&theirs, &norm, &consumer),
-        );
         // The consumer alone in the executor, over the legacy chain's quantization: what the fold
         // adds is the folded step's time past it.
         let alone = DeviceSegment::upload(
@@ -1285,21 +1285,43 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
             theirs.operands(),
         )
         .expect("upload");
-        let t_alone = timed(
-            || legacy_async(&flush, &flush_step),
-            || unsafe {
-                device
-                    .executor()
-                    .launch(&bound, Entry::Executor, &alone, std::ptr::null_mut())
-                    .expect("the executor's launch")
-            },
-        );
-        println!(
-            "EXEC_NORM_TIME {} executor_us {t_ours:.2} gemv_alone_us {t_alone:.2} legacy_us \
-             {t_theirs:.2} ratio {:.3}",
-            case.name,
-            t_ours / t_theirs
-        );
+        let bound = device.bind().unwrap();
+        let launch = |seg: &DeviceSegment| unsafe {
+            device
+                .executor()
+                .launch(&bound, Entry::Executor, seg, std::ptr::null_mut())
+                .expect("the executor's launch")
+        };
+        // Each cache mode: warm (back to back); L2 flushed (a 125 MB legacy GEMV first); decode's
+        // (an 8 GB write past L2 and the TLB's reach, then other code: the near-miss entry, which
+        // evicts the executor's instructions), which #69 found predicts the graph.
+        for mode in ["warm", "flushed", "decode"] {
+            let before = || match mode {
+                "warm" => {}
+                "flushed" => legacy_async(&flush, &flush_step),
+                _ => unsafe {
+                    assert_eq!(
+                        cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()),
+                        0,
+                        "memset"
+                    );
+                    device
+                        .executor()
+                        .launch(&bound, Entry::NearMiss, &alone, std::ptr::null_mut())
+                        .expect("the near-miss launch");
+                },
+            };
+            let t_ours = timed(before, || launch(&dev));
+            let t_alone = timed(before, || launch(&alone));
+            let t_theirs = timed(before, || norm_legacy_async(&theirs, &norm, &consumer));
+            println!(
+                "EXEC_NORM_TIME {} {mode} executor_us {t_ours:.2} gemv_alone_us {t_alone:.2} \
+                 legacy_us {t_theirs:.2} fold_us {:.2} ratio {:.3}",
+                case.name,
+                t_ours - t_alone,
+                t_ours / t_theirs
+            );
+        }
     }
     assert_eq!(
         failed, 0,
