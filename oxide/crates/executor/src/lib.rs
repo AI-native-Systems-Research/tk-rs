@@ -825,6 +825,30 @@ const _: () = assert!(
     "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
 );
 
+/// One warp's chunk `c` of a folded norm's input row and of its gain, each lane its
+/// `NORM_ROW.lane_cols()` columns `32·i + lane`, both bf16 halves of one word (input low).
+#[inline(always)]
+unsafe fn norm_chunk(
+    x: *const Bf16,
+    gain: *const Bf16,
+    c: u32,
+) -> [u32; NORM_ROW.lane_cols() as usize] {
+    let mut v = [0u32; NORM_ROW.lane_cols() as usize];
+    let base = (c * NORM_ROW.chunk + laneid()) as usize;
+    unroll!(NORM_ROW.lane_cols(), |i| {
+        let at = base + 32 * i as usize;
+        let (xv, gv) = unsafe { ((*x.add(at)).0, (*gain.add(at)).0) };
+        v[i as usize] = u32::from(xv) | (u32::from(gv) << 16);
+    });
+    v
+}
+
+/// `prefetch.global.L2` of the 128-byte line at `at`.
+#[inline(always)]
+unsafe fn prefetch_l2(at: *const u8) {
+    unsafe { ptx_asm!("prefetch.global.L2 [%0];", in("l") at, clobber("memory")) };
+}
+
 /// A folded norm's row scale, on the lane's consumer warpgroup, and its `inv` to the lane's
 /// exchange (`NORM_INV`): the input row's `k` columns (at most `NORM_ROW.max_cols`) from global
 /// memory, warp `w` its chunks `w + 4·j`, each lane a chunk's columns `32·i + lane`; each chunk's
@@ -832,12 +856,15 @@ const _: () = assert!(
 /// partials (warp `l`'s chunks `l` and `l + 16`, from 0) and their tree, then
 /// `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s order. Then the normed row rounded to
 /// bf16, its amax (exact in any order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16
-/// row to it too. Unrolled, with the gain loaded beside the row: a play pays one load latency, not
-/// one a column or one a pass.
+/// row to it too.
+///
+/// A play runs this once, so its code is fetched cold in decode (#69): each pass is a loop over the
+/// warp's chunks, not unrolled, its next chunk's loads issued before this one's arithmetic, and the
+/// whole row and gain prefetched into L2 first, so a pass waits on one load latency, not one a chunk.
 #[inline(always)]
 unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
-    const SLOTS: u32 = NORM_ROW.chunk_slots();
     const COLS: u32 = NORM_ROW.lane_cols();
+    const STRIDE: u32 = ActQuantShape::WARPS;
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     let (w, lane) = (Warpgroup::warpid(), laneid());
     let (sums, maxima) = (l.exchange() + NORM_SUMS, l.exchange() + NORM_MAXIMA);
@@ -848,36 +875,39 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             (*args).gain as *const Bf16,
         );
         let chunks = k / NORM_ROW.chunk;
-        let chunk = |j: u32| w + ActQuantShape::WARPS * j;
-        let at = |j: u32, i: u32| (chunk(j) * NORM_ROW.chunk + 32 * i + lane) as usize;
-        // Each column's input and gain in one register, both loaded at once: the gain waits on
-        // nothing, so the row and its gain cost one load latency.
-        let mut xg = [[0u32; COLS as usize]; SLOTS as usize];
-        unroll!(SLOTS, |j| {
-            if chunk(j) < chunks {
-                unroll!(COLS, |i| {
-                    let (xv, gv) = ((*x.add(at(j, i))).0, (*gain.add(at(j, i))).0);
-                    xg[j as usize][i as usize] = u32::from(xv) | (u32::from(gv) << 16);
-                });
-            }
-        });
+        let lines = 2 * k as usize / PREFETCH_LINE;
+        let mut i = Warpgroup::laneid() as usize;
+        while i < lines {
+            prefetch_l2((x as *const u8).add(i * PREFETCH_LINE));
+            prefetch_l2((gain as *const u8).add(i * PREFETCH_LINE));
+            i += Warpgroup::GROUP_THREADS as usize;
+        }
         let x_of = |b: u32| fmath::from_bf16(b as u16);
-        unroll!(SLOTS, |j| {
-            if chunk(j) < chunks {
-                let v = &xg[j as usize];
-                let mut acc = fmath::mul(x_of(v[0]), x_of(v[0]));
-                unroll!(COLS - 1, |i| {
-                    let e = x_of(v[i as usize + 1]);
-                    acc = fmath::fma(e, e, acc);
-                });
-                unroll!(5, |s| {
-                    acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
-                });
-                if lane == 0 {
-                    f32::sts(sums + 4 * chunk(j), acc);
-                }
+        let mut c = w;
+        let mut v = [0u32; COLS as usize];
+        if c < chunks {
+            v = norm_chunk(x, gain, c);
+        }
+        while c < chunks {
+            let next = if c + STRIDE < chunks {
+                norm_chunk(x, gain, c + STRIDE)
+            } else {
+                v
+            };
+            let mut acc = fmath::mul(x_of(v[0]), x_of(v[0]));
+            unroll!(COLS - 1, |i| {
+                let e = x_of(v[i as usize + 1]);
+                acc = fmath::fma(e, e, acc);
+            });
+            unroll!(5, |s| {
+                acc = fmath::add(acc, warp::shuffle_down_f32_sync(u32::MAX, acc, 16 >> s));
+            });
+            if lane == 0 {
+                f32::sts(sums + 4 * c, acc);
             }
-        });
+            v = next;
+            c += STRIDE;
+        }
         Warpgroup::sync(barrier);
         let legacy = NORM_ROW.legacy_warps;
         let mut p = 0f32;
@@ -902,18 +932,28 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         let y = (*args).y as *mut Bf16;
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
-        unroll!(SLOTS, |j| {
-            if chunk(j) < chunks {
-                unroll!(COLS, |i| {
-                    let v = xg[j as usize][i as usize];
-                    let b = fmath::to_bf16(normed(x_of(v), inv, (v >> 16) as u16, offset));
-                    if store {
-                        *y.add(at(j, i)) = Bf16(b);
-                    }
-                    amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
-                });
-            }
-        });
+        let mut c = w;
+        if c < chunks {
+            v = norm_chunk(x, gain, c);
+        }
+        while c < chunks {
+            let next = if c + STRIDE < chunks {
+                norm_chunk(x, gain, c + STRIDE)
+            } else {
+                v
+            };
+            let base = (c * NORM_ROW.chunk + lane) as usize;
+            unroll!(COLS, |i| {
+                let e = v[i as usize];
+                let b = fmath::to_bf16(normed(x_of(e), inv, (e >> 16) as u16, offset));
+                if store {
+                    *y.add(base + 32 * i as usize) = Bf16(b);
+                }
+                amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
+            });
+            v = next;
+            c += STRIDE;
+        }
         unroll!(5, |s| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
         });
