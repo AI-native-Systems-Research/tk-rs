@@ -1321,7 +1321,7 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
                 launch(seg);
                 sync(&device);
                 let st = seg.stamps().unwrap();
-                let mut spans = vec![Vec::new(); 5];
+                let mut spans = vec![Vec::new(); 10];
                 for sm in 0..PROGRAM_SMS {
                     let w = &st[16 * sm..16 * sm + 6];
                     if w[0] == 0 || w[5] == 0 {
@@ -1329,6 +1329,14 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
                     }
                     for i in 0..5 {
                         spans[i].push(f64::from(w[i + 1].wrapping_sub(w[i])) / 1e3);
+                    }
+                    // Inside the prologue: prefetch, pass 1, barrier, reduce+rsqrt, pass 2.
+                    let p = &st[16 * sm..16 * sm + 16];
+                    if p[6] != 0 {
+                        let marks = [p[0], p[6], p[7], p[8], p[9], p[10]];
+                        for i in 0..5 {
+                            spans[5 + i].push(f64::from(marks[i + 1].wrapping_sub(marks[i])) / 1e3);
+                        }
                     }
                 }
                 let med: Vec<String> = (spans.iter_mut())
@@ -1338,7 +1346,7 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
                     })
                     .collect();
                 println!(
-                    "SCRATCH_STAMPS {} {mode} {what} sms {} prologue/first-wait/first-stage/rest/epilogue {}",
+                    "SCRATCH_STAMPS {} {mode} {what} sms {} prologue/first-wait/first-stage/rest/epilogue | prefetch/pass1/barrier/reduce/pass2 {}",
                     case.name,
                     spans[0].len(),
                     med.join(" ")

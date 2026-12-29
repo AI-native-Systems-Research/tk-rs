@@ -909,6 +909,7 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             prefetch_l2((gain as *const u8).add(i * PREFETCH_LINE));
             i += Warpgroup::GROUP_THREADS as usize;
         }
+        stamp(l, 6);
         let x_of = |b: u32| fmath::from_bf16(b as u16);
         let mut c = w;
         let mut v = [0u32; COLS as usize];
@@ -935,7 +936,9 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             v = next;
             c += STRIDE;
         }
+        stamp(l, 7);
         Warpgroup::sync(barrier);
+        stamp(l, 8);
         let legacy = NORM_ROW.legacy_warps;
         let mut p = 0f32;
         if lane < legacy {
@@ -956,6 +959,7 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             f32::from_bits((*args).offset_bits),
         );
         let inv = fmath::rsqrt(fmath::fma(total, rcp, eps));
+        stamp(l, 9);
         let y = (*args).y as *mut Bf16;
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
@@ -981,6 +985,7 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             v = next;
             c += STRIDE;
         }
+        stamp(l, 10);
         unroll!(5, |s| {
             amax = fmath::max(amax, warp::shuffle_xor_f32_sync(u32::MAX, amax, 16 >> s));
         });
