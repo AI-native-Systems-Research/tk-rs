@@ -860,21 +860,28 @@ const _: () = assert!(
 );
 
 /// One warp's chunk `c` of a folded norm's input row and of its gain, each lane its
-/// `NORM_ROW.lane_cols()` columns `32·i + lane`, both bf16 halves of one word (input low).
+/// `NORM_ROW.lane_cols()` columns `32·i + lane`, raw: no use of a loaded value here, so the loads
+/// stay in flight until the chunk's arithmetic reads them.
+type NormChunk = (
+    [u16; NORM_ROW.lane_cols() as usize],
+    [u16; NORM_ROW.lane_cols() as usize],
+);
+
 #[inline(always)]
-unsafe fn norm_chunk(
-    x: *const Bf16,
-    gain: *const Bf16,
-    c: u32,
-) -> [u32; NORM_ROW.lane_cols() as usize] {
-    let mut v = [0u32; NORM_ROW.lane_cols() as usize];
+unsafe fn norm_chunk(x: *const Bf16, gain: *const Bf16, c: u32) -> NormChunk {
+    let (mut xs, mut gs) = (
+        [0u16; NORM_ROW.lane_cols() as usize],
+        [0u16; NORM_ROW.lane_cols() as usize],
+    );
     let base = (c * NORM_ROW.chunk + laneid()) as usize;
     unroll!(NORM_ROW.lane_cols(), |i| {
         let at = base + 32 * i as usize;
-        let (xv, gv) = unsafe { ((*x.add(at)).0, (*gain.add(at)).0) };
-        v[i as usize] = u32::from(xv) | (u32::from(gv) << 16);
+        unsafe {
+            xs[i as usize] = (*x.add(at)).0;
+            gs[i as usize] = (*gain.add(at)).0;
+        }
     });
-    v
+    (xs, gs)
 }
 
 /// `prefetch.global.L2` of the 128-byte line at `at`.
@@ -917,21 +924,26 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
             i += Warpgroup::GROUP_THREADS as usize;
         }
         stamp(l, 6);
-        let x_of = |b: u32| fmath::from_bf16(b as u16);
+        // Two chunks in flight ahead of the one summed; a look-ahead past the warp's last chunk
+        // loads that last chunk again (in bounds, never read), so the loads take no branch.
+        let last = if chunks > w {
+            w + STRIDE * ((chunks - 1 - w) / STRIDE)
+        } else {
+            w
+        };
+        let ahead = |c: u32| if c < last { c } else { last };
         let mut c = w;
-        let mut v = [0u32; COLS as usize];
-        if c < chunks {
-            v = norm_chunk(x, gain, c);
-        }
+        let (mut v0, mut v1) = (
+            norm_chunk(x, gain, ahead(c)),
+            norm_chunk(x, gain, ahead(c + STRIDE)),
+        );
         while c < chunks {
-            let next = if c + STRIDE < chunks {
-                norm_chunk(x, gain, c + STRIDE)
-            } else {
-                v
-            };
-            let mut acc = fmath::mul(x_of(v[0]), x_of(v[0]));
+            let v2 = norm_chunk(x, gain, ahead(c + 2 * STRIDE));
+            let xs = &v0.0;
+            let e0 = fmath::from_bf16(xs[0]);
+            let mut acc = fmath::mul(e0, e0);
             unroll!(COLS - 1, |i| {
-                let e = x_of(v[i as usize + 1]);
+                let e = fmath::from_bf16(xs[i as usize + 1]);
                 acc = fmath::fma(e, e, acc);
             });
             unroll!(5, |s| {
@@ -940,7 +952,7 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
             if lane == 0 {
                 f32::sts(sums + 4 * c, acc);
             }
-            v = next;
+            (v0, v1) = (v1, v2);
             c += STRIDE;
         }
         stamp(l, 7);
@@ -977,25 +989,22 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
         let mut c = w;
-        if c < chunks {
-            v = norm_chunk(x, gain, c);
-        }
+        let (mut v0, mut v1) = (
+            norm_chunk(x, gain, ahead(c)),
+            norm_chunk(x, gain, ahead(c + STRIDE)),
+        );
         while c < chunks {
-            let next = if c + STRIDE < chunks {
-                norm_chunk(x, gain, c + STRIDE)
-            } else {
-                v
-            };
+            let v2 = norm_chunk(x, gain, ahead(c + 2 * STRIDE));
             let base = (c * NORM_ROW.chunk + lane) as usize;
             unroll!(COLS, |i| {
-                let e = v[i as usize];
-                let b = fmath::to_bf16(normed(x_of(e), inv, (e >> 16) as u16, offset));
+                let (xe, ge) = (v0.0[i as usize], v0.1[i as usize]);
+                let b = fmath::to_bf16(normed(fmath::from_bf16(xe), inv, ge, offset));
                 if store {
                     *y.add(base + 32 * i as usize) = Bf16(b);
                 }
                 amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
             });
-            v = next;
+            (v0, v1) = (v1, v2);
             c += STRIDE;
         }
         stamp(l, 10);
