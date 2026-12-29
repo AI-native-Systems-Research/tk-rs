@@ -479,7 +479,7 @@ unsafe fn ring_produce<
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
-                if NORM && first {
+                if NORM && at == ring_base + 2 {
                     let token = (l.epoch << 20) ^ (ring_base + 1);
                     while unsafe { i32::lds(l.exchange() + NORM_GO) } as u32 != token {}
                 }
@@ -859,36 +859,29 @@ const _: () = assert!(
     "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
 );
 
-/// One warp's chunk `c` of a folded norm's input row and of its gain, each lane its
-/// `NORM_ROW.lane_cols()` columns `32·i + lane`, raw: no use of a loaded value here, so the loads
-/// stay in flight until the chunk's arithmetic reads them.
-type NormChunk = (
-    [u16; NORM_ROW.lane_cols() as usize],
-    [u16; NORM_ROW.lane_cols() as usize],
+/// `cp.async.cg` of 16 bytes from global `src` to shared `dst`, in the thread's open group.
+#[inline(always)]
+unsafe fn cp_async_16(dst: u32, src: *const u8) {
+    unsafe {
+        ptx_asm!("cp.async.cg.shared.global [%0], [%1], 16;", in("r") dst, in("l") src, clobber("memory"))
+    };
+}
+
+/// Commits the thread's `cp.async`s and waits for all of them.
+#[inline(always)]
+unsafe fn cp_async_wait_all() {
+    unsafe {
+        ptx_asm!(
+            "cp.async.commit_group;\ncp.async.wait_group 0;",
+            clobber("memory")
+        )
+    };
+}
+
+const _: () = assert!(
+    W::<B8C>::BYTES >= 2 * NORM_ROW.max_cols && RING_STAGES == 4,
+    "a norm row's bf16 fits a stage's weight box; the play's third and fourth stages hold it"
 );
-
-#[inline(always)]
-unsafe fn norm_chunk(x: *const Bf16, gain: *const Bf16, c: u32) -> NormChunk {
-    let (mut xs, mut gs) = (
-        [0u16; NORM_ROW.lane_cols() as usize],
-        [0u16; NORM_ROW.lane_cols() as usize],
-    );
-    let base = (c * NORM_ROW.chunk + laneid()) as usize;
-    unroll!(NORM_ROW.lane_cols(), |i| {
-        let at = base + 32 * i as usize;
-        unsafe {
-            xs[i as usize] = (*x.add(at)).0;
-            gs[i as usize] = (*gain.add(at)).0;
-        }
-    });
-    (xs, gs)
-}
-
-/// `prefetch.global.L2` of the 128-byte line at `at`.
-#[inline(always)]
-unsafe fn prefetch_l2(at: *const u8) {
-    unsafe { ptx_asm!("prefetch.global.L2 [%0];", in("l") at, clobber("memory")) };
-}
 
 /// A folded norm's row scale, on the lane's consumer warpgroup, and its `inv` to the lane's
 /// exchange (`NORM_INV`): the input row's `k` columns (at most `NORM_ROW.max_cols`) from global
@@ -916,34 +909,29 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
             (*args).gain as *const Bf16,
         );
         let chunks = k / NORM_ROW.chunk;
-        let lines = 2 * k as usize / PREFETCH_LINE;
-        let mut i = Warpgroup::laneid() as usize;
-        while i < lines {
-            prefetch_l2((x as *const u8).add(i * PREFETCH_LINE));
-            prefetch_l2((gain as *const u8).add(i * PREFETCH_LINE));
-            i += Warpgroup::GROUP_THREADS as usize;
-        }
-        stamp(l, 6);
-        // Two chunks in flight ahead of the one summed; a look-ahead past the warp's last chunk
-        // loads that last chunk again (in bounds, never read), so the loads take no branch.
-        let last = if chunks > w {
-            w + STRIDE * ((chunks - 1 - w) / STRIDE)
-        } else {
-            w
-        };
-        let ahead = |c: u32| if c < last { c } else { last };
-        let mut c = w;
-        let (mut v0, mut v1) = (
-            norm_chunk(x, gain, ahead(c)),
-            norm_chunk(x, gain, ahead(c + STRIDE)),
+        // The row and its gain into the weight boxes of the play's third and fourth stages, which
+        // the producer issues only after the flag below: 16-byte copies, none waiting on another.
+        let (xs, gs) = (
+            LaneRing::a_at(l.ring, LaneRing::stage(ring_base + 2)),
+            LaneRing::a_at(l.ring, LaneRing::stage(ring_base + 3)),
         );
+        let pieces = 2 * k / 16;
+        let mut i = Warpgroup::laneid();
+        while i < pieces {
+            cp_async_16(xs + 16 * i, (x as *const u8).add(16 * i as usize));
+            cp_async_16(gs + 16 * i, (gain as *const u8).add(16 * i as usize));
+            i += Warpgroup::GROUP_THREADS;
+        }
+        cp_async_wait_all();
+        stamp(l, 6);
+        Warpgroup::sync(barrier);
+        let col = |c: u32, i: u32| 2 * (c * NORM_ROW.chunk + 32 * i + lane);
+        let mut c = w;
         while c < chunks {
-            let v2 = norm_chunk(x, gain, ahead(c + 2 * STRIDE));
-            let xs = &v0.0;
-            let e0 = fmath::from_bf16(xs[0]);
+            let e0 = fmath::from_bf16(Bf16::lds(xs + col(c, 0)).0);
             let mut acc = fmath::mul(e0, e0);
             unroll!(COLS - 1, |i| {
-                let e = fmath::from_bf16(xs[i as usize + 1]);
+                let e = fmath::from_bf16(Bf16::lds(xs + col(c, i + 1)).0);
                 acc = fmath::fma(e, e, acc);
             });
             unroll!(5, |s| {
@@ -952,17 +940,10 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
             if lane == 0 {
                 f32::sts(sums + 4 * c, acc);
             }
-            (v0, v1) = (v1, v2);
             c += STRIDE;
         }
         stamp(l, 7);
         Warpgroup::sync(barrier);
-        if Warpgroup::laneid() == 0 {
-            f32::sts(
-                l.exchange() + NORM_GO,
-                f32::from_bits((l.epoch << 20) ^ (ring_base + 1)),
-            );
-        }
         stamp(l, 8);
         let legacy = NORM_ROW.legacy_warps;
         let mut p = 0f32;
@@ -989,22 +970,17 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
         let mut c = w;
-        let (mut v0, mut v1) = (
-            norm_chunk(x, gain, ahead(c)),
-            norm_chunk(x, gain, ahead(c + STRIDE)),
-        );
         while c < chunks {
-            let v2 = norm_chunk(x, gain, ahead(c + 2 * STRIDE));
             let base = (c * NORM_ROW.chunk + lane) as usize;
             unroll!(COLS, |i| {
-                let (xe, ge) = (v0.0[i as usize], v0.1[i as usize]);
+                let xe = Bf16::lds(xs + col(c, i)).0;
+                let ge = Bf16::lds(gs + col(c, i)).0;
                 let b = fmath::to_bf16(normed(fmath::from_bf16(xe), inv, ge, offset));
                 if store {
                     *y.add(base + 32 * i as usize) = Bf16(b);
                 }
                 amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
             });
-            (v0, v1) = (v1, v2);
             c += STRIDE;
         }
         stamp(l, 10);
@@ -1017,7 +993,15 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
         if Warpgroup::laneid() == 0 {
             f32::sts(l.exchange() + NORM_INV, inv);
         }
+        // The staging boxes' generic reads before the producer's TMA writes them.
+        ptx_asm!("fence.proxy.async.shared::cta;", clobber("memory"));
         Warpgroup::sync(barrier);
+        if Warpgroup::laneid() == 0 {
+            f32::sts(
+                l.exchange() + NORM_GO,
+                f32::from_bits((l.epoch << 20) ^ (ring_base + 1)),
+            );
+        }
         unroll!(ActQuantShape::WARPS, |i| {
             amax = fmath::max(amax, f32::lds(maxima + 4 * i));
         });
