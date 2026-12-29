@@ -480,8 +480,8 @@ unsafe fn ring_produce<
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
                 if NORM && at == ring_base + 2 {
-                    let token = (l.epoch << 20) ^ (ring_base + 1);
-                    while unsafe { i32::lds(l.exchange() + NORM_GO) } as u32 != token {}
+                    let token = ring_base + 1;
+                    while unsafe { lds_volatile(l.exchange() + NORM_GO) } != token {}
                 }
                 unsafe {
                     ring_issue::<N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, (st, j, first), tile)
@@ -867,6 +867,16 @@ unsafe fn cp_async_16(dst: u32, src: *const u8) {
     };
 }
 
+/// `ld.volatile.shared.u32`, a load the compiler keeps in a spin loop.
+#[inline(always)]
+unsafe fn lds_volatile(at: u32) -> u32 {
+    let v: u32;
+    unsafe {
+        ptx_asm!("ld.volatile.shared.u32 %0, [%1];", out("=r") v, in("r") at, clobber("memory"))
+    };
+    v
+}
+
 /// Commits the thread's `cp.async`s and waits for all of them.
 #[inline(always)]
 unsafe fn cp_async_wait_all() {
@@ -997,10 +1007,7 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_bas
         ptx_asm!("fence.proxy.async.shared::cta;", clobber("memory"));
         Warpgroup::sync(barrier);
         if Warpgroup::laneid() == 0 {
-            f32::sts(
-                l.exchange() + NORM_GO,
-                f32::from_bits((l.epoch << 20) ^ (ring_base + 1)),
-            );
+            f32::sts(l.exchange() + NORM_GO, f32::from_bits(ring_base + 1));
         }
         unroll!(ActQuantShape::WARPS, |i| {
             amax = fmath::max(amax, f32::lds(maxima + 4 * i));
@@ -1426,6 +1433,8 @@ unsafe fn run<const NEAR: bool>(
                     sync::init_semaphore::<0, 1>(OpRing::arrived(l.op_bars, s));
                     sync::init_semaphore_count(OpRing::done(l.op_bars, s), OP_READERS);
                 }
+                // SCRATCH: no play's token (`ring_base + 1` is never 0) before the first.
+                i32::sts(l.exchange() + NORM_GO, 0);
             }
             i32::sts(stalled, 0);
         }
