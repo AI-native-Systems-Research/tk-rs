@@ -1313,6 +1313,37 @@ fn the_folded_norm_plays_the_legacy_norm_and_gemvs_bits() {
             };
             let t_ours = timed(before, || launch(&dev));
             let t_alone = timed(before, || launch(&alone));
+            // SCRATCH: one more launch each, then each SM's stamp spans (median over SMs that
+            // played): entry -> after prologue -> 1st stage landed -> 1st stage done -> K loop
+            // done -> epilogue done.
+            for (what, seg) in [("fold", &dev), ("alone", &alone)] {
+                before();
+                launch(seg);
+                sync(&device);
+                let st = seg.stamps().unwrap();
+                let mut spans = vec![Vec::new(); 5];
+                for sm in 0..PROGRAM_SMS {
+                    let w = &st[16 * sm..16 * sm + 6];
+                    if w[0] == 0 || w[5] == 0 {
+                        continue;
+                    }
+                    for i in 0..5 {
+                        spans[i].push(f64::from(w[i + 1].wrapping_sub(w[i])) / 1e3);
+                    }
+                }
+                let med: Vec<String> = (spans.iter_mut())
+                    .map(|v| {
+                        v.sort_by(f64::total_cmp);
+                        format!("{:.2}", v.get(v.len() / 2).copied().unwrap_or(0.0))
+                    })
+                    .collect();
+                println!(
+                    "SCRATCH_STAMPS {} {mode} {what} sms {} prologue/first-wait/first-stage/rest/epilogue {}",
+                    case.name,
+                    spans[0].len(),
+                    med.join(" ")
+                );
+            }
             let t_theirs = timed(before, || norm_legacy_async(&theirs, &norm, &consumer));
             println!(
                 "EXEC_NORM_TIME {} {mode} executor_us {t_ours:.2} gemv_alone_us {t_alone:.2} \

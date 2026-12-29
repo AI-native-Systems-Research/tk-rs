@@ -174,6 +174,14 @@ const _: () = assert!(OP_WORDS == 8);
 /// program makes on a ring or a counter.
 const BOUND_NS: u64 = 20_000_000;
 
+/// SCRATCH: stamp word `i` of this SM's 16 (the elected consumer thread of lane 0 only).
+#[inline(always)]
+unsafe fn stamp(l: &Lane, i: u32) {
+    if l.lane == 0 && Warpgroup::laneid() == 0 {
+        unsafe { l.stamps.add(i as usize).write_volatile(now_ns() as u32) };
+    }
+}
+
 #[inline(always)]
 fn now_ns() -> u64 {
     let t: u64;
@@ -195,6 +203,7 @@ struct Lane {
     ring_ptr: *mut u8,
     stalled: u32,
     epoch: u32,
+    stamps: *mut u32,
 }
 
 impl Lane {
@@ -539,8 +548,14 @@ unsafe fn ring_consume<
     // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]), or
     // a folded norm's, with its `inv`, once a play before its first stage ([`norm_scales`]).
     let mut fold_scale = 0.0f32;
+    if count > 0 {
+        unsafe { stamp(l, 0) };
+    }
     if NORM && count > 0 {
         fold_scale = unsafe { norm_scales(l, args, first == 0) };
+    }
+    if count > 0 {
+        unsafe { stamp(l, 1) };
     }
     for t in 0..count {
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
@@ -620,6 +635,9 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
+                if t == 0 && j == 0 {
+                    stamp(l, 2);
+                }
                 if FOLD {
                     if t == 0 && j == 0 {
                         fold_scale = fold_scale_of(xs.base, (*args).parts);
@@ -687,7 +705,13 @@ unsafe fn ring_consume<
                 if tid == 0 && !skip {
                     sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
                 }
+                if t == 0 && j == 0 {
+                    stamp(l, 3);
+                }
             }
+        }
+        if t == 0 {
+            unsafe { stamp(l, 4) };
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
         // legacy order of its two scales.
@@ -792,6 +816,9 @@ unsafe fn ring_consume<
                     });
                 });
             });
+        }
+        if t == 0 {
+            unsafe { stamp(l, 5) };
         }
     }
 }
@@ -1358,6 +1385,7 @@ unsafe fn run<const NEAR: bool>(
         ring_ptr: unsafe { smem.add((LANE_FOOTPRINT.smem * lane) as usize) },
         stalled,
         epoch,
+        stamps: unsafe { stalls.add((sm * 16) as usize) },
     };
     // Each warp's lane and that lane's program, read before the setup below so the read's latency
     // runs under it: the warp's first op fetch waits on nothing else.
