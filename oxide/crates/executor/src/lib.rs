@@ -470,6 +470,9 @@ unsafe fn ring_produce<
             if laneid() == 0 {
                 let st = GemvRing::<N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
+                if NORM && at == ring_base + NORM_STAGING {
+                    unsafe { norm_released(l, ring_base) };
+                }
                 unsafe {
                     ring_issue::<N, C, BLOCKS, PAIR, FOLD, NORM>(l, args, (st, j, first), tile)
                 };
@@ -477,6 +480,17 @@ unsafe fn ring_produce<
             *issued = at + 1;
         }
     }
+    // A play of fewer loads than the staging's first stage: the lane's next loads land in the
+    // staging, so they too wait until the consumers have read it.
+    if NORM && count > 0 && count * k_steps <= NORM_STAGING && laneid() == 0 {
+        unsafe { norm_released(l, ring_base) };
+    }
+}
+
+/// The producer's wait for a folded norm's play (`ring_base`) to release its staging ([`NORM_GO`]).
+#[inline(always)]
+unsafe fn norm_released(l: &Lane, ring_base: u32) {
+    while unsafe { lds_volatile(l.exchange() + NORM_GO) } != ring_base + 1 {}
 }
 
 /// One accumulator column's value as the legacy launch's `row_sum` makes it: the column plus the
@@ -540,7 +554,7 @@ unsafe fn ring_consume<
     // a folded norm's, with its `inv`, once a play before its first stage ([`norm_scales`]).
     let mut fold_scale = 0.0f32;
     if NORM && count > 0 {
-        fold_scale = unsafe { norm_scales(l, args, first == 0) };
+        fold_scale = unsafe { norm_scales(l, args, first == 0, ring_base) };
     }
     for t in 0..count {
         let (block, m, local) = unsafe { tile_of::<N, PAIR>(args, first + t) };
@@ -820,49 +834,67 @@ const NORM_MAXIMA: u32 = NORM_SUMS + 4 * NORM_ROW.max_chunks();
 /// stage, not held, so the accumulators keep the registers.
 const NORM_INV: u32 = NORM_MAXIMA + 4 * ActQuantShape::WARPS;
 const _: () = assert!(NORM_LANDING.x == FOLD_LANDING.chunk);
+/// A folded norm's release of its staging (`norm_scales`): the play's token, `ring_base + 1`
+/// (never 0, the value the setup stores), which the consumers raise once both passes have read the
+/// staged row and the producer waits for before it loads into the staging stages.
+const NORM_GO: u32 = NORM_INV + 4;
 const _: () = assert!(
-    NORM_INV + 4 <= EXCHANGE_BYTES && NORM_ROW.legacy_warps == 16,
+    NORM_GO + 4 <= EXCHANGE_BYTES && NORM_ROW.legacy_warps == 16,
     "a folded norm's sums fit the exchange past the pair's values; the legacy kernel's 16 warps"
 );
 
-/// One warp's chunk `c` of a folded norm's input row and of its gain, each lane its
-/// `NORM_ROW.lane_cols()` columns `32·i + lane`, both bf16 halves of one word (input low).
+/// `cp.async.cg` of 16 bytes from global `src` to shared `dst`, in the thread's open group.
 #[inline(always)]
-unsafe fn norm_chunk(
-    x: *const Bf16,
-    gain: *const Bf16,
-    c: u32,
-) -> [u32; NORM_ROW.lane_cols() as usize] {
-    let mut v = [0u32; NORM_ROW.lane_cols() as usize];
-    let base = (c * NORM_ROW.chunk + laneid()) as usize;
-    unroll!(NORM_ROW.lane_cols(), |i| {
-        let at = base + 32 * i as usize;
-        let (xv, gv) = unsafe { ((*x.add(at)).0, (*gain.add(at)).0) };
-        v[i as usize] = u32::from(xv) | (u32::from(gv) << 16);
-    });
+unsafe fn cp_async_16(dst: u32, src: *const u8) {
+    unsafe {
+        ptx_asm!("cp.async.cg.shared.global [%0], [%1], 16;", in("r") dst, in("l") src, clobber("memory"))
+    };
+}
+
+/// `ld.volatile.shared.u32`, a load the compiler keeps in a spin loop.
+#[inline(always)]
+unsafe fn lds_volatile(at: u32) -> u32 {
+    let v: u32;
+    unsafe {
+        ptx_asm!("ld.volatile.shared.u32 %0, [%1];", out("=r") v, in("r") at, clobber("memory"))
+    };
     v
 }
 
-/// `prefetch.global.L2` of the 128-byte line at `at`.
+/// Commits the thread's `cp.async`s and waits for all of them.
 #[inline(always)]
-unsafe fn prefetch_l2(at: *const u8) {
-    unsafe { ptx_asm!("prefetch.global.L2 [%0];", in("l") at, clobber("memory")) };
+unsafe fn cp_async_wait_all() {
+    unsafe {
+        ptx_asm!(
+            "cp.async.commit_group;\ncp.async.wait_group 0;",
+            clobber("memory")
+        )
+    };
 }
 
+/// The first of the two ring stages whose weight boxes stage a folded norm's row and gain: the
+/// play's loads before it (its first two stages' weights) land under the norm.
+const NORM_STAGING: u32 = 2;
+const _: () = assert!(
+    W::<B8C>::BYTES >= 2 * NORM_ROW.max_cols && NORM_STAGING + 2 == RING_STAGES,
+    "a norm row's bf16 fits a stage's weight box; the ring's last two stages hold the row and gain"
+);
+
 /// A folded norm's row scale, on the lane's consumer warpgroup, and its `inv` to the lane's
-/// exchange (`NORM_INV`): the input row's `k` columns (at most `NORM_ROW.max_cols`) from global
-/// memory, warp `w` its chunks `w + 4·j`, each lane a chunk's columns `32·i + lane`; each chunk's
-/// sum of squares (a lane's eight in order, then the warp's shuffle tree), the 16 legacy warps'
-/// partials (warp `l`'s chunks `l` and `l + 16`, from 0) and their tree, then
-/// `rsqrt(fma(total, rcp, eps))`: `rms_norm_quant_row.cu`'s order. Then the normed row rounded to
-/// bf16, its amax (exact in any order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16
-/// row to it too.
+/// exchange (`NORM_INV`): the input row's `k` columns (at most `NORM_ROW.max_cols`) and its gain,
+/// staged in the weight boxes of the play's ring stages `NORM_STAGING..` by `cp.async`, then warp
+/// `w` its chunks `w + 4·j`, each lane a chunk's columns `32·i + lane`; each chunk's sum of squares
+/// (a lane's eight in order, then the warp's shuffle tree), the 16 legacy warps' partials (warp
+/// `l`'s chunks `l` and `l + 16`, from 0) and their tree, then `rsqrt(fma(total, rcp, eps))`:
+/// `rms_norm_quant_row.cu`'s order. Then the normed row rounded to bf16, its amax (exact in any
+/// order) and `fp8_scale`. With `store_y` and the step's `y`, the bf16 row to it too. Last, the
+/// staging's release to the producer (`NORM_GO`).
 ///
-/// A play runs this once, so its code is fetched cold in decode (#69): each pass is a loop over the
-/// warp's chunks, not unrolled, its next chunk's loads issued before this one's arithmetic, and the
-/// whole row and gain prefetched into L2 first, so a pass waits on one load latency, not one a chunk.
+/// A play runs this once, so its code is fetched cold in decode (#69): short loops, not unrolled.
+/// The staging's copies wait on no register, so they are all in flight at once, and both passes
+/// read shared memory: a play pays one load latency for the row.
 #[inline(always)]
-unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
+unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool, ring_base: u32) -> f32 {
     const COLS: u32 = NORM_ROW.lane_cols();
     const STRIDE: u32 = ActQuantShape::WARPS;
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
@@ -875,28 +907,29 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             (*args).gain as *const Bf16,
         );
         let chunks = k / NORM_ROW.chunk;
-        let lines = 2 * k as usize / PREFETCH_LINE;
-        let mut i = Warpgroup::laneid() as usize;
-        while i < lines {
-            prefetch_l2((x as *const u8).add(i * PREFETCH_LINE));
-            prefetch_l2((gain as *const u8).add(i * PREFETCH_LINE));
-            i += Warpgroup::GROUP_THREADS as usize;
+        // The row and its gain into the weight boxes of the play's stages `NORM_STAGING` and
+        // after, which the producer loads only once the release below: 16-byte copies, none
+        // waiting on another, so they are all in flight at once.
+        let (xs, gs) = (
+            LaneRing::a_at(l.ring, LaneRing::stage(ring_base + NORM_STAGING)),
+            LaneRing::a_at(l.ring, LaneRing::stage(ring_base + NORM_STAGING + 1)),
+        );
+        let pieces = 2 * k / 16;
+        let mut i = Warpgroup::laneid();
+        while i < pieces {
+            cp_async_16(xs + 16 * i, (x as *const u8).add(16 * i as usize));
+            cp_async_16(gs + 16 * i, (gain as *const u8).add(16 * i as usize));
+            i += Warpgroup::GROUP_THREADS;
         }
-        let x_of = |b: u32| fmath::from_bf16(b as u16);
+        cp_async_wait_all();
+        Warpgroup::sync(barrier);
+        let col = |c: u32, i: u32| 2 * (c * NORM_ROW.chunk + 32 * i + lane);
         let mut c = w;
-        let mut v = [0u32; COLS as usize];
-        if c < chunks {
-            v = norm_chunk(x, gain, c);
-        }
         while c < chunks {
-            let next = if c + STRIDE < chunks {
-                norm_chunk(x, gain, c + STRIDE)
-            } else {
-                v
-            };
-            let mut acc = fmath::mul(x_of(v[0]), x_of(v[0]));
+            let e0 = fmath::from_bf16(Bf16::lds(xs + col(c, 0)).0);
+            let mut acc = fmath::mul(e0, e0);
             unroll!(COLS - 1, |i| {
-                let e = x_of(v[i as usize + 1]);
+                let e = fmath::from_bf16(Bf16::lds(xs + col(c, i + 1)).0);
                 acc = fmath::fma(e, e, acc);
             });
             unroll!(5, |s| {
@@ -905,7 +938,6 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
             if lane == 0 {
                 f32::sts(sums + 4 * c, acc);
             }
-            v = next;
             c += STRIDE;
         }
         Warpgroup::sync(barrier);
@@ -933,25 +965,17 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         let store = store_y && !y.is_null();
         let mut amax = 0f32;
         let mut c = w;
-        if c < chunks {
-            v = norm_chunk(x, gain, c);
-        }
         while c < chunks {
-            let next = if c + STRIDE < chunks {
-                norm_chunk(x, gain, c + STRIDE)
-            } else {
-                v
-            };
             let base = (c * NORM_ROW.chunk + lane) as usize;
             unroll!(COLS, |i| {
-                let e = v[i as usize];
-                let b = fmath::to_bf16(normed(x_of(e), inv, (e >> 16) as u16, offset));
+                let xe = Bf16::lds(xs + col(c, i)).0;
+                let ge = Bf16::lds(gs + col(c, i)).0;
+                let b = fmath::to_bf16(normed(fmath::from_bf16(xe), inv, ge, offset));
                 if store {
                     *y.add(base + 32 * i as usize) = Bf16(b);
                 }
                 amax = fmath::max(amax, fmath::abs(fmath::from_bf16(b)));
             });
-            v = next;
             c += STRIDE;
         }
         unroll!(5, |s| {
@@ -963,7 +987,12 @@ unsafe fn norm_scales(l: &Lane, args: *const GemvTcArgs, store_y: bool) -> f32 {
         if Warpgroup::laneid() == 0 {
             f32::sts(l.exchange() + NORM_INV, inv);
         }
+        // The staging boxes' generic reads before the producer's TMA writes them.
+        ptx_asm!("fence.proxy.async.shared::cta;", clobber("memory"));
         Warpgroup::sync(barrier);
+        if Warpgroup::laneid() == 0 {
+            f32::sts(l.exchange() + NORM_GO, f32::from_bits(ring_base + 1));
+        }
         unroll!(ActQuantShape::WARPS, |i| {
             amax = fmath::max(amax, f32::lds(maxima + 4 * i));
         });
@@ -1383,6 +1412,8 @@ unsafe fn run<const NEAR: bool>(
                     sync::init_semaphore::<0, 1>(OpRing::arrived(l.op_bars, s));
                     sync::init_semaphore_count(OpRing::done(l.op_bars, s), OP_READERS);
                 }
+                // No folded norm's token before the launch's first play.
+                i32::sts(l.exchange() + NORM_GO, 0);
             }
             i32::sts(stalled, 0);
         }
