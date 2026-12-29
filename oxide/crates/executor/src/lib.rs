@@ -177,7 +177,7 @@ const BOUND_NS: u64 = 20_000_000;
 /// SCRATCH: stamp word `i` of this SM's 16 (the elected consumer thread of lane 0 only).
 #[inline(always)]
 unsafe fn stamp(l: &Lane, i: u32) {
-    if l.lane == 0 && Warpgroup::laneid() == 0 {
+    if !l.stamps.is_null() && l.lane == 0 && Warpgroup::laneid() == 0 {
         unsafe { l.stamps.add(i as usize).write_volatile(now_ns() as u32) };
     }
 }
@@ -1385,7 +1385,11 @@ unsafe fn run<const NEAR: bool>(
         ring_ptr: unsafe { smem.add((LANE_FOOTPRINT.smem * lane) as usize) },
         stalled,
         epoch,
-        stamps: unsafe { stalls.add((sm * 16) as usize) },
+        stamps: if NEAR {
+            core::ptr::null_mut()
+        } else {
+            unsafe { stalls.add((sm * 16) as usize) }
+        },
     };
     // Each warp's lane and that lane's program, read before the setup below so the read's latency
     // runs under it: the warp's first op fetch waits on nothing else.
