@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The CUDA worker's step planning, with no toolchain: the bucket a step runs in, its padded
-//! inputs, the one-request rule, the GDN start, the greedy token, and the sampling it refuses;
-//! and the edge prompts planned step by step (one token; one past the largest bucket).
+//! The CUDA worker's step planning, with no toolchain: the one-request rule, the GDN start, the
+//! greedy token, and the sampling it refuses; and the edge prompts planned step by step through
+//! the batch's door (`scratchy_target_cuda::batch`, whose own tests hold the bucket choice and the
+//! padding), one token and one past the largest bucket.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use scratchy_core_common::{RequestId, SamplingParams};
 use scratchy_serving_engine::worker_factory::WorkerFactory;
 use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
-use scratchy_target_cuda::tape::{ArenaOffset, ArenaSpan, KvClass, KvTape};
+use scratchy_target_cuda::batch::{Batch, GdnStart, Input, NewRows, NonEmpty, Pools, Sequence};
+use scratchy_target_cuda::tape::{
+    ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, GdnTape, KvClass, KvTape, TapeInput,
+};
 use scratchy_target_cuda_worker::plan::{
     PlanError, QuantRefusal, block_table_u32, check_kv_cache_dtype, check_quantization_config,
-    choose_bucket, emits_token, fill_inputs, gdn_fresh, greedy_code, greedy_token, kv_block_bytes,
-    logits_row, scheduled_request,
+    emits_token, gdn_fresh, greedy_code, greedy_token, kv_block_bytes, logits_row,
+    scheduled_request,
 };
 use scratchy_target_cuda_worker::{CudaWorkerFactory, NO_NVCC};
 
@@ -28,59 +33,6 @@ fn greedy() -> SamplingParams {
         temperature: 0.0,
         ..SamplingParams::default()
     }
-}
-
-#[test]
-fn a_step_runs_in_the_smallest_bucket_that_holds_it() {
-    for (n, want) in [
-        (1, 1),
-        (2, 512),
-        (511, 512),
-        (512, 512),
-        (513, 1024),
-        (4096, 4096),
-    ] {
-        let (ix, m) = choose_bucket(&BUCKETS, n).unwrap();
-        assert_eq!((BUCKETS[ix], m), (want, want), "{n} tokens");
-    }
-    assert_eq!(
-        choose_bucket(&BUCKETS, 4097),
-        Err(PlanError::NoBucket {
-            tokens: 4097,
-            largest: 4096
-        })
-    );
-}
-
-/// The choice reads each tape's `bucket_m`, not its place in the list.
-#[test]
-fn the_bucket_is_chosen_by_its_rows_not_its_position() {
-    let shuffled = [2048, 1, 4096, 512, 1024];
-    for (n, want) in [(1, 1), (2, 512), (513, 1024), (3000, 4096)] {
-        let (ix, m) = choose_bucket(&shuffled, n).unwrap();
-        assert_eq!((shuffled[ix], m), (want, want), "{n} tokens");
-    }
-}
-
-#[test]
-fn inputs_are_padded_to_the_bucket_and_positions_run_through_it() {
-    let (mut ids, mut positions) = (vec![9; 3], vec![9; 3]);
-    fill_inputs(&[5, 6, 7], 100, 8, &mut ids, &mut positions).unwrap();
-    assert_eq!(ids, [5, 6, 7, 0, 0, 0, 0, 0]);
-    assert_eq!(positions, (100..108).collect::<Vec<u32>>());
-    // A decode: one row, at its own position.
-    fill_inputs(&[42], 4095, 1, &mut ids, &mut positions).unwrap();
-    assert_eq!(
-        (ids.as_slice(), positions.as_slice()),
-        (&[42][..], &[4095][..])
-    );
-    assert_eq!(
-        fill_inputs(&[1], u32::MAX, 2, &mut ids, &mut positions),
-        Err(PlanError::Positions {
-            start: u32::MAX,
-            bucket_m: 2
-        })
-    );
 }
 
 #[test]
@@ -353,9 +305,65 @@ struct Planned {
     samples: bool,
 }
 
+const NO_SPAN: ArenaSpan = ArenaSpan {
+    offset: ArenaOffset(0),
+    bytes: 0,
+};
+
+/// A token-id tape of `bucket_m` rows with GDN layers, as the door reads it: its input span and
+/// its GDN regions' presence; nothing else is set.
+fn gdn_tape(bucket_m: u32) -> CudaTape {
+    CudaTape {
+        bucket_m,
+        arena: ArenaLayout {
+            colour_bytes: &[],
+            colour_offsets: &[],
+            total_bytes: 0,
+        },
+        input: TapeInput::TokenIds {
+            span: ArenaSpan {
+                offset: ArenaOffset(0),
+                bytes: 4 * u64::from(bucket_m),
+            },
+            vocab: 8,
+        },
+        result: NO_SPAN,
+        weight_bytes: &[],
+        steps: &[],
+        rotary: None,
+        rotary_local: None,
+        kv: None,
+        gdn: Some(GdnTape {
+            layers: &[0],
+            num_k_heads: 1,
+            num_v_heads: 1,
+            head_k: 64,
+            head_v: 64,
+            conv_kernel: 4,
+            sequence: NO_SPAN,
+            scratch: NO_SPAN,
+        }),
+        moe: None,
+        greedy: None,
+        gemv_scratch: None,
+        mega: &[],
+    }
+}
+
+/// [`BUCKETS`]' tapes.
+fn bucket_tapes() -> &'static [CudaTape] {
+    Box::leak(BUCKETS.iter().map(|&m| gdn_tape(m)).collect())
+}
+
 /// Plan a request of `prompt` tokens through `decodes` decode steps, chunked by the step budget
-/// of 4096, through the shared GDN slot allocator, as the worker plans each step.
+/// of 4096, through the shared GDN slot allocator and the batch's door, as the worker plans each
+/// step: the door's derived start is the allocator's.
 fn plan_request(prompt: usize, decodes: usize) -> Vec<Planned> {
+    let tapes = bucket_tapes();
+    let pools = Pools {
+        kv_blocks: 0,
+        gdn_slots: 1,
+    };
     let mut gdn = GdnSlotAllocator::new(1, None);
     let id = RequestId::mint();
     let mut chunks = Vec::new();
@@ -368,24 +376,37 @@ fn plan_request(prompt: usize, decodes: usize) -> Vec<Planned> {
     for d in 0..decodes {
         chunks.push((prompt + d, 1, prompt + d + 1));
     }
-    let (mut ids, mut positions) = (Vec::new(), Vec::new());
     (chunks.into_iter())
         .map(|(start, n, history)| {
-            let (_, bucket_m) = choose_bucket(&BUCKETS, n).unwrap();
-            fill_inputs(
-                &vec![7; n],
-                start as u32,
-                bucket_m,
-                &mut ids,
-                &mut positions,
-            )
-            .unwrap();
+            let (slots, codes) = gdn.step([GdnRow::new(id, 0, start as u32)]).unwrap();
+            let fresh = gdn_fresh(codes[0], start as u32).unwrap();
+            let tokens = vec![7; n];
+            let sequence = Sequence {
+                prefix_len: start as u32,
+                rows: NewRows::TokenIds(NonEmpty::new(&tokens).unwrap()),
+                block_table: &[],
+                gdn_slot: slots[0].slot().index() as u32,
+            };
+            let batch = Batch::build(tapes, pools, NonEmpty::one(&sequence)).unwrap();
+            let layout = batch.layout();
+            let bucket_m = layout.tape().bucket_m;
+            let Input::TokenIds(ids) = layout.input() else {
+                panic!("a token-id tape's input");
+            };
             assert_eq!(ids.len(), bucket_m as usize);
-            assert_eq!(positions[0], start as u32);
-            let (_, codes) = gdn.step([GdnRow::new(id, 0, start as u32)]).unwrap();
+            assert_eq!(layout.positions()[0], start as u32);
+            assert_eq!(
+                batch.region_sequence().gdn,
+                Some(GdnStart { slot: 0, fresh }),
+                "the door's start is the allocator's"
+            );
+            assert_eq!(
+                batch.region_sequence().q_len,
+                NonZeroU32::new(n as u32).unwrap()
+            );
             Planned {
                 bucket_m,
-                fresh: gdn_fresh(codes[0], start as u32).unwrap(),
+                fresh,
                 samples: emits_token(start, n, history),
             }
         })

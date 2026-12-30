@@ -27,18 +27,18 @@ use scratchy_serving_engine::worker_factory::{
 };
 use scratchy_serving_scheduler::scheduler::output::{NewRequestData, SchedulerOutput};
 use scratchy_state_decoder_gdn::slots::{GdnRow, GdnSlotAllocator};
+use scratchy_target_cuda::batch::{NewRows, NonEmpty, Sequence};
 use scratchy_target_cuda::registry::{self, CudaModelEntry};
 use scratchy_target_cuda::runtime::{
-    CudaDevice, CudaWorker, DeviceBuffer, GdnPoolConfig, GdnSequence, Input, KvPoolConfig,
-    KvSequence, load_weights,
+    CudaDevice, CudaWorker, DeviceBuffer, GdnPoolConfig, KvPoolConfig, load_weights,
 };
 use scratchy_target_cuda::tape::KvTape;
 use scratchy_target_cuda::weights::{CudaWeight, check, open_checkpoint};
 use tracing::info;
 
 use crate::plan::{
-    block_table_u32, check_kv_cache_dtype, check_quantization_config, choose_bucket, emits_token,
-    fill_inputs, gdn_fresh, greedy_code, greedy_token, kv_block_bytes, scheduled_request,
+    block_table_u32, check_kv_cache_dtype, check_quantization_config, emits_token, gdn_fresh,
+    greedy_code, greedy_token, kv_block_bytes, scheduled_request,
 };
 
 /// The GDN slots, and the sequences running at once: one.
@@ -176,9 +176,7 @@ pub(crate) struct CudaServingWorker {
     model: Option<Loaded>,
     running: Option<Running>,
     input_batch: InputBatch,
-    /// A step's token ids, positions and block table, reused.
-    ids: Vec<u32>,
-    positions: Vec<u32>,
+    /// A step's block table and token ids, reused.
     table: Vec<u32>,
     chunk: Vec<u32>,
 }
@@ -208,8 +206,6 @@ impl CudaServingWorker {
             model: None,
             running: None,
             input_batch,
-            ids: Vec::new(),
-            positions: Vec::new(),
             table: Vec::new(),
             chunk: Vec::new(),
         }
@@ -279,55 +275,35 @@ impl CudaServingWorker {
         let model = (self.model.as_mut()).ok_or_else(|| exec("no CUDA model is loaded"))?;
         let running = (self.running.as_mut())
             .ok_or_else(|| exec("the CUDA KV cache is not built (initialize_cache)"))?;
-        let tapes = model.entry.tapes;
-        let bucket_ms: Vec<u32> = tapes.iter().map(|t| t.bucket_m).collect();
-        let (bucket, bucket_m) = choose_bucket(&bucket_ms, n).map_err(exec)?;
-        let tape = &tapes[bucket];
-        fill_inputs(
-            &self.chunk,
-            start,
-            bucket_m,
-            &mut self.ids,
-            &mut self.positions,
-        )
-        .map_err(exec)?;
-        let q_len = n as u32;
-        let kv = tape.kv.map(|_| KvSequence {
-            block_table: &self.table,
-            prefix_len: start,
-            q_len,
-        });
-        let gdn = match tape.gdn {
-            None => None,
-            Some(_) => {
+        // The worker's GDN pool holds every GDN tape's state: the allocator's slot is the step's
+        // whenever it has one, and its start code is checked against the step's start.
+        let gdn_slot = match running.tapes.pools().gdn_slots {
+            0 => 0,
+            _ => {
                 let row = GdnRow::new(req_id, 0, start);
                 let (slots, codes) = running.gdn.step([row]).map_err(exec)?;
-                let fresh = gdn_fresh(codes[0], start)
-                    .map_err(|e| exec(format!("request {req_id}: {e}")))?;
-                Some(GdnSequence {
-                    slot: slots[0].slot().index() as u32,
-                    q_len,
-                    fresh,
-                })
+                gdn_fresh(codes[0], start).map_err(|e| exec(format!("request {req_id}: {e}")))?;
+                slots[0].slot().index() as u32
             }
         };
-        let positions = match tape.rotary {
-            Some(_) => &self.positions[..],
-            None => &[],
+        let rows = NonEmpty::new(&self.chunk[..])
+            .ok_or_else(|| exec(format!("request {req_id} is scheduled for no tokens")))?;
+        let sequence = Sequence {
+            prefix_len: start,
+            rows: NewRows::TokenIds(rows),
+            block_table: &self.table,
+            gdn_slot,
         };
+        let batch = (running.tapes)
+            .batch(NonEmpty::one(&sequence))
+            .map_err(|e| exec(format!("request {req_id}: {e}")))?;
+        let (bucket, tape) = (batch.layout().bucket(), batch.layout().tape());
+        let bucket_m = tape.bucket_m;
         let emits = emits_token(start as usize, n, history);
         // A one-row bucket's graph picks the greedy token itself (W7): 4 bytes come back, not the
         // logits row, and the host ranks nothing.
         let token = if running.tapes.has_greedy(bucket) {
-            let code = (running.tapes)
-                .forward_greedy(
-                    bucket,
-                    Input::TokenIds(&self.ids),
-                    positions,
-                    kv.as_ref(),
-                    gdn.as_ref(),
-                )
-                .map_err(exec)?;
+            let code = (running.tapes).forward_greedy(&batch).map_err(exec)?;
             emits.then(|| greedy_code(code)).transpose().map_err(exec)?
         } else {
             // Only the last token's logits row comes back (F1): the one the greedy token is picked
@@ -335,14 +311,7 @@ impl CudaServingWorker {
             // `n − 1` to the lm_head's front, and a one-row bucket has no other row.
             let row = &mut model.row[..(tape.result.bytes / u64::from(bucket_m)) as usize / 2];
             (running.tapes)
-                .forward_row(
-                    bucket,
-                    Input::TokenIds(&self.ids),
-                    positions,
-                    kv.as_ref(),
-                    gdn.as_ref(),
-                    (0, row),
-                )
+                .forward_row(&batch, (0, row))
                 .map_err(exec)?;
             match emits {
                 true => Some(greedy_token(row).map_err(exec)?),
@@ -451,8 +420,6 @@ impl Worker for CudaServingWorker {
             .unwrap_or(0);
         let rows = (entry.tapes.iter()).map(|t| t.bucket_m as usize).max();
         let rows = rows.unwrap_or(0);
-        self.ids.reserve(rows);
-        self.positions.reserve(rows);
         self.chunk.reserve(rows);
         self.table
             .reserve(kv.map_or(0, |k| k.max_blocks_per_seq as usize));

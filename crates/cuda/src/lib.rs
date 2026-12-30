@@ -33,6 +33,8 @@ pub mod facade {
             scratchy_layers::weights::GpuWeights<A>;
     }
 }
+/// One forward's sequences laid out in the rows of their bucket, built at one door.
+pub mod batch;
 /// The constants the kernels share with Rust, one source for both: `build.rs` writes them into the
 /// header every kernel includes.
 pub mod kernel_consts;
