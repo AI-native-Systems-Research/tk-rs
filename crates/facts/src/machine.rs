@@ -105,12 +105,24 @@ pub struct RoleFacts {
 /// );
 /// ```
 ///
+/// A producer at 48 beside two consumer warpgroups at 232 fits the SM's file (65,536) but not the
+/// CTA's launch allocation (384 threads at 168, 64,512), so the consumers' increase would wait
+/// forever:
+///
+/// ```compile_fail
+/// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
+/// const HANG: WarpSpecFacts = WarpSpecFacts::new(
+///     [RoleFacts { warps: 4, regs: 48 }, RoleFacts { warps: 8, regs: 232 }],
+///     &H100_SXM,
+/// );
+/// ```
+///
 /// The H100's split compiles:
 ///
 /// ```
 /// use scratchy_target_cuda_facts::machine::{H100_SXM, RoleFacts, WarpSpecFacts};
 /// const SPLIT: WarpSpecFacts = WarpSpecFacts::new(
-///     [RoleFacts { warps: 4, regs: 48 }, RoleFacts { warps: 8, regs: 232 }],
+///     [RoleFacts { warps: 4, regs: 40 }, RoleFacts { warps: 8, regs: 232 }],
 ///     &H100_SXM,
 /// );
 /// ```
@@ -131,7 +143,7 @@ impl WarpSpecFacts {
     /// a role that is not a whole number of warpgroups or has no warps, a register count
     /// `setmaxnreg` cannot set, more threads than a CTA holds, a launch register count the
     /// producers cannot decrease from or the consumers increase from, or more registers than the
-    /// SM has.
+    /// SM has or the CTA launches with (`setmaxnreg` only moves registers within the CTA).
     pub const fn new(roles: [RoleFacts; WarpRole::ALL.len()], machine: &MachineFacts) -> Self {
         let mut warps = 0;
         let mut regs = 0;
@@ -161,6 +173,14 @@ impl WarpSpecFacts {
             "the warp roles' registers exceed the SM's register file"
         );
         let launch = Self::launch_regs_of(threads, machine);
+        // `setmaxnreg.inc` takes only what the CTA's `setmaxnreg.dec`s gave back to its pool: the
+        // roles fit the CTA's launch allocation, not the SM's file (past it the increase never
+        // returns, and the launch hangs).
+        assert!(
+            regs <= threads * launch,
+            "the warp roles' registers exceed the CTA's launch allocation, which `setmaxnreg` \
+             redistributes"
+        );
         assert!(
             roles[WarpRole::Producer.index()].regs <= launch,
             "the producers cannot setmaxnreg.dec below the launch register count"
@@ -218,16 +238,17 @@ impl WarpSpecFacts {
     }
 }
 
-/// The executor's split on the H100: TK's interpreter shape (`prototype/interpreter/`) — one
-/// producer warpgroup and two consumer warpgroups at 232, the lcf GEMMs' consumers. The producers
-/// take the register file's rest, 48 (`4 · 32 · 48 + 8 · 32 · 232 = 65,536`): the folded expert
-/// down's issue, a pick's expert and its act row's offsets beside the ring's, spills at 40.
+/// The executor's split on the H100: TK's interpreter shape (`prototype/interpreter/`), one
+/// producer warpgroup and two consumer warpgroups, inside the CTA's launch allocation
+/// (`4 · 32 · 48 + 8 · 32 · 224 ≤ 384 · 168`). The producers take 48, past the lcf GEMMs' 40: the
+/// folded expert down's issue (a pick's expert and its act row's offsets beside the ring's) spills
+/// at 40. The consumers take 224, which their epilogues fit unspilled (`build.rs`'s gate).
 pub const H100_WARP_SPEC: WarpSpecFacts = WarpSpecFacts::new(
     [
         RoleFacts { warps: 4, regs: 48 },
         RoleFacts {
             warps: 8,
-            regs: 232,
+            regs: 224,
         },
     ],
     &H100_SXM,
@@ -499,7 +520,8 @@ mod tests {
         assert_eq!(spec.launch_regs(&H100_SXM), 168);
         assert_eq!(spec.first_warp(WarpRole::Producer), 0);
         assert_eq!(spec.first_warp(WarpRole::Consumer), 4);
-        assert_eq!(spec.role(WarpRole::Consumer).regs, 232);
+        assert_eq!(spec.role(WarpRole::Producer).regs, 48);
+        assert_eq!(spec.role(WarpRole::Consumer).regs, 224);
     }
 
     #[test]
