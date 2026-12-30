@@ -175,6 +175,16 @@ const _: () = assert!(OP_WORDS == 8);
 /// program makes on a ring or a counter.
 const BOUND_NS: u64 = 20_000_000;
 
+/// SCRATCH (#86/#87 stamps, not for merge): stamp word `i` of this SM's lane's 32 (its elected
+/// consumer thread; the first play of a template writes 0..15, the second 16..31), the low 32
+/// bits of `%globaltimer`.
+#[inline(always)]
+unsafe fn stamp(l: &Lane, i: u32) {
+    if !l.stamps.is_null() && Warpgroup::laneid() == 0 {
+        unsafe { l.stamps.add(i as usize).write_volatile(now_ns() as u32) };
+    }
+}
+
 #[inline(always)]
 fn now_ns() -> u64 {
     let t: u64;
@@ -195,6 +205,7 @@ struct Lane {
     ring_ptr: *mut u8,
     stalled: u32,
     epoch: u32,
+    stamps: *mut u32,
 }
 
 impl Lane {
@@ -574,6 +585,10 @@ unsafe fn ring_consume<
     let barrier = named_barrier(l.lane, WarpRole::Consumer);
     // A folded quantization's row scale, once a play from its first stage ([`fold_scale_of`]).
     let mut fold_scale = 0.0f32;
+    let sb = if PAIR { 0 } else { 16 };
+    if EXPERT && count > 0 {
+        unsafe { stamp(l, sb) };
+    }
     for t in 0..count {
         let (block, m, local, pick, expert) =
             unsafe { tile_of::<N, PAIR, EXPERT>(args, first + t) };
@@ -676,6 +691,12 @@ unsafe fn ring_consume<
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
+                if EXPERT && t == 0 && j == 0 {
+                    stamp(l, sb + 1);
+                }
+                if EXPERT && t == count - 1 && j == k_steps - 1 {
+                    stamp(l, sb + 3);
+                }
                 if FOLD {
                     if (t == 0 || EXPERT) && j == 0 {
                         fold_scale = fold_scale_of(xs.base, (*args).parts);
@@ -728,7 +749,13 @@ unsafe fn ring_consume<
                 if tid == 0 && !skip {
                     sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
                 }
+                if EXPERT && t == 0 && j == 0 {
+                    stamp(l, sb + 2);
+                }
             }
+        }
+        if EXPERT && t == count - 1 {
+            unsafe { stamp(l, sb + 4) };
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
         // legacy order of its two scales.
@@ -834,6 +861,9 @@ unsafe fn ring_consume<
                 });
             });
         }
+    }
+    if EXPERT && count > 0 {
+        unsafe { stamp(l, sb + 5) };
     }
 }
 
@@ -1144,19 +1174,31 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 }
             } else if role == ROLE {
                 if code == OpCode::Wait as u32 {
+                    if ROLE == CONSUMER {
+                        stamp(l, 8);
+                    }
                     if elected {
                         let counter = GridCounter::new(counters.add(a as usize));
                         l.grid_wait::<NEAR>(counter, target(l.epoch, b));
                     }
                     role_sync(barrier);
+                    if ROLE == CONSUMER {
+                        stamp(l, 9);
+                    }
                 } else if code == OpCode::FenceProxyAsync as u32 {
                     fence_proxy_async_global();
                 } else if code == OpCode::DrainStores as u32 {
                     tma::store_async_wait::<0>();
                 } else if code == OpCode::Arrive as u32 {
+                    if ROLE == CONSUMER {
+                        stamp(l, 6);
+                    }
                     role_sync(barrier);
                     if elected {
                         GridCounter::new(counters.add(a as usize)).arrive_count(b);
+                    }
+                    if ROLE == CONSUMER {
+                        stamp(l, 7);
                     }
                 }
             }
@@ -1242,6 +1284,11 @@ unsafe fn run<const NEAR: bool>(
         ring_ptr: unsafe { smem.add((LANE_STRIDE * lane) as usize) },
         stalled,
         epoch,
+        stamps: if NEAR {
+            core::ptr::null_mut()
+        } else {
+            unsafe { stalls.add(((sm * LANES + lane) * 32) as usize) }
+        },
     };
     // Each warp's lane and that lane's program, read before the setup below so the read's latency
     // runs under it: the warp's first op fetch waits on nothing else.
@@ -1283,7 +1330,16 @@ unsafe fn run<const NEAR: bool>(
             }
         } else {
             Warpgroup::increase_registers::<CONSUMER_REGS>();
-            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
+            let l = lane_of(lane);
+            // SCRATCH: this launch's stamps from zero, then the play's start and end.
+            if !l.stamps.is_null() && Warpgroup::laneid() == 0 {
+                for i in 0..32 {
+                    l.stamps.add(i).write_volatile(0);
+                }
+            }
+            stamp(&l, 10);
+            play::<NEAR, CONSUMER>(&l, steps, counters, program);
+            stamp(&l, 11);
         }
         thread::sync_threads();
         // The first consumer thread bumps the epoch: it holds `epochs` across the play at the

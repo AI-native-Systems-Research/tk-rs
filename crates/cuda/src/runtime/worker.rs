@@ -1438,6 +1438,37 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             out,
         );
         let drained = stream.synchronize().map_err(ForwardError::Cuda);
+        // SCRATCH (#86/#87 stamps, not for merge): every 32nd one-row forward, each MoE segment's
+        // stamps (`executor`'s 32 words a lane), as nanoseconds past the segment's first lane start:
+        // per word, its median and its maximum over the lanes that wrote it.
+        static FORWARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if tape.bucket_m == 1
+            && FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32 == 31
+        {
+            for (k, seg) in self.mega.segments[bucket].iter().enumerate() {
+                let Ok(w) = seg.stamps() else { continue };
+                let lanes: Vec<&[u32]> = w.chunks(32).collect();
+                if !lanes.iter().any(|l| l[16] != 0) {
+                    continue;
+                }
+                let base = (lanes.iter().filter(|l| l[10] != 0).map(|l| l[10]))
+                    .min()
+                    .unwrap_or(0);
+                let mut line = format!("STAMPS seg {k}");
+                for i in 0..22 {
+                    let mut v: Vec<i64> = (lanes.iter())
+                        .filter(|l| l[i] != 0 && l[10] != 0)
+                        .map(|l| i64::from(l[i].wrapping_sub(base) as i32))
+                        .collect();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    v.sort_unstable();
+                    line += &format!(" w{i}:{}/{}/{}", v[v.len() / 2], v[v.len() - 1], v.len());
+                }
+                println!("{line}");
+            }
+        }
         enqueued.and(drained)
     }
 

@@ -19,8 +19,8 @@ use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
     ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
-    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
-    SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
+    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANES, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE,
+    QuantActArgs, SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{
@@ -270,7 +270,8 @@ impl Layout {
         let lanes = part(lanes * 4, 16);
         let counters = part(counters * 4, 16);
         let epochs = part(PROGRAM_SMS * 4, 16);
-        let stalls = part(PROGRAM_SMS * 4, 16);
+        // SCRATCH: 32 stamp words a lane (`executor` writes them; the near-miss its flags).
+        let stalls = part(PROGRAM_SMS * LANES as usize * 32 * 4, 16);
         let amax = part(amax * 4, 16);
         Self {
             args,
@@ -411,6 +412,16 @@ impl DeviceSegment {
 
     /// Each SM's stall flag from the last [`Entry::NearMiss`] launch: 1 where a wait ran past its
     /// bound. Synchronous: it waits for the legacy default stream.
+    /// SCRATCH: the last launch's 32 stamp words of each SM's lanes, `(sm · LANES + lane) · 32`.
+    pub fn stamps(&self) -> Result<Vec<u32>, CudaError> {
+        let host = self.buffer.download()?;
+        let at = (self.at.stalls / 2) as usize;
+        let words = PROGRAM_SMS * LANES as usize * 32;
+        Ok((host[at..at + 2 * words].chunks(2))
+            .map(|w| u32::from(w[0]) | (u32::from(w[1]) << 16))
+            .collect())
+    }
+
     pub fn stalls(&self) -> Result<Vec<u32>, CudaError> {
         let host = self.buffer.download()?;
         let at = (self.at.stalls / 2) as usize;
