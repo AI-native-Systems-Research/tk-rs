@@ -59,7 +59,7 @@ use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
 use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
     ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_TC_ACT,
-    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANE_STRIDE,
+    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_COUNT, LANE_FOOTPRINT, LANE_STRIDE,
     LANES, MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
     STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
 };
@@ -202,6 +202,12 @@ impl Lane {
     #[inline(always)]
     fn ops(&self) -> u32 {
         self.ring + LANE_FOOTPRINT.smem
+    }
+
+    /// The lane's op count, past its instruction buffers (`executor::LANE_COUNT`).
+    #[inline(always)]
+    fn count(&self) -> u32 {
+        self.ring + LANE_COUNT
     }
 
     /// The consumer warps' exchange, past the ring (`template::EXCHANGE_BYTES`).
@@ -1014,21 +1020,20 @@ unsafe fn fetch(l: &Lane, ops: *const u32, (first, count): (u32, u32)) {
 }
 
 /// One role of a lane playing its program: every op in order, the ones naming another role
-/// skipped, each play dispatched to its template's side for `ROLE`. `program` is the lane's
-/// `(first op, ops)` in the lanes table. The producer reads its op count afresh at each op, and
-/// its instruction buffers are a constant past its ring (`Lane::ops`): neither holds one of its 40
-/// registers across a play, which the folded expert down's issue takes.
+/// skipped, each play dispatched to its template's side for `ROLE`. The producer reads its op
+/// count from the lane's shared memory afresh at each op (`Lane::count`), and its instruction
+/// buffers are a constant past its ring (`Lane::ops`): neither holds one of its 40 registers
+/// across a play, which the folded expert down's issue takes.
 #[inline(always)]
 unsafe fn play<const NEAR: bool, const ROLE: u32>(
     l: &Lane,
     steps: *const GemvTcArgs,
     counters: *mut u32,
-    program: *const u32,
+    (_, held): (u32, u32),
 ) {
-    let held = unsafe { *program.add(1) };
     let count = || {
         if ROLE == PRODUCER {
-            unsafe { program.add(1).read_volatile() }
+            unsafe { i32::lds(l.count()) as u32 }
         } else {
             held
         }
@@ -1246,8 +1251,10 @@ unsafe fn run<const NEAR: bool>(
     } else {
         (w - PRODUCER_WARPS) / Warpgroup::GROUP_WARPS
     };
-    let slot = unsafe { lanes.add(2 * lane_slot(sm, lane)) };
-    let program = unsafe { (*slot, *slot.add(1)) };
+    let program = unsafe {
+        let slot = lane_slot(sm, lane);
+        (*lanes.add(2 * slot), *lanes.add(2 * slot + 1))
+    };
     unsafe {
         if tid == 0 {
             for lane in 0..LANES {
@@ -1267,13 +1274,16 @@ unsafe fn run<const NEAR: bool>(
         if w < PRODUCER_WARPS {
             Warpgroup::decrease_registers::<PRODUCER_REGS>();
             if w < LANES {
-                play::<NEAR, PRODUCER>(&lane_of(lane), steps, counters, slot);
+                // Every thread of the warp stores the same count and reads its own store back.
+                let l = lane_of(lane);
+                i32::sts(l.count(), program.1 as i32);
+                play::<NEAR, PRODUCER>(&l, steps, counters, program);
             } else if w < 2 * LANES {
                 fetch(&lane_of(lane), ops, program);
             }
         } else {
             Warpgroup::increase_registers::<CONSUMER_REGS>();
-            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, slot);
+            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
         }
         thread::sync_threads();
         // The first consumer thread bumps the epoch: it holds `epochs` across the play at the
