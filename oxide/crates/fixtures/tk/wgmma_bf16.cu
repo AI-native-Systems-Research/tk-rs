@@ -137,6 +137,8 @@ static const case_t CASES_[] = {
     {"abt_mm_n64_k256", abt<64, 256, false>},
     {"abt_mm_n256_k64", abt<256, 64, false>},
     {"abt_acc_n256_k64", abt<256, 64, true>},
+    {"abt_mm_n32_k64", abt<32, 64, false>},
+    {"abt_acc_n32_k128", abt<32, 128, true>},
     {"ab_mm_n64_k64", ab<64, 64, false>},
     {"ab_acc_n64_k64", ab<64, 64, true>},
     {"ab_mm_n32_k64", ab<32, 64, false>},

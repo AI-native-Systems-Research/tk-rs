@@ -4,7 +4,8 @@
 //! live form, and dumps every accumulator word per thread; the harness compares the two outputs
 //! byte for byte. The operands carry the edges a bf16 product reaches (±0, subnormals, ±inf, NaNs,
 //! values whose products overflow f32), the accumulators f32's (±0, ±inf, NaNs, subnormals). The
-//! n256 cases check the module's N-split (two m64n128k16 per K chunk) against TK's one m64n256k16.
+//! n256 cases check the module's N-split (two m64n128k16 per K chunk) against TK's one m64n256k16;
+//! the n32 `abt` cases are the bf16 B8's normal box (`executor`'s `Template::GemvBf16`).
 //! The case list (order and names) is `wgmma_bf16.cu`'s `CASES_`.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -261,6 +262,9 @@ const CASES: &[Case] = &[
     case!("abt_mm_n64_k256", abt, prepare_abt, 64, 256, 4, false),
     case!("abt_mm_n256_k64", abt, prepare_abt, 256, 64, 16, false),
     case!("abt_acc_n256_k64", abt, prepare_abt, 256, 64, 16, true),
+    // The bf16 B8's box (#83 3.3): m64n32k16, its 128-column K step accumulated.
+    case!("abt_mm_n32_k64", abt, prepare_abt, 32, 64, 2, false),
+    case!("abt_acc_n32_k128", abt, prepare_abt, 32, 128, 2, true),
     case!("ab_mm_n64_k64", ab, prepare_ab, 64, 64, 4, false),
     case!("ab_acc_n64_k64", ab, prepare_ab, 64, 64, 4, true),
     case!("ab_mm_n32_k64", ab, prepare_ab, 32, 64, 2, false),
