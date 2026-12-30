@@ -238,17 +238,15 @@ impl WarpSpecFacts {
     }
 }
 
-/// The executor's split on the H100: TK's interpreter shape (`prototype/interpreter/`), one
-/// producer warpgroup and two consumer warpgroups, inside the CTA's launch allocation
-/// (`4 · 32 · 48 + 8 · 32 · 224 ≤ 384 · 168`). The producers take 48, past the lcf GEMMs' 40: the
-/// folded expert down's issue (a pick's expert and its act row's offsets beside the ring's) spills
-/// at 40. The consumers take 224, which their epilogues fit unspilled (`build.rs`'s gate).
+/// The executor's split on the H100: TK's interpreter shape (`prototype/interpreter/`) — one
+/// producer warpgroup at 40 registers, two consumer warpgroups at 232, the lcf GEMMs' split: the
+/// CTA's whole launch allocation (`4 · 32 · 40 + 8 · 32 · 232 = 384 · 168`).
 pub const H100_WARP_SPEC: WarpSpecFacts = WarpSpecFacts::new(
     [
-        RoleFacts { warps: 4, regs: 48 },
+        RoleFacts { warps: 4, regs: 40 },
         RoleFacts {
             warps: 8,
-            regs: 224,
+            regs: 232,
         },
     ],
     &H100_SXM,
@@ -520,8 +518,8 @@ mod tests {
         assert_eq!(spec.launch_regs(&H100_SXM), 168);
         assert_eq!(spec.first_warp(WarpRole::Producer), 0);
         assert_eq!(spec.first_warp(WarpRole::Consumer), 4);
-        assert_eq!(spec.role(WarpRole::Producer).regs, 48);
-        assert_eq!(spec.role(WarpRole::Consumer).regs, 224);
+        assert_eq!(spec.role(WarpRole::Producer).regs, 40);
+        assert_eq!(spec.role(WarpRole::Consumer).regs, 232);
     }
 
     #[test]

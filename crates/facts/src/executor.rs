@@ -80,9 +80,14 @@ pub const FETCH_WARPS: u32 = 1;
 /// reads its ops (its template's producer and consumer warps).
 pub const OP_READERS: u32 = LANE_FOOTPRINT.producer_warps + LANE_FOOTPRINT.consumer_warps;
 
-/// The executor's dynamic shared memory: the alignment room, each lane's ring, then each lane's
-/// two instruction buffers.
-pub const SMEM: u32 = SMEM_ALIGN + LANES * (LANE_FOOTPRINT.smem + 2 * CHUNK_BYTES);
+/// One lane's shared memory in the executor's: its ring and exchange ([`LANE_FOOTPRINT`]), then
+/// its two instruction buffers, to the next lane's 1024-aligned ring. A lane's buffers are a
+/// constant past its ring, so its producer derives them from the ring's address and holds no
+/// register for them.
+pub const LANE_STRIDE: u32 = (LANE_FOOTPRINT.smem + 2 * CHUNK_BYTES).next_multiple_of(SMEM_ALIGN);
+
+/// The executor's dynamic shared memory: the alignment room, then each lane's [`LANE_STRIDE`].
+pub const SMEM: u32 = SMEM_ALIGN + LANES * LANE_STRIDE;
 
 const _: () = assert!(
     SMEM <= H100_SXM.smem_per_block,
@@ -447,7 +452,8 @@ mod tests {
     fn two_lanes_fit_with_their_instruction_buffers() {
         assert_eq!(LANES, 2);
         assert_eq!(THREADS, 384);
-        assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
+        assert_eq!(LANE_STRIDE, 98_304 + 8192 + 1024);
+        assert_eq!(SMEM, 1024 + 2 * LANE_STRIDE);
         assert_eq!(core::mem::size_of::<Op>(), 32);
         assert_eq!(core::mem::size_of::<GemvTcArgs>(), 224);
     }

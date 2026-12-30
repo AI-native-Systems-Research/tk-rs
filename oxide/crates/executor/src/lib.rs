@@ -59,8 +59,8 @@ use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
 use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
     ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_TC_ACT,
-    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES,
-    MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
+    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANE_STRIDE,
+    LANES, MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
     STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
@@ -191,7 +191,6 @@ struct Lane {
     ring_bars: u32,
     op_bars: u32,
     ring: u32,
-    ops: u32,
     /// The generic address of the ring's base (the K tail's zeroing writes through it).
     ring_ptr: *mut u8,
     stalled: u32,
@@ -199,6 +198,12 @@ struct Lane {
 }
 
 impl Lane {
+    /// The lane's instruction buffers, past its ring and exchange (`executor::LANE_STRIDE`).
+    #[inline(always)]
+    fn ops(&self) -> u32 {
+        self.ring + LANE_FOOTPRINT.smem
+    }
+
     /// The consumer warps' exchange, past the ring (`template::EXCHANGE_BYTES`).
     #[inline(always)]
     fn exchange(&self) -> u32 {
@@ -1002,21 +1007,32 @@ unsafe fn fetch(l: &Lane, ops: *const u32, (first, count): (u32, u32)) {
                 let arrived = OpRing::arrived(l.op_bars, s);
                 tma::expect_bytes(arrived, bytes);
                 let src = ops.add(((first + c * CHUNK) * OP_WORDS as u32) as usize);
-                tma::load_async_bytes(OpRing::a(l.ops, s).0, src, bytes, arrived);
+                tma::load_async_bytes(OpRing::a(l.ops(), s).0, src, bytes, arrived);
             }
         }
     }
 }
 
 /// One role of a lane playing its program: every op in order, the ones naming another role
-/// skipped, each play dispatched to its template's side for `ROLE`.
+/// skipped, each play dispatched to its template's side for `ROLE`. `program` is the lane's
+/// `(first op, ops)` in the lanes table. The producer reads its op count afresh at each op, and
+/// its instruction buffers are a constant past its ring (`Lane::ops`): neither holds one of its 40
+/// registers across a play, which the folded expert down's issue takes.
 #[inline(always)]
 unsafe fn play<const NEAR: bool, const ROLE: u32>(
     l: &Lane,
     steps: *const GemvTcArgs,
     counters: *mut u32,
-    (_, count): (u32, u32),
+    program: *const u32,
 ) {
+    let held = unsafe { *program.add(1) };
+    let count = || {
+        if ROLE == PRODUCER {
+            unsafe { program.add(1).read_volatile() }
+        } else {
+            held
+        }
+    };
     // The role's elected thread and its named barrier's threads.
     let elected = if ROLE == PRODUCER {
         laneid() == 0
@@ -1032,14 +1048,15 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
         }
     };
     let mut issued = 0u32;
-    for i in 0..count {
+    let mut i = 0;
+    while i < count() {
         let (c, k) = (i / CHUNK, i % CHUNK);
         let s = OpRing::stage(c);
         unsafe {
             if k == 0 {
                 sync::wait(OpRing::arrived(l.op_bars, s), OpRing::phase(c));
             }
-            let at = OpRing::a(l.ops, s).0 + k * OP_WORDS as u32 * 4;
+            let at = OpRing::a(l.ops(), s).0 + k * OP_WORDS as u32 * 4;
             let word = |w: u32| i32::lds(at + 4 * w) as u32;
             let (code, role, a, b) = (word(0), word(1), word(2), word(3));
             if code == OpCode::Play as u32 {
@@ -1138,13 +1155,14 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                     }
                 }
             }
-            if k == CHUNK - 1 || i == count - 1 {
+            if k == CHUNK - 1 || i + 1 == count() {
                 warp::sync_mask(u32::MAX);
                 if laneid() == 0 {
                     sync::arrive::<1>(OpRing::done(l.op_bars, s));
                 }
             }
         }
+        i += 1;
     }
     // The near-miss's producer stops issuing at a hang: its loads in flight land before the CTA
     // exits (one a stage, each the latest of its stage).
@@ -1215,9 +1233,8 @@ unsafe fn run<const NEAR: bool>(
         lane,
         ring_bars: bars + 8 * LANE_SEMAPHORES as u32 * lane,
         op_bars: bars + 8 * (LANE_SEMAPHORES as u32 * lane + LaneRing::SEMAPHORES as u32),
-        ring: base + LANE_FOOTPRINT.smem * lane,
-        ops: base + LANE_FOOTPRINT.smem * LANES + 2 * CHUNK_BYTES * lane,
-        ring_ptr: unsafe { smem.add((LANE_FOOTPRINT.smem * lane) as usize) },
+        ring: base + LANE_STRIDE * lane,
+        ring_ptr: unsafe { smem.add((LANE_STRIDE * lane) as usize) },
         stalled,
         epoch,
     };
@@ -1229,10 +1246,8 @@ unsafe fn run<const NEAR: bool>(
     } else {
         (w - PRODUCER_WARPS) / Warpgroup::GROUP_WARPS
     };
-    let program = unsafe {
-        let slot = lane_slot(sm, lane);
-        (*lanes.add(2 * slot), *lanes.add(2 * slot + 1))
-    };
+    let slot = unsafe { lanes.add(2 * lane_slot(sm, lane)) };
+    let program = unsafe { (*slot, *slot.add(1)) };
     unsafe {
         if tid == 0 {
             for lane in 0..LANES {
@@ -1252,13 +1267,13 @@ unsafe fn run<const NEAR: bool>(
         if w < PRODUCER_WARPS {
             Warpgroup::decrease_registers::<PRODUCER_REGS>();
             if w < LANES {
-                play::<NEAR, PRODUCER>(&lane_of(lane), steps, counters, program);
+                play::<NEAR, PRODUCER>(&lane_of(lane), steps, counters, slot);
             } else if w < 2 * LANES {
                 fetch(&lane_of(lane), ops, program);
             }
         } else {
             Warpgroup::increase_registers::<CONSUMER_REGS>();
-            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
+            play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, slot);
         }
         thread::sync_threads();
         // The first consumer thread bumps the epoch: it holds `epochs` across the play at the
