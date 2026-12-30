@@ -24,8 +24,9 @@
 use crate::counter::Target;
 use crate::machine::{BarrierClass, H100_SXM, H100_WARP_SPEC, WarpRole};
 use crate::template::{
-    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, Footprint, GATE_UP_BOX_COLS,
-    GATE_UP_FOOTPRINT, GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, SMEM_ALIGN,
+    ACT_QUANT, ACT_QUANT_LANES, B8, B8_BF16, B8_BF16_LANES, B8_BF16_WIDE, B8_BF16_WIDE_LANES,
+    B8_LANES, B8_WIDE, B8_WIDE_LANES, Footprint, GATE_UP_BOX_COLS, GATE_UP_FOOTPRINT,
+    GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, SMEM_ALIGN,
 };
 use crate::tma::TileBox;
 
@@ -33,7 +34,11 @@ use crate::tma::TileBox;
 pub const LANES: u32 = B8_LANES.get();
 
 const _: () = assert!(
-    B8_WIDE_LANES.get() == LANES && GATE_UP_LANES.get() == LANES && ACT_QUANT_LANES.get() == LANES,
+    B8_WIDE_LANES.get() == LANES
+        && GATE_UP_LANES.get() == LANES
+        && ACT_QUANT_LANES.get() == LANES
+        && B8_BF16_LANES.get() == LANES
+        && B8_BF16_WIDE_LANES.get() == LANES,
     "every template runs the executor's lanes"
 );
 
@@ -68,6 +73,8 @@ pub const LANE_FOOTPRINT: Footprint = GATE_UP_FOOTPRINT;
 const _: () = assert!(
     B8.footprint().smem <= LANE_FOOTPRINT.smem
         && B8_WIDE.footprint().smem <= LANE_FOOTPRINT.smem
+        && B8_BF16.footprint().smem <= LANE_FOOTPRINT.smem
+        && B8_BF16_WIDE.footprint().smem <= LANE_FOOTPRINT.smem
         && ACT_QUANT.footprint().smem <= LANE_FOOTPRINT.smem,
     "every template's lane fits the executor's"
 );
@@ -220,6 +227,14 @@ pub enum TemplateId {
     GemvTcNarrow = 7,
     /// [`Self::GateUpTc`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
     GateUpTcNarrow = 8,
+    /// The bf16 GEMV (`template::B8_BF16`, #83 3.3): [`Self::GemvTc`]'s K loop over bf16 boxes
+    /// and bf16 WGMMAs, its epilogue unscaled (no weight or activation scales), its stores masked
+    /// to the member's `n` rows (a last tile's rows past them are TMA's zero fill).
+    GemvBf16 = 9,
+    /// [`Self::GemvBf16`] whose epilogue takes only the first `template::NARROW_ROWS` rows.
+    GemvBf16Narrow = 10,
+    /// [`Self::GemvBf16`] over `template::B8_BF16_WIDE`'s box.
+    GemvBf16Wide = 11,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
@@ -229,7 +244,11 @@ pub const STEP_BYTES: usize = 192;
 /// semaphores' phases), so every ring template takes them.
 pub const RING_STAGES: u32 = B8.stages;
 
-const _: () = assert!(B8_WIDE.stages == RING_STAGES);
+const _: () = assert!(
+    B8_WIDE.stages == RING_STAGES
+        && B8_BF16.stages == RING_STAGES
+        && B8_BF16_WIDE.stages == RING_STAGES
+);
 
 /// The gate/up pair's act codes (`step::GatedOp::code`, which the runtime holds to them): SwiGLU's
 /// `silu(gate) · up` and GeGLU's `gelu_tanh(gate) · up`.
@@ -299,8 +318,9 @@ const _: () = {
 pub const GEMV_TC_MEMBERS: usize = 3;
 
 /// One GEMV or gate/up pair step's operands, as the executor reads them: the activation rows'
-/// tensor map (`[m, k]` e4m3) and per-row scales, and per member its weight's map, its weight
-/// scales, its output and residual (`[m, n]` bf16; its output with `add` 0) and its rows; the
+/// tensor map (`[m, k]` of the template's element) and per-row scales, and per member its
+/// weight's map, its weight scales, its output and residual (`[m, n]` bf16; its output with `add`
+/// 0) and its rows; the
 /// first tile of members 1 and 2 of a block (the block's tiles for an absent one), the tiles a
 /// block of the box's activation rows takes (`blocks`, block-major: tile `t` is block
 /// `t / block_tiles`), the K steps and the K tail (`[tail_from, tail_to)` of the last step's
@@ -308,8 +328,11 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// (`step::GatedOp::code`). A pair's member 0 is its gate, member 1 its up, its output member 0's;
 /// its `amax` is its act's partial row maxima ([`amax_parts`] a row, `m` rows). A
 /// [`TemplateId::GemvQuantTc`] loads its pair's with its play's first stage: `parts` of them, and
-/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four. Every address a device address; every map
-/// 64-aligned global memory the runtime encoded at load.
+/// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four.
+/// An unscaled (bf16) GEMV has no `a_scale` (0), and its `w_scale` is each member's own `[n, k]`
+/// bf16 weight, which only the near-miss reads (its probe: a tile's first row's first element).
+/// Every address a device address; every map 64-aligned global memory the runtime encoded at
+/// load.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcArgs {
@@ -339,10 +362,11 @@ pub struct GemvTcArgs {
 
 impl GemvTcArgs {
     /// The K steps and the K tail of a `k`-wide row at `shape`'s K step (`gemv_fp8_tc.cu`'s
-    /// `b8_tail` at B8's): the last step's `[from, to)` past `k`, `to` its whole 128-byte atoms.
+    /// `b8_tail` at B8's): the last step's `[from, to)` past `k`, `to` its whole 128-byte atoms
+    /// (an atom's elements are `shape`'s: 128 e4m3, 64 bf16).
     pub const fn k_shape(shape: &GemvTcShape, k: u32) -> (u32, u32, u32) {
         let rem = k - (k - 1) / shape.k_step * shape.k_step;
-        let atom = GEMV_TC_WEIGHT.swizzle_bytes / GEMV_TC_WEIGHT.elem_bytes;
+        let atom = GEMV_SWIZZLE_BYTES / shape.elem.bytes();
         (shape.k_steps(k), rem, rem.div_ceil(atom) * atom)
     }
 }
@@ -371,38 +395,48 @@ const _: () = assert!(
     "every template's operands are one record size"
 );
 
+/// The swizzle span of every tensor-core GEMV box: 128 bytes, TK's widest.
+pub const GEMV_SWIZZLE_BYTES: u32 = 128;
+
+/// `shape`'s weight box: `rows × k_step` of its element, 128-byte swizzled. The one rule every
+/// GEMV weight box below is, so the runtime's map and the executor's tile are one shape.
+pub const fn weight_box(shape: &GemvTcShape) -> TileBox {
+    TileBox {
+        elem_bytes: shape.elem.bytes(),
+        rows: shape.rows,
+        cols: shape.k_step,
+        swizzle_bytes: GEMV_SWIZZLE_BYTES,
+    }
+}
+
+/// `shape`'s activation box: `act_rows × k_step` of its element, 128-byte swizzled.
+pub const fn act_box(shape: &GemvTcShape) -> TileBox {
+    TileBox {
+        rows: shape.act_rows,
+        ..weight_box(shape)
+    }
+}
+
 /// B8's weight box (`st_fp8e4m3<64, 256>`, 128-byte swizzle): what the runtime encodes a weight's
 /// map by and the executor's weight tile is (`oxide/crates/executor` holds its type to it).
-pub const GEMV_TC_WEIGHT: TileBox = TileBox {
-    elem_bytes: 1,
-    rows: B8.rows,
-    cols: B8.k_step,
-    swizzle_bytes: 128,
-};
+pub const GEMV_TC_WEIGHT: TileBox = weight_box(&B8);
 
 /// B8's activation box (`st_fp8e4m3<32, 256>`, 128-byte swizzle).
-pub const GEMV_TC_ACT: TileBox = TileBox {
-    elem_bytes: 1,
-    rows: B8.act_rows,
-    cols: B8.k_step,
-    swizzle_bytes: 128,
-};
+pub const GEMV_TC_ACT: TileBox = act_box(&B8);
 
 /// [`B8_WIDE`]'s weight box (`st_fp8e4m3<64, 128>`).
-pub const GEMV_TC_WIDE_WEIGHT: TileBox = TileBox {
-    elem_bytes: 1,
-    rows: B8_WIDE.rows,
-    cols: B8_WIDE.k_step,
-    swizzle_bytes: 128,
-};
+pub const GEMV_TC_WIDE_WEIGHT: TileBox = weight_box(&B8_WIDE);
 
 /// [`B8_WIDE`]'s activation box (`st_fp8e4m3<64, 128>`).
-pub const GEMV_TC_WIDE_ACT: TileBox = TileBox {
-    elem_bytes: 1,
-    rows: B8_WIDE.act_rows,
-    cols: B8_WIDE.k_step,
-    swizzle_bytes: 128,
-};
+pub const GEMV_TC_WIDE_ACT: TileBox = act_box(&B8_WIDE);
+
+/// [`B8_BF16`]'s weight box (`st_bf<64, 128>`) and activation box (`st_bf<32, 128>`).
+pub const GEMV_BF16_WEIGHT: TileBox = weight_box(&B8_BF16);
+pub const GEMV_BF16_ACT: TileBox = act_box(&B8_BF16);
+
+/// [`B8_BF16_WIDE`]'s weight box (`st_bf<64, 64>`) and activation box (`st_bf<64, 64>`).
+pub const GEMV_BF16_WIDE_WEIGHT: TileBox = weight_box(&B8_BF16_WIDE);
+pub const GEMV_BF16_WIDE_ACT: TileBox = act_box(&B8_BF16_WIDE);
 
 /// The gate/up pair's weight box over either activation box (`st_fp8e4m3<32, 128>`): one half of
 /// one 128-byte atom of its weight tile.
@@ -410,7 +444,24 @@ pub const GATE_UP_WEIGHT: TileBox = TileBox {
     elem_bytes: 1,
     rows: GATE_UP_ROWS,
     cols: GATE_UP_BOX_COLS,
-    swizzle_bytes: 128,
+    swizzle_bytes: GEMV_SWIZZLE_BYTES,
+};
+
+const _: () = {
+    let (w, a) = (GEMV_BF16_WEIGHT, GEMV_BF16_ACT);
+    let (ww, wa) = (GEMV_BF16_WIDE_WEIGHT, GEMV_BF16_WIDE_ACT);
+    assert!(
+        w.bytes() == GEMV_TC_WEIGHT.bytes()
+            && a.bytes() == GEMV_TC_ACT.bytes()
+            && ww.bytes() == GEMV_TC_WIDE_WEIGHT.bytes()
+            && wa.bytes() == GEMV_TC_WIDE_ACT.bytes(),
+        "each bf16 box is its fp8 twin's bytes"
+    );
+    assert!(
+        w.cols * w.elem_bytes == 2 * GEMV_SWIZZLE_BYTES
+            && ww.cols * ww.elem_bytes == GEMV_SWIZZLE_BYTES,
+        "a bf16 K step is whole 128-byte atoms"
+    );
 };
 
 #[cfg(test)]
@@ -447,6 +498,41 @@ mod tests {
         assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 5120), (40, 128, 128));
         assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 2112), (17, 64, 128));
         assert_eq!(GemvTcArgs::k_shape(&B8_WIDE, 704), (6, 64, 128));
+        // bf16: a 128-byte atom is 64 elements, so a `k` that is a multiple of 8 but not of 64
+        // has a tail; the bf16 GEMV's `k` is any multiple of 8 (`step::GEMV_BF16_MULTIPLE`).
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16, 5120), (40, 128, 128));
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16, 2816), (22, 128, 128));
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16, 2112), (17, 64, 64));
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16, 520), (5, 8, 64));
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16_WIDE, 4096), (64, 64, 64));
+        assert_eq!(GemvTcArgs::k_shape(&B8_BF16_WIDE, 520), (9, 8, 64));
+    }
+
+    #[test]
+    fn the_bf16_boxes_are_their_shapes_in_two_byte_elements() {
+        assert_eq!(
+            (
+                GEMV_BF16_WEIGHT.elem_bytes,
+                GEMV_BF16_WEIGHT.rows,
+                GEMV_BF16_WEIGHT.cols
+            ),
+            (2, 64, 128)
+        );
+        assert_eq!((GEMV_BF16_ACT.rows, GEMV_BF16_ACT.cols), (32, 128));
+        assert_eq!(
+            (GEMV_BF16_WIDE_WEIGHT.rows, GEMV_BF16_WIDE_WEIGHT.cols),
+            (64, 64)
+        );
+        assert_eq!((GEMV_BF16_WIDE_ACT.rows, GEMV_BF16_WIDE_ACT.cols), (64, 64));
+        assert_eq!(
+            GEMV_TC_WEIGHT,
+            TileBox {
+                elem_bytes: 1,
+                rows: 64,
+                cols: 256,
+                swizzle_bytes: 128
+            }
+        );
     }
 
     #[test]

@@ -305,11 +305,7 @@ fn step_record(s: &CudaStep) -> Value {
         ),
         CudaStep::Gemm(g) => ("gemm_bf16_abt", gemm(g), Value::Null),
         CudaStep::GemmNarrow(g) => ("gemm_narrow_bf16_abt", gemm(g), Value::Null),
-        CudaStep::Gemv(g) => (
-            "gemv_bf16 (unsplit, split or residual by its arguments)",
-            gemm(&g.gemm),
-            splits(g.split),
-        ),
+        CudaStep::Gemv(g) => ("the megakernel's bf16 B8 (unsplit)", gemm(g), Value::Null),
         CudaStep::GemmCol64(g) => ("gemm_col64_bf16_abt", gemm(g), Value::Null),
         CudaStep::GemmFp8(g) => ("gemm_fp8_abt (128-col tiles)", gemm(g), Value::Null),
         CudaStep::GemmCol64Fp8(g) => ("gemm_fp8_abt (64-col tiles)", gemm(g), Value::Null),
@@ -325,16 +321,17 @@ fn step_record(s: &CudaStep) -> Value {
         CudaStep::GemmNarrowGroup(g) => ("gemm_narrow_group_bf16_abt", group(g), Value::Null),
         CudaStep::GemmGroupFp8(g) => ("gemm_group_fp8_abt", group(g), Value::Null),
         CudaStep::GemmNarrowGroupFp8(g) => ("gemm_narrow_group_fp8_abt", group(g), Value::Null),
-        CudaStep::GemvGroup(g) | CudaStep::GemvGroupFp8(g) => {
+        CudaStep::GemvGroup(g) => (
+            "the megakernel's bf16 B8 (per member, unsplit)",
+            group(g),
+            Value::Null,
+        ),
+        CudaStep::GemvGroupFp8(g) => {
             let member_splits: Vec<Value> = (g.splits().iter())
                 .map(|m| m.map_or(Value::Null, |m| json!(m.splits)))
                 .collect();
-            let kernel = match s {
-                CudaStep::GemvGroup(_) => "gemv_group_bf16_abt",
-                _ => "gemv_group_fp8_abt",
-            };
             (
-                kernel,
+                "gemv_group_fp8_abt",
                 group(&g.group),
                 json!({"gemv_splits": member_splits}),
             )
