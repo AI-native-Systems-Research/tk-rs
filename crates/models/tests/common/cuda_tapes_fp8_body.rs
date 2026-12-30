@@ -670,3 +670,34 @@ fn every_program_is_synced_and_every_counter_reaches_its_target() {
         }
     }
 }
+
+/// Preloads on the emitted programs: every preload is of a template whose weight preloads (the
+/// expert forms', `TileOps::preloads`), and a segment takes one exactly when such a step of it
+/// waits: the MoE models' routed downs, none of the dense steps.
+#[test]
+fn only_a_waiting_expert_play_preloads() {
+    use scratchy_target_cuda::program::SyncOp;
+    for tape in CUDA_TAPES {
+        let m = tape.bucket_m;
+        for mega in tape.mega {
+            let mut preloads = 0;
+            for (stream, lanes) in mega.streams.iter().zip(mega.lanes) {
+                for op in lanes.iter().flat_map(|ops| ops.iter()) {
+                    let SyncOp::Preload { entry, .. } = *op else {
+                        continue;
+                    };
+                    let e = stream[entry as usize];
+                    let s = (mega.steps.iter()).find(|s| s.step == e.step).unwrap();
+                    assert!(
+                        s.template.tile_ops().preloads,
+                        "m={m}: step {} preloads",
+                        s.step
+                    );
+                    preloads += 1;
+                }
+            }
+            let waits = (mega.steps.iter()).any(|s| s.template.tile_ops().preloads && !s.waits.is_empty());
+            assert_eq!(preloads > 0, waits, "m={m}: segment at step {}", mega.steps[0].step);
+        }
+    }
+}

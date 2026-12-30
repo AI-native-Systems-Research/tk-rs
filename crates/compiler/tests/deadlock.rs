@@ -4,9 +4,13 @@
 //! GPU.
 
 use scratchy_target_cuda::counter::Target;
+use scratchy_target_cuda::executor::RING_STAGES;
 use scratchy_target_cuda::machine::{BarrierClass, WarpRole};
 use scratchy_target_cuda::program::{DeviceOp, SyncOp, Template, TileOps};
-use scratchy_target_cuda::step::{CudaStep, GemmBf16};
+use scratchy_target_cuda::step::{
+    CudaStep, ExpertGateUpActBf16, ExpertGateUpTcFp8, ExpertGemvBf16, ExpertProjection, GatedOp,
+    GemmBf16, MoeWeight, PairRows,
+};
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda::template::B8;
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
@@ -41,6 +45,45 @@ fn mega(steps: &[CudaStep]) -> BuiltMega {
 /// gate → down: every down tile waits on every gate tile, on every SM.
 fn chain() -> BuiltMega {
     mega(&[gemv(0, 1, 17_408, 5120), gemv(1, 2, 5120, 17_408)])
+}
+
+/// The routed experts' projection `proj` of the 35B's MoE (8 picks of 1 row, hidden 2048, inter
+/// 512): the gate and up over the token row in slot 0, into slot 1; the down over the pair's bf16
+/// act in slot 1, into slot 3; the picks in slot 4.
+fn expert(proj: ExpertProjection) -> ExpertGemvBf16 {
+    let (a, rows, c) = match proj {
+        ExpertProjection::Down => (1, PairRows::Pair, 3),
+        ExpertProjection::Gate | ExpertProjection::Up => (0, PairRows::Token, 1),
+    };
+    ExpertGemvBf16 {
+        a: ArenaOffset(a * SLOT),
+        rows,
+        bundle: WeightIx(0),
+        weight: MoeWeight::Fp8Own,
+        proj,
+        topk_idx: ArenaOffset(4 * SLOT),
+        c: ArenaOffset(c * SLOT),
+        m: 1,
+        top_k: 8,
+        experts: 256,
+        hidden: 2048,
+        inter: 512,
+    }
+}
+
+/// The experts' gate/up → down, its act quantization folded in: every down tile waits on every
+/// gate/up tile, on every SM; the down preloads.
+fn experts() -> BuiltMega {
+    let pair = CudaStep::ExpertGateUpTcFp8(ExpertGateUpTcFp8 {
+        fold: ExpertGateUpActBf16 {
+            gate: expert(ExpertProjection::Gate),
+            up: expert(ExpertProjection::Up),
+            out: ArenaOffset(SLOT),
+            act: GatedOp::Silu,
+        },
+    });
+    let down = CudaStep::ExpertGemvQuantTcFp8(expert(ExpertProjection::Down));
+    mega(&[pair, down])
 }
 
 fn under(m: &BuiltMega, lanes: &[Vec<Vec<SyncOp>>]) -> Result<(), Deadlock> {
@@ -173,6 +216,7 @@ fn holds_the_tile(_: Template) -> TileOps {
     TileOps {
         per_stage: &[DeviceOp::TmaLoad],
         per_tile: &[DeviceOp::Wgmma, DeviceOp::Epilogue, DeviceOp::Store],
+        preloads: false,
     }
 }
 
@@ -264,5 +308,31 @@ fn property_5_a_counter_past_its_compares_lead_is_refused() {
         got.unwrap_err()
             .to_string()
             .starts_with("property 5 (counter wrap)")
+    );
+}
+
+#[test]
+fn a_preload_past_its_ring_is_refused_and_the_inserters_pass() {
+    // The experts' preloads (each down tile's 2 weight boxes before the wait) pass.
+    let m = experts();
+    let first = (m.lanes.iter().enumerate())
+        .flat_map(|(sm, l)| l.iter().enumerate().map(move |(lane, ops)| (sm, lane, ops)))
+        .find(|(_, _, ops)| ops.iter().any(|op| matches!(op, SyncOp::Preload { .. })));
+    let Some((sm, lane, _)) = first else {
+        panic!("the experts' down preloads")
+    };
+    assert_eq!(under(&m, &m.lanes), Ok(()));
+    // Near-miss: weight boxes past the ring, into the stage the play's first load still holds.
+    let mut lanes = m.lanes.clone();
+    for op in lanes[sm][lane].iter_mut() {
+        if let SyncOp::Preload { loads, .. } = op {
+            *loads = RING_STAGES + 1;
+        }
+    }
+    let got = under(&m, &lanes);
+    assert!(
+        matches!(got, Err(Deadlock::PhaseAliasing { sm: s, lane: l, .. })
+            if (s, l) == (sm as u32, lane as u32)),
+        "{got:?}"
     );
 }

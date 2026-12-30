@@ -136,6 +136,7 @@ pub enum OpCode {
     Play = 3,
     DrainStores = 4,
     Arrive = 5,
+    Preload = 6,
 }
 
 /// One op of a lane's program: its [`OpCode`], the role that runs it (a play's both roles), then
@@ -161,9 +162,31 @@ impl Op {
     }
 
     /// The lane plays tiles `first .. first + count` of the segment's step `step`, its ring's
-    /// first load of them its `ring_base`-th.
-    pub const fn play(step: u32, first: u32, count: u32, ring_base: u32) -> Self {
-        Self::of(OpCode::Play, 0, step, first, count, ring_base)
+    /// first load of them its `ring_base`-th, the weight boxes of the first `preloaded` of those
+    /// loads already issued ([`Self::preload`]).
+    pub const fn play(step: u32, first: u32, count: u32, ring_base: u32, preloaded: u32) -> Self {
+        let mut op = Self::of(OpCode::Play, 0, step, first, count, ring_base);
+        op.0[6] = preloaded;
+        op
+    }
+
+    /// The lane's `role` issues the weight boxes of the first `loads` loads of tiles `first ..` of
+    /// the segment's step `step`, its ring's `ring_base`-th on: the next play's, before its waits.
+    pub const fn preload(
+        role: WarpRole,
+        step: u32,
+        first: u32,
+        loads: u32,
+        ring_base: u32,
+    ) -> Self {
+        Self::of(
+            OpCode::Preload,
+            role.index() as u32,
+            step,
+            first,
+            loads,
+            ring_base,
+        )
     }
 
     /// The lane's `role` drains its TMA stores.
@@ -185,24 +208,29 @@ impl Op {
         self.0[1]
     }
 
-    /// A wait's or an arrive's counter; a play's step.
+    /// A wait's or an arrive's counter; a play's or a preload's step.
     pub const fn a(&self) -> u32 {
         self.0[2]
     }
 
-    /// A wait's arrivals a launch; an arrive's count; a play's first tile.
+    /// A wait's arrivals a launch; an arrive's count; a play's or a preload's first tile.
     pub const fn b(&self) -> u32 {
         self.0[3]
     }
 
-    /// A play's tile count.
+    /// A play's tile count; a preload's loads.
     pub const fn c(&self) -> u32 {
         self.0[4]
     }
 
-    /// A play's ring base.
+    /// A play's or a preload's ring base.
     pub const fn d(&self) -> u32 {
         self.0[5]
+    }
+
+    /// A play's loads its preload issued the weight boxes of.
+    pub const fn e(&self) -> u32 {
+        self.0[6]
     }
 }
 

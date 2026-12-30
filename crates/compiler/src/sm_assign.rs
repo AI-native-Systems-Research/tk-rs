@@ -87,6 +87,9 @@ pub enum ProgramError {
     /// An expert form whose projection's rows are not whole tiles (`program::expert_tiles_whole`):
     /// its last tile of an expert would read the next expert's rows.
     ExpertTiles { step: u32 },
+    /// An expert form whose picks (`CudaStep::routing`) an earlier step of its segment writes: its
+    /// preload (`TileOps::preloads`) reads them before its waits.
+    PreloadRouted { step: u32 },
 }
 
 impl std::fmt::Display for ProgramError {
@@ -119,6 +122,11 @@ impl std::fmt::Display for ProgramError {
             Self::ExpertTiles { step } => write!(
                 f,
                 "expert step {step}'s rows are not whole tiles of its template"
+            ),
+            Self::PreloadRouted { step } => write!(
+                f,
+                "expert step {step}'s picks are written in its segment, which its preload reads \
+                 before its waits"
             ),
         }
     }
@@ -220,6 +228,11 @@ fn mega(
             return Err(ProgramError::ExpertTiles { step });
         }
         let (reads, writes) = spans(&steps[i]);
+        if let Some(picks) = steps[i].routing()
+            && (touched.iter()).any(|(_, w)| w.iter().any(|w| overlap(*w, picks)))
+        {
+            return Err(ProgramError::PreloadRouted { step });
+        }
         // Every earlier step of the segment this one must follow on every SM: one whose write it
         // reads (read after write), or whose reads or writes its own write overlaps (write after
         // read, write after write: an SM must not overwrite a value another SM still reads).
@@ -315,9 +328,10 @@ pub fn playable(mega: &BuiltMega) -> Result<(), ProgramError> {
             SyncOp::Wait { counter, class, .. } | SyncOp::Arrive { counter, class, .. } => {
                 (counter, class)
             }
-            SyncOp::FenceProxyAsync { .. } | SyncOp::Play { .. } | SyncOp::DrainStores { .. } => {
-                continue;
-            }
+            SyncOp::FenceProxyAsync { .. }
+            | SyncOp::Preload { .. }
+            | SyncOp::Play { .. }
+            | SyncOp::DrainStores { .. } => continue,
         };
         if !plays(class) {
             return Err(ProgramError::Unplayable { counter, class });

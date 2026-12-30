@@ -515,6 +515,34 @@ fn an_expert_form_whose_rows_are_not_whole_tiles_is_refused() {
 }
 
 #[test]
+fn an_expert_form_whose_picks_its_segment_writes_is_refused() {
+    // Its preload reads the picks before its waits. The match is the experts' MLP above, its
+    // picks written before the segment. Near-misses: a ported step before it writing the picks,
+    // and one writing their last word; beside them, one writing just past them.
+    let [pair, ..] = expert_mlp(2048, 512);
+    let picks = ArenaOffset(4 * MLP_SLOT);
+    let writer = |c: u64| {
+        CudaStep::GemvTcFp8(GemmBf16 {
+            a: ArenaOffset(6 * MLP_SLOT),
+            b: WeightIx(1),
+            c: ArenaOffset(c),
+            m: 1,
+            n: 64,
+            k: 2048,
+            residual: None,
+        })
+    };
+    for c in [picks.0, picks.0 + 8 * 4 - 2] {
+        assert_eq!(
+            program(&[writer(c), pair], &[0, 1]),
+            Err(ProgramError::PreloadRouted { step: 1 }),
+            "{c:#x}"
+        );
+    }
+    assert!(program(&[writer(picks.0 + 8 * 4), pair], &[0, 1]).is_ok());
+}
+
+#[test]
 fn an_experts_act_quantization_takes_its_pairs_row_maxima_from_its_segment() {
     // The match is the experts' MLP above. Near-misses: the quantization of the token's rows (one
     // row, not the picks'); a dense pair's act at the experts' act's offset.

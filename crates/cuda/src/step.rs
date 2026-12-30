@@ -2360,6 +2360,19 @@ impl CudaStep {
         }
     }
 
+    /// The picks a tensor-core expert form reads (`topk_idx`, `m · top_k` i32): which expert's
+    /// weight each tile streams. `None` for every other step.
+    pub const fn routing(&self) -> Option<ArenaSpan> {
+        match *self {
+            Self::ExpertGemvTcFp8(g)
+            | Self::ExpertGemvQuantTcFp8(g)
+            | Self::ExpertGateUpTcFp8(ExpertGateUpTcFp8 {
+                fold: ExpertGateUpActBf16 { gate: g, .. },
+            }) => Some(span(g.topk_idx, u32_bytes(g.pairs()))),
+            _ => None,
+        }
+    }
+
     /// The input an fp8 GEMM of more than one row (or a group, or a gate/up pair of them, or an
     /// expert GEMM over an fp8 bank: its sorted or activation rows) reads quantized, `(a, m, k)`:
     /// lowered, `a` is its bf16 input, which the lowering quantizes before it; on a tape, `a` is

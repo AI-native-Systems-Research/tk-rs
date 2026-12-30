@@ -138,17 +138,27 @@ impl Template {
             | Self::GateUpTc
             | Self::GateUpTcNarrow
             | Self::GateUpTcWide
-            | Self::GemvQuantTc
-            | Self::GemvTcExpert
-            | Self::GateUpTcExpert
-            | Self::GemvQuantTcExpert => TileOps {
+            | Self::GemvQuantTc => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
+                preloads: false,
+            },
+            // The expert forms' stage loads its pick's expert's weight box, then its activation's.
+            // The pick's expert is the routing's (`GemvTcArgs::topk`), written before the segment
+            // (`sm_assign`'s `ProgramError::PreloadRouted`), and the weight by no step, so a waiting
+            // play's first weight boxes issue before its waits: the down's weight streams while
+            // its gate/up runs. A dense play keeps its loads whole: its weight is the same
+            // whatever the routing, but its preload (#69's `67e8093`) cost more than it saved.
+            Self::GemvTcExpert | Self::GateUpTcExpert | Self::GemvQuantTcExpert => TileOps {
+                per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
+                per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
+                preloads: true,
             },
             // The row's amax (its pair's row maxima) and its chunk's bytes, from ordinary loads.
             Self::QuantAct => TileOps {
                 per_stage: &[],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
+                preloads: false,
             },
         }
     }
@@ -288,10 +298,13 @@ impl DeviceOp {
 }
 
 /// The device ops of one tile: `per_stage` once per ring stage, in order, then `per_tile` once.
+/// With `preloads`, a stage's TMA load starts with a box no step of a segment writes (the step's
+/// weight): its first stages' weight boxes issue before the play's waits ([`SyncOp::Preload`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileOps {
     pub per_stage: &'static [DeviceOp],
     pub per_tile: &'static [DeviceOp],
+    pub preloads: bool,
 }
 
 impl TileOps {
@@ -409,6 +422,16 @@ pub enum SyncOp {
         #[serde(serialize_with = "serialize_role")]
         role: WarpRole,
     },
+    /// The lane's loading role (`DeviceOp::TmaLoad`'s) issues the weight boxes of the first
+    /// `loads` loads of entry `entry`'s first tile, its ring's `ring_base`-th on, before the
+    /// entry's waits: the weight is no step's output (`TileOps::preloads`). Each stage expects
+    /// the weight's bytes with no arrival, so it completes only once the play's activation load
+    /// arrives; the play issues only the activation for them.
+    Preload {
+        entry: u32,
+        ring_base: u32,
+        loads: u32,
+    },
     /// The lane plays the tiles of its SM's stream entry `entry`, its ring's first load of them
     /// its `ring_base`-th: the ring's stage and phase parity are `Ring::stage`/`Ring::phase` of it.
     Play { entry: u32, ring_base: u32 },
@@ -446,24 +469,46 @@ impl MegaSegment {
                 let slot = lane_slot(sm as u32, lane as u32);
                 lanes[2 * slot] = ops.len() as u32;
                 lanes[2 * slot + 1] = program.len() as u32;
-                ops.extend(program.iter().map(|op| self.device_op(sm, op)));
+                ops.extend(program.iter().map(|op| self.device_op(sm, program, op)));
             }
         }
         (ops, lanes)
     }
 
-    fn device_op(&self, sm: usize, op: &SyncOp) -> Op {
+    /// SM `sm`'s stream entry `entry`, and its step's place in [`Self::steps`].
+    fn entry_step(&self, sm: usize, entry: u32) -> (u32, Entry) {
+        let e = self.streams[sm][entry as usize];
+        let at = (self.steps.iter())
+            .position(|s| s.step == e.step)
+            .expect("a stream names only its segment's steps");
+        (at as u32, e)
+    }
+
+    fn device_op(&self, sm: usize, program: &[SyncOp], op: &SyncOp) -> Op {
         match *op {
             SyncOp::Wait { role, counter, .. } => {
                 Op::wait(role, counter, self.counters[counter as usize].arrivals)
             }
             SyncOp::FenceProxyAsync { role } => Op::fence_proxy_async(role),
+            SyncOp::Preload {
+                entry,
+                ring_base,
+                loads,
+            } => {
+                let (at, e) = self.entry_step(sm, entry);
+                Op::preload(DeviceOp::TmaLoad.role(), at, e.first, loads, ring_base)
+            }
             SyncOp::Play { entry, ring_base } => {
-                let e = self.streams[sm][entry as usize];
-                let at = (self.steps.iter())
-                    .position(|s| s.step == e.step)
-                    .expect("a stream names only its segment's steps");
-                Op::play(at as u32, e.first, e.count, ring_base)
+                let (at, e) = self.entry_step(sm, entry);
+                let preloaded = (program.iter())
+                    .find_map(|op| match *op {
+                        SyncOp::Preload {
+                            entry: p, loads, ..
+                        } if p == entry => Some(loads),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                Op::play(at, e.first, e.count, ring_base, preloaded)
             }
             SyncOp::DrainStores { role } => Op::drain_stores(role),
             SyncOp::Arrive {
