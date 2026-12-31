@@ -29,6 +29,12 @@
 //!   inside B8's stage `s` weight box, so one lane's ring plays both.
 //!   To 8 rows (`Template::GemvTcNarrow`, `GateUpTcNarrow`) the epilogue holds only those rows'
 //!   values: a play runs its epilogue once, from code other kernels evicted (#69).
+//! - **The bf16 GEMV** (`Template::GemvBf16`, its narrow and wide forms; #83 3.3) is the same
+//!   ring template over bf16 boxes ([`Elem`]): B8's K loop at half the K step, so each box is its
+//!   fp8 twin's bytes at its twin's place and the lane's one ring plays both. Its WGMMA is bf16's
+//!   (`mma_bf16::mma_abt`, m64n32k16 or m64n64k16), its epilogue unscaled: each value
+//!   [`column`]'s, rounded once to bf16, or with a residual `with_residual`'s two roundings. Its
+//!   `n` is any: a last tile's weight rows past `n` are TMA's zero fill, and never stored.
 //! - **The gate/up pair** (`Template::GateUpTc`) is the same K loop over a weight tile of 32 gate
 //!   rows then the same 32 up rows (four TMA boxes a stage, each half an atom of B8's tile): warps
 //!   0–1 hold the gate's sums, warps 2–3 the up's. The up warps hand their scaled sums through the
@@ -50,45 +56,98 @@ use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
 
 use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
-    ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_TC_ACT,
-    GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES,
-    MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
-    STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
+    ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_BF16_ACT,
+    GEMV_BF16_WEIGHT, GEMV_BF16_WIDE_ACT, GEMV_BF16_WIDE_WEIGHT, GEMV_TC_ACT, GEMV_TC_WEIGHT,
+    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, MAP_BYTES,
+    OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM, STEP_BYTES,
+    THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
-    ACT_QUANT, B8, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS, NARROW_ROWS,
-    SMEM_ALIGN, named_barrier,
+    ACT_QUANT, B8, B8_BF16, B8_BF16_WIDE, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS,
+    GemvElem, GemvTcShape, NARROW_ROWS, SMEM_ALIGN, named_barrier,
 };
 use scratchy_target_cuda_tiles::convert::{e4m3x2_from_f32x2, e4m3x4_from_f32x4};
-use scratchy_target_cuda_tiles::dtype::Bf16;
+use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, Fp8e4m3};
 use scratchy_target_cuda_tiles::fmath;
 use scratchy_target_cuda_tiles::gl::Coord;
 use scratchy_target_cuda_tiles::grid_sync::{GridCounter, acquire, fence_proxy_async_global};
 use scratchy_target_cuda_tiles::group::{Group, Warp, Warpgroup, laneid, warpid};
-use scratchy_target_cuda_tiles::mma::{mma_abt, mma_async_wait, mma_fence};
+use scratchy_target_cuda_tiles::mma::{self, mma_async_wait, mma_fence};
+use scratchy_target_cuda_tiles::mma_bf16;
 use scratchy_target_cuda_tiles::ring::Ring;
 use scratchy_target_cuda_tiles::rt::RtFl;
-use scratchy_target_cuda_tiles::st::{Shared, StFp8e4m3};
+use scratchy_target_cuda_tiles::st::{Shared, St, StFp8e4m3};
 use scratchy_target_cuda_tiles::sync::{self, WARP};
 use scratchy_target_cuda_tiles::tma::{self, TensorMap};
 use scratchy_target_cuda_tiles::unroll;
 use scratchy_target_cuda_tiles::util::{Move, float4};
 
-/// A ring template's weight box (`C` its K step) and its activation box (`N` rows, WGMMA's N):
-/// B8's `W<256>`, `X<32, 256>` (`executor::GEMV_TC_WEIGHT`/`GEMV_TC_ACT`), the wide box's
-/// `W<128>`, `X<64, 128>`.
-type W<const C: u32> = StFp8e4m3<{ B8.rows }, C>;
-type X<const N: u32, const C: u32> = StFp8e4m3<N, C>;
+/// A ring template's element (`template::GemvElem`): its boxes' type and its WGMMA, which each
+/// impl issues `#[inline(always)]`, so the `wgmma.mma_async`s stay in their caller's body
+/// (`ring_consume`; ptxas serializes them across a call, C7510, #82).
+trait Elem: Dtype {
+    /// The shapes' element this type is.
+    const ELEM: GemvElem;
+    /// Whether the epilogue applies the weight's and the activation's f32 scales.
+    const SCALED: bool = Self::ELEM.scaled();
+    /// Whether a member's `n` may end inside a tile, so its stores are masked to its rows: the
+    /// bf16 GEMV takes any `n`, the fp8 templates only multiples of a tile's rows
+    /// (`step::gemv_tc_takes`), whose every row is stored.
+    const ANY_N: bool;
+
+    /// `warpgroup::mma_ABt(d, a, b)` over one `C`-wide K step of this element.
+    unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
+        d: &mut RtFl<1, ACC>,
+        a: W<Self, C>,
+        b: X<Self, N, C>,
+    );
+}
+
+impl Elem for Fp8e4m3 {
+    const ELEM: GemvElem = GemvElem::E4m3;
+    const ANY_N: bool = false;
+    #[inline(always)]
+    unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
+        d: &mut RtFl<1, ACC>,
+        a: W<Self, C>,
+        b: X<Self, N, C>,
+    ) {
+        unsafe { mma::mma_abt(d, a, b) }
+    }
+}
+
+impl Elem for Bf16 {
+    const ELEM: GemvElem = GemvElem::Bf16;
+    const ANY_N: bool = true;
+    #[inline(always)]
+    unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
+        d: &mut RtFl<1, ACC>,
+        a: W<Self, C>,
+        b: X<Self, N, C>,
+    ) {
+        unsafe { mma_bf16::mma_abt(d, a, b) }
+    }
+}
+
+/// A ring template's weight box (`C` its K step) and its activation box (`N` rows, WGMMA's N), of
+/// element `T`: B8's `W<e4m3, 256>`, `X<e4m3, 32, 256>` (`executor::GEMV_TC_WEIGHT`/`GEMV_TC_ACT`),
+/// the wide box's `W<e4m3, 128>`, `X<e4m3, 64, 128>`; the bf16 twins' `W<bf16, 128>`,
+/// `X<bf16, 32, 128>` and `W<bf16, 64>`, `X<bf16, 64, 64>`.
+type W<T, const C: u32> = St<T, { B8.rows }, C>;
+type X<T, const N: u32, const C: u32> = St<T, N, C>;
 
 /// A ring template's ring: B8's every stage's weight box then every stage's activation box (no
 /// slack: the CTA keeps the alignment room once, `executor::SMEM`); the wide box's stage `s` its
 /// weight box then its activation box at B8's stage `s` weight box (`BLOCKS`, one B8 weight box a
-/// stage). Every ring has the lane's stages, so its semaphores and phases are the lane's.
-type GemvRing<const N: u32, const C: u32, const BLOCKS: bool> =
-    Ring<RING_STAGES, 0, W<C>, X<N, C>, BLOCKS>;
-type LaneRing = GemvRing<B8N, B8C, false>;
-type WideRing = GemvRing<WN, WC, true>;
+/// stage). Every ring has the lane's stages, and each bf16 ring's boxes are its fp8 twin's bytes
+/// at its twin's offsets, so its semaphores, phases and stages are the lane's.
+type GemvRing<T, const N: u32, const C: u32, const BLOCKS: bool> =
+    Ring<RING_STAGES, 0, W<T, C>, X<T, N, C>, BLOCKS>;
+type LaneRing = GemvRing<Fp8e4m3, B8N, B8C, false>;
+type WideRing = GemvRing<Fp8e4m3, WN, WC, true>;
+type Bf16Ring = GemvRing<Bf16, BN, BC, false>;
+type Bf16WideRing = GemvRing<Bf16, BWN, BWC, true>;
 
 /// Each ring template's activation rows (WGMMA's N), K step and accumulator width (`rt_fl<16, N>`'s
 /// base tiles), from its shape.
@@ -98,6 +157,24 @@ const B8ACC: usize = (B8N / 16) as usize;
 const WN: u32 = B8_WIDE.act_rows;
 const WC: u32 = B8_WIDE.k_step;
 const WACC: usize = (WN / 16) as usize;
+const BN: u32 = B8_BF16.act_rows;
+const BC: u32 = B8_BF16.k_step;
+const BACC: usize = (BN / 16) as usize;
+const BWN: u32 = B8_BF16_WIDE.act_rows;
+const BWC: u32 = B8_BF16_WIDE.k_step;
+const BWACC: usize = (BWN / 16) as usize;
+
+/// Whether ring `R` of element `T` is `shape`'s: its element, and each stage's bytes.
+const fn is_ring<T: Elem, const N: u32, const C: u32, const BLOCKS: bool>(
+    shape: &GemvTcShape,
+) -> bool {
+    matches!(
+        (T::ELEM, shape.elem),
+        (GemvElem::E4m3, GemvElem::E4m3) | (GemvElem::Bf16, GemvElem::Bf16)
+    ) && N == shape.act_rows
+        && C == shape.k_step
+        && GemvRing::<T, N, C, BLOCKS>::STAGE_BYTES == shape.stage_bytes()
+}
 
 /// The gate/up pair's weight box: half an atom of its weight tile (`executor::GATE_UP_WEIGHT`).
 type P = StFp8e4m3<GATE_UP_ROWS, GATE_UP_BOX_COLS>;
@@ -131,27 +208,52 @@ const CONSUMER: u32 = WarpRole::Consumer.index() as u32;
 // The types above are the facts' shapes, and `#[launch_bounds]` takes a literal.
 const _: () = assert!(LaneRing::SMEM + EXCHANGE_BYTES == LANE_FOOTPRINT.smem);
 const _: () = assert!(
-    LaneRing::STAGE_BYTES == B8.stage_bytes() && WideRing::STAGE_BYTES == B8_WIDE.stage_bytes()
+    is_ring::<Fp8e4m3, B8N, B8C, false>(&B8)
+        && is_ring::<Fp8e4m3, WN, WC, true>(&B8_WIDE)
+        && is_ring::<Bf16, BN, BC, false>(&B8_BF16)
+        && is_ring::<Bf16, BWN, BWC, true>(&B8_BF16_WIDE),
+    "each ring template's ring is its shape's"
 );
 const _: () = assert!(
-    WideRing::STAGE_STRIDE == W::<B8C>::BYTES && WideRing::STAGES == LaneRing::STAGES,
+    WideRing::STAGE_STRIDE == W::<Fp8e4m3, B8C>::BYTES && WideRing::STAGES == LaneRing::STAGES,
     "the wide ring's stage `s` lies inside B8's stage `s` weight box, behind the same semaphores"
 );
-/// Whether the `R × C` e4m3 shared tile is the box `b` a map is encoded by.
-const fn is_box<const R: u32, const C: u32>(b: scratchy_target_cuda_facts::tma::TileBox) -> bool {
-    let t = (StFp8e4m3::<R, C>::ROWS, StFp8e4m3::<R, C>::COLS);
-    t.0 == b.rows && t.1 == b.cols && StFp8e4m3::<R, C>::SWIZZLE_BYTES == b.swizzle_bytes
+const _: () = assert!(
+    Bf16Ring::STAGES == LaneRing::STAGES
+        && Bf16Ring::STAGE_STRIDE == LaneRing::STAGE_STRIDE
+        && Bf16Ring::SMEM == LaneRing::SMEM
+        && W::<Bf16, BC>::BYTES == W::<Fp8e4m3, B8C>::BYTES
+        && X::<Bf16, BN, BC>::BYTES == X::<Fp8e4m3, B8N, B8C>::BYTES
+        && Bf16WideRing::STAGES == WideRing::STAGES
+        && Bf16WideRing::STAGE_STRIDE == WideRing::STAGE_STRIDE
+        && W::<Bf16, BWC>::BYTES == W::<Fp8e4m3, WC>::BYTES
+        && X::<Bf16, BWN, BWC>::BYTES == X::<Fp8e4m3, WN, WC>::BYTES,
+    "each bf16 ring's stage `s` is its fp8 twin's, box for box: the lane's one ring plays both"
+);
+/// Whether the `R × C` shared tile of `T` is the box `b` a map is encoded by.
+const fn is_box<T: Dtype, const R: u32, const C: u32>(
+    b: scratchy_target_cuda_facts::tma::TileBox,
+) -> bool {
+    let t = (St::<T, R, C>::ROWS, St::<T, R, C>::COLS);
+    t.0 == b.rows
+        && t.1 == b.cols
+        && T::BYTES == b.elem_bytes
+        && St::<T, R, C>::SWIZZLE_BYTES == b.swizzle_bytes
 }
 const _: () = assert!(
-    is_box::<{ B8.rows }, B8C>(GEMV_TC_WEIGHT)
-        && is_box::<B8N, B8C>(GEMV_TC_ACT)
-        && is_box::<{ B8.rows }, WC>(GEMV_TC_WIDE_WEIGHT)
-        && is_box::<WN, WC>(GEMV_TC_WIDE_ACT)
-        && is_box::<GATE_UP_ROWS, GATE_UP_BOX_COLS>(GATE_UP_WEIGHT),
+    is_box::<Fp8e4m3, { B8.rows }, B8C>(GEMV_TC_WEIGHT)
+        && is_box::<Fp8e4m3, B8N, B8C>(GEMV_TC_ACT)
+        && is_box::<Fp8e4m3, { B8.rows }, WC>(GEMV_TC_WIDE_WEIGHT)
+        && is_box::<Fp8e4m3, WN, WC>(GEMV_TC_WIDE_ACT)
+        && is_box::<Fp8e4m3, GATE_UP_ROWS, GATE_UP_BOX_COLS>(GATE_UP_WEIGHT)
+        && is_box::<Bf16, { B8.rows }, BC>(GEMV_BF16_WEIGHT)
+        && is_box::<Bf16, BN, BC>(GEMV_BF16_ACT)
+        && is_box::<Bf16, { B8.rows }, BWC>(GEMV_BF16_WIDE_WEIGHT)
+        && is_box::<Bf16, BWN, BWC>(GEMV_BF16_WIDE_ACT),
     "the executor's boxes are the ones the runtime encodes the maps by"
 );
 const _: () = assert!(
-    W::<B8C>::ROWS * W::<B8C>::SWIZZLE_ELEMENTS == 2 * P::BYTES,
+    W::<Fp8e4m3, B8C>::ROWS * W::<Fp8e4m3, B8C>::SWIZZLE_ELEMENTS == 2 * P::BYTES,
     "a weight tile's atom is the pair's gate box, then its up box"
 );
 const _: () = assert!(
@@ -323,6 +425,7 @@ unsafe fn tile_of<const N: u32, const PAIR: bool>(
 /// halves of each atom).
 #[inline(always)]
 unsafe fn ring_issue<
+    T: Elem,
     const N: u32,
     const C: u32,
     const BLOCKS: bool,
@@ -335,13 +438,13 @@ unsafe fn ring_issue<
     (block, local, w_map): (u32, u32, u64),
 ) {
     unsafe {
-        let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
+        let arrived = GemvRing::<T, N, C, BLOCKS>::arrived(l.ring_bars, st);
         if FOLD {
             let k = (*args).k;
             let cols = if k - j * C < C { k - j * C } else { C };
             let parts = if first { (*args).parts } else { 0 };
-            tma::expect_bytes(arrived, W::<C>::BYTES + 2 * cols + 4 * parts);
-            let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
+            tma::expect_bytes(arrived, W::<T, C>::BYTES + 2 * cols + 4 * parts);
+            let xs = GemvRing::<T, N, C, BLOCKS>::b(l.ring, st);
             let src = ((*args).x_bf16 as *const Bf16).add((j * C) as usize);
             tma::load_async_bytes(xs.base + FOLD_LANDING.chunk, src, 2 * cols, arrived);
             let row = (*args).amax as *const f32;
@@ -355,12 +458,12 @@ unsafe fn ring_issue<
                 tma::load_async_bytes(xs.base + at1, rest, 4 * (parts - head), arrived);
             }
         } else {
-            tma::expect_bytes(arrived, GemvRing::<N, C, BLOCKS>::STAGE_BYTES);
-            let x = &*((*args).x_map as *const TensorMap<X<N, C>, 2>);
-            let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
+            tma::expect_bytes(arrived, GemvRing::<T, N, C, BLOCKS>::STAGE_BYTES);
+            let x = &*((*args).x_map as *const TensorMap<X<T, N, C>, 2>);
+            let xs = GemvRing::<T, N, C, BLOCKS>::b(l.ring, st);
             tma::load_async(xs, x, Coord::new(0, 0, block as i32, j as i32), arrived);
         }
-        let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
+        let ws = GemvRing::<T, N, C, BLOCKS>::a(l.ring, st);
         if PAIR {
             // The up's map is the one after the gate's (`GemvTcArgs::w_map`).
             let gate = &*(w_map as *const TensorMap<P, 2>);
@@ -373,7 +476,7 @@ unsafe fn ring_issue<
                 tma::load_async(P::at(half + P::BYTES), up, row, arrived);
             });
         } else {
-            let b = &*(w_map as *const TensorMap<W<C>, 2>);
+            let b = &*(w_map as *const TensorMap<W<T, C>, 2>);
             let row = Coord::new(0, 0, local as i32, j as i32);
             tma::load_async(ws, b, row, arrived);
         }
@@ -402,6 +505,7 @@ unsafe fn tile_coords<const N: u32, const PAIR: bool>(
 #[inline(always)]
 unsafe fn ring_produce<
     const NEAR: bool,
+    T: Elem,
     const N: u32,
     const C: u32,
     const BLOCKS: bool,
@@ -417,9 +521,9 @@ unsafe fn ring_produce<
         if at < RING_STAGES {
             return true;
         }
-        let st = GemvRing::<N, C, BLOCKS>::stage(at);
-        let done = GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st);
-        let ok = l.wait::<NEAR>(done, GemvRing::<N, C, BLOCKS>::refill_phase(at));
+        let st = GemvRing::<T, N, C, BLOCKS>::stage(at);
+        let done = GemvRing::<T, N, C, BLOCKS>::done(l.ring_bars, st);
+        let ok = l.wait::<NEAR>(done, GemvRing::<T, N, C, BLOCKS>::refill_phase(at));
         agree::<NEAR, PRODUCER>(ok, 0)
     };
     if NEAR {
@@ -433,9 +537,9 @@ unsafe fn ring_produce<
                     let k_steps = (*args).k_steps;
                     let (t, j) = ((at - ring_base) / k_steps, (at - ring_base) % k_steps);
                     let tile = tile_coords::<N, PAIR>(args, first + t);
-                    let st = GemvRing::<N, C, BLOCKS>::stage(at);
+                    let st = GemvRing::<T, N, C, BLOCKS>::stage(at);
                     let first = at == ring_base;
-                    ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile);
+                    ring_issue::<T, N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile);
                 }
             }
             *issued = at + 1;
@@ -451,9 +555,9 @@ unsafe fn ring_produce<
                 return;
             }
             if laneid() == 0 {
-                let st = GemvRing::<N, C, BLOCKS>::stage(at);
+                let st = GemvRing::<T, N, C, BLOCKS>::stage(at);
                 let first = at == ring_base;
-                unsafe { ring_issue::<N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile) };
+                unsafe { ring_issue::<T, N, C, BLOCKS, PAIR, FOLD>(l, args, (st, j, first), tile) };
             }
             *issued = at + 1;
         }
@@ -491,12 +595,15 @@ fn gelu_tanh_mul(g: f32, u: f32) -> f32 {
 /// A ring template's consumer for the same tiles: the lane's consumer warpgroup. The K loop is
 /// B8's; then each value the thread holds (`rt_fl<16, N>`'s row `g + 8·(k % 2)`, column
 /// `16·j + 8·(k / 2) + 2·(lane % 4) + e`) is one output: weight row by activation row, the
-/// activation rows past `m` unstored. `NARROW` (`template::narrow_epilogue`) holds only the values
-/// of the first [`NARROW_ROWS`] activation rows past the K loop, the others dropped at compile
-/// time. The near-miss skips its ring release for a tile whose first weight scale is 0.
+/// activation rows past `m` unstored, and with [`Elem::ANY_N`] the weight rows past the member's
+/// `n`. `NARROW` (`template::narrow_epilogue`) holds only the values of the first [`NARROW_ROWS`]
+/// activation rows past the K loop, the others dropped at compile time. An unscaled element's
+/// values are the sums themselves. The near-miss skips its ring release for a tile whose first
+/// weight scale is 0 (an unscaled weight's: whose first row's first element is `+0`).
 #[inline(always)]
 unsafe fn ring_consume<
     const NEAR: bool,
+    T: Elem,
     const N: u32,
     const C: u32,
     const ACC: usize,
@@ -526,7 +633,16 @@ unsafe fn ring_consume<
             local * B8.rows
         };
         let s0 = unsafe { member(&raw const (*args).w_scale, m) } as *const f32;
-        let skip = NEAR && unsafe { *s0.add(first_row as usize) } == 0.0;
+        let skip = NEAR
+            && if T::SCALED {
+                (unsafe { *s0.add(first_row as usize) }) == 0.0
+            } else {
+                let w0 = unsafe {
+                    *s0.cast::<u16>()
+                        .add(first_row as usize * (*args).k as usize)
+                };
+                w0 == 0
+            };
         // The epilogue's inputs, loaded before the K loop so their latency runs under it: the
         // thread's two weight rows' scales (`16·(w % H) + g` and `+ 8`, `H` the warps a member's
         // rows take), the up's same rows for a pair, each of its activation columns' scale and,
@@ -540,14 +656,14 @@ unsafe fn ring_consume<
         let held = |j: u32, k: u32| !NARROW || 16 * j + 8 * (k / 2) < NARROW_ROWS;
         let mut w_s = [0f32; 2];
         let mut a_s = [[[0f32; 2]; 2]; ACC];
-        unsafe {
+        if T::SCALED {
             let s = if PAIR && w >= 2 {
-                (*args).w_scale[1] as *const f32
+                unsafe { (*args).w_scale[1] as *const f32 }
             } else {
                 s0
             };
             unroll!(2, |k| {
-                w_s[k as usize] = *s.add(wrow(k) as usize);
+                w_s[k as usize] = unsafe { *s.add(wrow(k) as usize) };
             });
             unroll!(ACC, |j| {
                 unroll!(2, |kk| {
@@ -555,13 +671,17 @@ unsafe fn ring_consume<
                         let c = col(j as u32, 2 * kk, e);
                         if held(j as u32, 2 * kk) && c < rows {
                             if !FOLD {
-                                a_s[j][kk as usize][e as usize] = *a_scale.add(c as usize);
+                                a_s[j][kk as usize][e as usize] =
+                                    unsafe { *a_scale.add(c as usize) };
                             }
                         }
                     });
                 });
             });
         }
+        // Whether weight row `wrow(k)` is one of the member's `n`: a constant true for a template
+        // whose every tile's rows are.
+        let in_n = |n: u32, k: u32| !T::ANY_N || wrow(k) < n;
         let mut r = [[[0f32; 2]; 4]; ACC];
         if !PAIR && unsafe { (*args).add } != 0 {
             let (residual, n) = unsafe {
@@ -574,7 +694,7 @@ unsafe fn ring_consume<
                 unroll!(4, |k| {
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
-                        if held(j as u32, k) && c < rows {
+                        if held(j as u32, k) && c < rows && in_n(n, k) {
                             let at = c as usize * n as usize + wrow(k) as usize;
                             r[j][k as usize][e as usize] =
                                 fmath::from_bf16(unsafe { *residual.add(at) }.0);
@@ -587,12 +707,12 @@ unsafe fn ring_consume<
         Warp::zero(&mut acc);
         for j in 0..k_steps {
             let at = ring_base + t * k_steps + j;
-            let st = GemvRing::<N, C, BLOCKS>::stage(at);
-            let ws = GemvRing::<N, C, BLOCKS>::a(l.ring, st);
-            let xs = GemvRing::<N, C, BLOCKS>::b(l.ring, st);
+            let st = GemvRing::<T, N, C, BLOCKS>::stage(at);
+            let ws = GemvRing::<T, N, C, BLOCKS>::a(l.ring, st);
+            let xs = GemvRing::<T, N, C, BLOCKS>::b(l.ring, st);
             unsafe {
-                let arrived = GemvRing::<N, C, BLOCKS>::arrived(l.ring_bars, st);
-                let ok = l.wait::<NEAR>(arrived, GemvRing::<N, C, BLOCKS>::phase(at));
+                let arrived = GemvRing::<T, N, C, BLOCKS>::arrived(l.ring_bars, st);
+                let ok = l.wait::<NEAR>(arrived, GemvRing::<T, N, C, BLOCKS>::phase(at));
                 if !agree::<NEAR, CONSUMER>(ok, barrier) {
                     return;
                 }
@@ -625,8 +745,8 @@ unsafe fn ring_consume<
                     // row 0 is zero there already, its other rows unstored, its chunk unread).
                     let (tail_from, tail_to) = ((*args).tail_from, (*args).tail_to);
                     let width = tail_to - tail_from;
-                    let wr = W::<C>::ROWS;
-                    let rows = if FOLD { wr } else { wr + X::<N, C>::ROWS };
+                    let wr = W::<T, C>::ROWS;
+                    let rows = if FOLD { wr } else { wr + X::<T, N, C>::ROWS };
                     let mut i = tid;
                     while i < rows * width {
                         let (row, col) = (i / width, tail_from + i % width);
@@ -635,7 +755,13 @@ unsafe fn ring_consume<
                         } else {
                             xs.idx(row - wr, col)
                         };
-                        *l.ring_ptr.add((at - l.ring) as usize) = 0;
+                        // One element's zero: its bytes.
+                        let p = l.ring_ptr.add((at - l.ring) as usize);
+                        if T::BYTES == 2 {
+                            *p.cast::<u16>() = 0;
+                        } else {
+                            *p = 0;
+                        }
                         i += Warpgroup::GROUP_THREADS;
                     }
                 }
@@ -643,17 +769,20 @@ unsafe fn ring_consume<
                     mma_fence(&mut acc);
                     Warpgroup::sync(barrier);
                 }
-                mma_abt(&mut acc, ws, xs);
+                T::mma_abt::<N, C, ACC>(&mut acc, ws, xs);
                 mma_async_wait::<0>();
                 if tid == 0 && !skip {
-                    sync::arrive::<1>(GemvRing::<N, C, BLOCKS>::done(l.ring_bars, st));
+                    sync::arrive::<1>(GemvRing::<T, N, C, BLOCKS>::done(l.ring_bars, st));
                 }
             }
         }
         // Value `(j, k, e)`'s output: weight row `wrow(k)` by activation row `col(j, k, e)`, the
-        // legacy order of its two scales.
+        // legacy order of its two scales; an unscaled element's, the sum.
         let scaled = |j: usize, k: u32, e: u32| {
             let v = column(acc.tiles[0][j].data[k as usize].0[e as usize]);
+            if !T::SCALED {
+                return v;
+            }
             let a = if FOLD {
                 fold_scale
             } else {
@@ -742,7 +871,7 @@ unsafe fn ring_consume<
                 unroll!(4, |k| {
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
-                        if held(j as u32, k) && c < rows {
+                        if held(j as u32, k) && c < rows && in_n(n, k) {
                             let at = c as usize * n as usize + wrow(k) as usize;
                             let mut v = scaled(j, k, e);
                             if add != 0 {
@@ -891,6 +1020,7 @@ unsafe fn quant_consume(l: &Lane, args: *const QuantActArgs, (first, count): (u3
 unsafe fn ring_play<
     const NEAR: bool,
     const ROLE: u32,
+    T: Elem,
     const N: u32,
     const C: u32,
     const ACC: usize,
@@ -906,9 +1036,9 @@ unsafe fn ring_play<
 ) {
     unsafe {
         if ROLE == PRODUCER {
-            ring_produce::<NEAR, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
+            ring_produce::<NEAR, T, N, C, BLOCKS, PAIR, FOLD>(l, args, tiles, issued);
         } else {
-            ring_consume::<NEAR, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
+            ring_consume::<NEAR, T, N, C, ACC, BLOCKS, PAIR, FOLD, NARROW>(l, args, tiles);
         }
     }
 }
@@ -978,49 +1108,70 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                 let tiles = (b, n, ring_base);
                 let template = (*args).template;
                 if template == TemplateId::GemvTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, false>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, B8N, B8C, B8ACC, false, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, false, true>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, B8N, B8C, B8ACC, false, false, false, true>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, false, false, false>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, WN, WC, WACC, true, false, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, false>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, B8N, B8C, B8ACC, false, true, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcNarrow as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, true, false, true>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, B8N, B8C, B8ACC, false, true, false, true>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GateUpTcWide as u32 {
-                    ring_play::<NEAR, ROLE, WN, WC, WACC, true, true, false, false>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, WN, WC, WACC, true, true, false, false>(
                         l,
                         args,
                         tiles,
                         &mut issued,
                     );
                 } else if template == TemplateId::GemvQuantTc as u32 {
-                    ring_play::<NEAR, ROLE, B8N, B8C, B8ACC, false, false, true, true>(
+                    ring_play::<NEAR, ROLE, Fp8e4m3, B8N, B8C, B8ACC, false, false, true, true>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if template == TemplateId::GemvBf16 as u32 {
+                    ring_play::<NEAR, ROLE, Bf16, BN, BC, BACC, false, false, false, false>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if template == TemplateId::GemvBf16Narrow as u32 {
+                    ring_play::<NEAR, ROLE, Bf16, BN, BC, BACC, false, false, false, true>(
+                        l,
+                        args,
+                        tiles,
+                        &mut issued,
+                    );
+                } else if template == TemplateId::GemvBf16Wide as u32 {
+                    ring_play::<NEAR, ROLE, Bf16, BWN, BWC, BWACC, true, false, false, false>(
                         l,
                         args,
                         tiles,
@@ -1167,6 +1318,11 @@ unsafe fn run<const NEAR: bool>(
             }
         } else {
             Warpgroup::increase_registers::<CONSUMER_REGS>();
+            // Re-read after the setup, not held across it: the consumer's play keeps only its op
+            // count, and a value live from the kernel's entry is one ptxas spills in the bf16
+            // ring's body (8 bytes, both entries). The line is the one this warp just read.
+            let slot = lane_slot(sm, lane);
+            let program = (program.0, lanes.add(2 * slot + 1).read_volatile());
             play::<NEAR, CONSUMER>(&lane_of(lane), steps, counters, program);
         }
         thread::sync_threads();
@@ -1212,8 +1368,9 @@ pub unsafe fn executor(
 }
 
 /// [`executor`] with the ring templates' near-miss: a consumer skips its ring release for a tile
-/// whose first weight scale is 0, and every ring and counter wait is bounded; it prefetches no head. `stalls[sm]` is 1 when SM `sm`
-/// saw a wait run past the bound (the skip's hang), else 0.
+/// whose first weight scale is 0 (a bf16 GEMV's: whose first weight element is `+0`), and every
+/// ring and counter wait is bounded; it prefetches no head. `stalls[sm]` is 1 when SM `sm` saw a
+/// wait run past the bound (the skip's hang), else 0.
 #[kernel]
 #[launch_bounds(384, 1)]
 pub unsafe fn executor_near_miss(

@@ -1,3 +1,3 @@
-gemma-4-26b-a4b-it-fp8-dynamic-per-channel  ba171747d107ac493f888303340c81089b87ee7ba049064fc14c3958aa546132
-qwen3.6-35b-a3b-fp8-dynamic-per-channel  780675d9461c258f4cfa033d913c4b3e707a2f488b7a4e40f11d9e35e590e79e
-qwen3.8-27b-fp8-dynamic-per-channel  6d7b089cbfe6b5dd039185813e6ba4107838082311c8d723543a59668207602b
+gemma-4-26b-a4b-it-fp8-dynamic-per-channel  fc3fc0b2d9f1ffb0ef1cfc5753b27921a86b508397488f3f6c0a7a67332fb34b
+qwen3.6-35b-a3b-fp8-dynamic-per-channel  60dda0c189cc52b3f3867507444b5d354ab0a53cd69b452ca915426f581efb7f
+qwen3.8-27b-fp8-dynamic-per-channel  c4e9bb63b00c90dda17447cb64d61bf20fbc72e72f03c284d6717858d95f6e86

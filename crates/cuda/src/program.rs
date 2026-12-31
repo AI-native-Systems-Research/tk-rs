@@ -28,8 +28,9 @@ use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
 use crate::step::act_quant_fold_takes;
 use crate::template::{
-    ACT_QUANT, ACT_QUANT_LANES, B8, B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvTcShape,
-    Lanes, narrow_epilogue, wide_box,
+    ACT_QUANT, ACT_QUANT_LANES, B8, B8_BF16, B8_BF16_LANES, B8_BF16_WIDE, B8_BF16_WIDE_LANES,
+    B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvElem, GemvTcShape, Lanes, narrow_epilogue,
+    wide_box,
 };
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -60,6 +61,13 @@ pub enum Template {
     /// activation box itself (`step::CudaStep::GemvQuantTcFp8`): its ring loads the weight and the
     /// stage's bf16 chunk of the act. Its one row takes the narrow epilogue.
     GemvQuantTc,
+    /// The bf16 GEMV (`template::B8_BF16`, #83 3.3): [`Self::GemvTc`]'s tile over bf16 boxes,
+    /// unscaled, any `n` (its last tile's rows past `n` never stored).
+    GemvBf16,
+    /// [`Self::GemvBf16`] of at most `template::NARROW_ROWS` rows, as [`Self::GemvTcNarrow`].
+    GemvBf16Narrow,
+    /// [`Self::GemvBf16`] over `template::B8_BF16_WIDE`'s 64-row block.
+    GemvBf16Wide,
 }
 
 const _: () = {
@@ -74,16 +82,17 @@ const _: () = {
 };
 
 impl Template {
-    /// The GEMV template of a step of `m` activation rows: B8's box, its epilogue narrow to
-    /// `template::NARROW_ROWS` rows (`template::narrow_epilogue`), or the wide box past B8's
-    /// (`template::wide_box`).
-    pub const fn gemv(m: u32) -> Self {
-        if wide_box(m) {
-            Self::GemvTcWide
-        } else if narrow_epilogue(m) {
-            Self::GemvTcNarrow
-        } else {
-            Self::GemvTc
+    /// The GEMV template of a step of `m` activation rows over `elem` boxes: B8's box (or its
+    /// bf16 twin's), its epilogue narrow to `template::NARROW_ROWS` rows
+    /// (`template::narrow_epilogue`), or the wide box past B8's (`template::wide_box`).
+    pub const fn gemv(elem: GemvElem, m: u32) -> Self {
+        match (elem, wide_box(m), narrow_epilogue(m)) {
+            (GemvElem::E4m3, true, _) => Self::GemvTcWide,
+            (GemvElem::E4m3, false, true) => Self::GemvTcNarrow,
+            (GemvElem::E4m3, false, false) => Self::GemvTc,
+            (GemvElem::Bf16, true, _) => Self::GemvBf16Wide,
+            (GemvElem::Bf16, false, true) => Self::GemvBf16Narrow,
+            (GemvElem::Bf16, false, false) => Self::GemvBf16,
         }
     }
 
@@ -107,6 +116,8 @@ impl Template {
             | Self::GateUpTcNarrow
             | Self::GemvQuantTc => Some(&B8),
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
+            Self::GemvBf16 | Self::GemvBf16Narrow => Some(&B8_BF16),
+            Self::GemvBf16Wide => Some(&B8_BF16_WIDE),
             Self::QuantAct => None,
         }
     }
@@ -125,7 +136,10 @@ impl Template {
             | Self::GateUpTc
             | Self::GateUpTcNarrow
             | Self::GateUpTcWide
-            | Self::GemvQuantTc => TileOps {
+            | Self::GemvQuantTc
+            | Self::GemvBf16
+            | Self::GemvBf16Narrow
+            | Self::GemvBf16Wide => TileOps {
                 per_stage: &[DeviceOp::TmaLoad, DeviceOp::Wgmma],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
@@ -145,6 +159,8 @@ impl Template {
             Self::GemvTcWide => B8_WIDE_LANES,
             Self::GateUpTc | Self::GateUpTcNarrow | Self::GateUpTcWide => GATE_UP_LANES,
             Self::QuantAct => ACT_QUANT_LANES,
+            Self::GemvBf16 | Self::GemvBf16Narrow => B8_BF16_LANES,
+            Self::GemvBf16Wide => B8_BF16_WIDE_LANES,
         }
     }
 
@@ -181,12 +197,18 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             stages: template.stages(k),
         }
     };
+    let e4m3 = |m| Template::gemv(GemvElem::E4m3, m);
+    let bf16 = |m| Template::gemv(GemvElem::Bf16, m);
+    let group = |g: &crate::step::GemmGroupBf16, shape: &GemvTcShape| {
+        (g.members().iter().flatten())
+            .map(|m| shape.tiles(m.n))
+            .sum()
+    };
     match *step {
-        CudaStep::GemvTcFp8(g) => Some(ring(Template::gemv(g.m), B8.tiles(g.n), g.m, g.k)),
-        CudaStep::GemvGroupTcFp8(g) => {
-            let tiles = (g.members().iter().flatten()).map(|m| B8.tiles(m.n)).sum();
-            Some(ring(Template::gemv(g.m), tiles, g.m, g.k))
-        }
+        CudaStep::GemvTcFp8(g) => Some(ring(e4m3(g.m), B8.tiles(g.n), g.m, g.k)),
+        CudaStep::GemvGroupTcFp8(g) => Some(ring(e4m3(g.m), group(&g, &B8), g.m, g.k)),
+        CudaStep::Gemv(g) => Some(ring(bf16(g.m), B8_BF16.tiles(g.n), g.m, g.k)),
+        CudaStep::GemvGroup(g) => Some(ring(bf16(g.m), group(&g, &B8_BF16), g.m, g.k)),
         CudaStep::GateUpTcFp8(t) => {
             let g = t.fold.gate;
             Some(ring(Template::gate_up(g.m), B8.pair_tiles(g.n), g.m, g.k))

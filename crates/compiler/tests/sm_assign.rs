@@ -10,7 +10,7 @@ use scratchy_target_cuda::step::{
     GemvSplit, GroupMember, QuantRowsFp8, RmsNormBf16, act_quant_fold_takes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_WIDE};
+use scratchy_target_cuda::template::{ACT_QUANT, B8, B8_BF16, B8_BF16_WIDE, B8_WIDE};
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
 use scratchy_target_cuda_compiler::sm_assign::{
     BuiltMega, BuiltSegment, Ported, ProgramError, program, sm_run, template_of,
@@ -182,6 +182,118 @@ fn a_ring_step_takes_b8s_box_to_32_rows_and_the_wide_box_past_them() {
             stages: 0,
         })
     );
+}
+
+/// A bf16 GEMV of `n` rows over `k` at `m` rows, reading slot 0 and writing slot 1.
+fn gemv_bf16(m: u32, n: u32, k: u32) -> CudaStep {
+    CudaStep::Gemv(GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(0),
+        c: ArenaOffset(SLOT),
+        m,
+        n,
+        k,
+        residual: None,
+    })
+}
+
+/// The 35B's GDN group of members `ns` over `k`, at `m` rows.
+fn gemv_group_bf16(m: u32, k: u32, ns: &[u32]) -> CudaStep {
+    let member = |i: usize| GroupMember {
+        b: WeightIx(i as u32),
+        c: ArenaOffset((1 + i as u64) * SLOT),
+        n: ns[i],
+    };
+    CudaStep::GemvGroup(GemmGroupBf16 {
+        a: ArenaOffset(0),
+        m,
+        k,
+        first: member(0),
+        second: member(1),
+        third: (ns.len() > 2).then(|| member(2)),
+    })
+}
+
+#[test]
+fn the_bf16_gemvs_are_ported_and_tiled_by_64_rows_of_any_n() {
+    // Any `n`, a last tile part rows: the 35B's GDN a/b (32), its hidden (2,048), the lm_head.
+    for (n, tiles) in [(32, 1), (2048, 32), (248_320, 3880), (262_144, 4096)] {
+        assert_eq!(
+            template_of(&gemv_bf16(1, n, 5120)),
+            Some(Ported {
+                template: Template::GemvBf16Narrow,
+                tiles,
+                stages: B8_BF16.k_steps(5120),
+            }),
+            "n={n}"
+        );
+        assert_eq!(B8_BF16.tiles(n), tiles, "n={n}");
+    }
+    // A group's tiles are its members' (the 35B's GDN qkv/z, then its a/b).
+    let qkvz = gemv_group_bf16(1, 2048, &[8192, 4096]);
+    assert_eq!(
+        template_of(&qkvz).map(|p| (p.template, p.tiles, p.stages)),
+        Some((Template::GemvBf16Narrow, 128 + 64, 16))
+    );
+    let ab = gemv_group_bf16(1, 2048, &[32, 32]);
+    assert_eq!(template_of(&ab).map(|p| p.tiles), Some(2));
+    // B8's box rule, at the bf16 shapes: narrow through 8 rows, B8's box to 32, the wide past.
+    for (m, template, blocks) in [
+        (1, Template::GemvBf16Narrow, 1),
+        (8, Template::GemvBf16Narrow, 1),
+        (9, Template::GemvBf16, 1),
+        (32, Template::GemvBf16, 1),
+        (33, Template::GemvBf16Wide, 1),
+        (64, Template::GemvBf16Wide, 1),
+        (65, Template::GemvBf16Wide, 2),
+    ] {
+        let shape = match template {
+            Template::GemvBf16Wide => B8_BF16_WIDE,
+            _ => B8_BF16,
+        };
+        assert_eq!(template.shape(), Some(&shape), "m={m}");
+        assert_eq!(
+            template_of(&gemv_bf16(m, 248_320, 5120)),
+            Some(Ported {
+                template,
+                tiles: 3880 * blocks,
+                stages: shape.k_steps(5120),
+            }),
+            "m={m}"
+        );
+    }
+    // Near-miss: the fp8 GEMV of the same shape is the e4m3 template, at B8's K step.
+    assert_eq!(
+        template_of(&gemv_m(8, 5120, 5120)).map(|p| (p.template, p.stages)),
+        Some((Template::GemvTcNarrow, 20))
+    );
+    assert_eq!(B8_BF16.k_steps(5120), 40);
+}
+
+#[test]
+fn a_bf16_gemv_joins_its_neighbours_megakernel_segment() {
+    // The 35B's GDN projections, then its out-projection with the residual: one segment, the
+    // out-proj waiting on nothing it does not read; a norm between splits it.
+    let qkvz = gemv_group_bf16(1, 2048, &[8192, 4096]);
+    let out = CudaStep::Gemv(GemmBf16 {
+        a: ArenaOffset(4 * SLOT),
+        b: WeightIx(3),
+        c: ArenaOffset(5 * SLOT),
+        m: 1,
+        n: 2048,
+        k: 4096,
+        residual: Some(ArenaOffset(6 * SLOT)),
+    });
+    let steps = [qkvz, out];
+    let segments = program(&steps, &flat(&steps)).unwrap();
+    let [BuiltSegment::Mega(mega)] = segments.as_slice() else {
+        panic!("one segment, got {segments:?}")
+    };
+    assert_eq!(mega.steps.len(), 2);
+    assert!(mega.steps.iter().all(|s| s.waits.is_empty()), "independent");
+    let split = [qkvz, norm(9, 10), out];
+    let segments = program(&split, &flat(&split)).unwrap();
+    assert_eq!(megas(&segments).len(), 2, "a legacy step splits the run");
 }
 
 #[test]

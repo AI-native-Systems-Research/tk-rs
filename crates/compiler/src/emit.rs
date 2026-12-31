@@ -501,10 +501,9 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
         CudaStep::Gemm(GemmBf16 { b, n, k, .. })
         | CudaStep::GemmCol64(GemmBf16 { b, n, k, .. })
         | CudaStep::GemmNarrow(GemmBf16 { b, n, k, .. })
-        | CudaStep::Gemv(GemvBf16 {
-            gemm: GemmBf16 { b, n, k, .. },
-            ..
-        }) => Some((b, Role::Bf16([u64::from(n), u64::from(k)], 2))),
+        | CudaStep::Gemv(GemmBf16 { b, n, k, .. }) => {
+            Some((b, Role::Bf16([u64::from(n), u64::from(k)], 2)))
+        }
         CudaStep::GemmFp8(GemmBf16 { b, n, k, .. })
         | CudaStep::GemmCol64Fp8(GemmBf16 { b, n, k, .. })
         | CudaStep::GemmNarrowFp8(GemmBf16 { b, n, k, .. })

@@ -517,7 +517,9 @@ fn gate_up_act(
     let kernel = |g: &TapeStep<'_>| match lower_step(cx, g, computes)? {
         Some(CudaStep::Gemm(g)) => Ok((GateUpKernel::Gemm, g)),
         Some(CudaStep::GemmCol64(g)) => Ok((GateUpKernel::GemmCol64, g)),
-        Some(CudaStep::Gemv(GemvBf16 { gemm: g, split })) => Ok((GateUpKernel::Gemv(split), g)),
+        // The fused gate/up GEMV launch's split, its shape's (`GemvSplit::of`): on its own a bf16
+        // GEMV is the megakernel's, unsplit.
+        Some(CudaStep::Gemv(g)) => Ok((GateUpKernel::Gemv(GemvSplit::of(g.n, g.k, 1)), g)),
         Some(CudaStep::GemmFp8(g)) => Ok((GateUpKernel::GemmFp8, g)),
         Some(CudaStep::GemmCol64Fp8(g)) => Ok((GateUpKernel::GemmCol64Fp8, g)),
         Some(CudaStep::GemvFp8(GemvBf16 { gemm: g, split })) => {
@@ -2602,7 +2604,7 @@ fn gemm_kernel(m: u32, n: u32, k: u32) -> Result<fn(GemmBf16) -> CudaStep, GemmS
     }
     if m == 1 {
         gemv_shape(n, k)?;
-        return Ok(|g| CudaStep::Gemv(GemvBf16::of(g)));
+        return Ok(CudaStep::Gemv);
     }
     gemm_shape(m, n, k)?;
     Ok(CudaStep::Gemm)

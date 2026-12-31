@@ -11,15 +11,43 @@
 //! the one place a box is picked). To [`NARROW_ROWS`] rows B8's epilogue takes only the
 //! accumulator columns those rows are ([`narrow_epilogue`]): the code a play runs once is the
 //! code it fetches cold (#69).
+//!
+//! The decode bf16 GEMVs (#83 3.3) play [`B8_BF16`] and [`B8_BF16_WIDE`]: B8's shapes over bf16
+//! boxes at half the K step, each box the bytes of its fp8 twin's, picked by the same two rules.
 
 use crate::machine::{H100_SXM, H100_WARP_SPEC, MachineFacts, WarpRole, WarpSpecFacts};
 
+/// The element a tensor-core GEMV's weight and activation boxes hold, and what its weight carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemvElem {
+    /// e4m3, a per-channel fp8 weight's: its rows' f32 scales beside it, and the activation rows
+    /// quantized with theirs.
+    E4m3,
+    /// bf16, an unquantized weight's (the lm_head, the 35B's GDN projections): no scales.
+    Bf16,
+}
+
+impl GemvElem {
+    /// One element's bytes.
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::E4m3 => 1,
+            Self::Bf16 => 2,
+        }
+    }
+
+    /// Whether the weight's rows and the activation's carry f32 scales the epilogue applies.
+    pub const fn scaled(self) -> bool {
+        matches!(self, Self::E4m3)
+    }
+}
+
 /// The tensor-core decode GEMV's shape (B8, `oxide/crates/spike-b8`): a CTA's `rows` weight rows
 /// over the whole K, `k_step` columns a ring stage, against an activation box of `act_rows` rows
-/// (WGMMA's N: one activation row a column), through a ring of `stages`.
+/// (WGMMA's N: one activation row a column), through a ring of `stages`, every box of `elem`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemvTcShape {
-    /// Weight rows a tile: the WGMMA's M side, and the multiple every `n` and `k` is.
+    /// Weight rows a tile: the WGMMA's M side.
     pub rows: u32,
     /// K columns a ring stage loads.
     pub k_step: u32,
@@ -27,6 +55,8 @@ pub struct GemvTcShape {
     pub act_rows: u32,
     /// Ring stages.
     pub stages: u32,
+    /// The boxes' element.
+    pub elem: GemvElem,
 }
 
 impl GemvTcShape {
@@ -69,6 +99,7 @@ pub const B8: GemvTcShape = GemvTcShape {
     k_step: 256,
     act_rows: 32,
     stages: 4,
+    elem: GemvElem::E4m3,
 };
 
 /// B8 past its box's rows: the same 64 weight rows against WGMMA's n64, a 64-row activation box,
@@ -81,7 +112,39 @@ pub const B8_WIDE: GemvTcShape = GemvTcShape {
     k_step: B8.k_step / 2,
     act_rows: 64,
     stages: B8.stages,
+    elem: GemvElem::E4m3,
 };
+
+/// The bf16 B8 (#83 3.3): [`B8`] at half its K step, so each of its boxes is [`B8`]'s bytes, its
+/// rows' and its activation rows' as B8's: a lane's ring plays it and the fp8 templates in any
+/// order behind the same semaphores, phases and ring bases.
+pub const B8_BF16: GemvTcShape = GemvTcShape {
+    k_step: B8.k_step / 2,
+    elem: GemvElem::Bf16,
+    ..B8
+};
+
+/// [`B8_WIDE`]'s bf16 twin, as [`B8_BF16`] is [`B8`]'s.
+pub const B8_BF16_WIDE: GemvTcShape = GemvTcShape {
+    k_step: B8_WIDE.k_step / 2,
+    elem: GemvElem::Bf16,
+    ..B8_WIDE
+};
+
+/// Whether `shape` is `twin` in another element: the same rows, activation rows and stages, and
+/// each box the twin's bytes, so every stage lies where the twin's does.
+const fn twin(shape: &GemvTcShape, twin: &GemvTcShape) -> bool {
+    shape.rows == twin.rows
+        && shape.act_rows == twin.act_rows
+        && shape.stages == twin.stages
+        && shape.weight_bytes() == twin.weight_bytes()
+        && shape.act_bytes() == twin.act_bytes()
+}
+
+const _: () = assert!(
+    twin(&B8_BF16, &B8) && twin(&B8_BF16_WIDE, &B8_WIDE),
+    "each bf16 shape's boxes are its fp8 twin's bytes, so one lane ring plays both"
+);
 
 /// Whether a GEMV of `m` activation rows plays [`B8_WIDE`]: past the rows [`B8`]'s box holds.
 pub const fn wide_box(m: u32) -> bool {
@@ -173,10 +236,19 @@ const _: () = assert!(
 );
 
 impl GemvTcShape {
-    /// One ring stage's bytes: a `rows × k_step` e4m3 weight box and an `act_rows × k_step` e4m3
-    /// activation box.
+    /// One stage's weight box: `rows × k_step` elements.
+    pub const fn weight_bytes(&self) -> u32 {
+        self.rows * self.k_step * self.elem.bytes()
+    }
+
+    /// One stage's activation box: `act_rows × k_step` elements.
+    pub const fn act_bytes(&self) -> u32 {
+        self.act_rows * self.k_step * self.elem.bytes()
+    }
+
+    /// One ring stage's bytes: its weight box and its activation box.
     pub const fn stage_bytes(&self) -> u32 {
-        (self.rows + self.act_rows) * self.k_step
+        self.weight_bytes() + self.act_bytes()
     }
 
     /// What one lane of the template holds: one producer warp issuing the ring's loads, one
@@ -322,6 +394,11 @@ pub const B8_WIDE_LANES: Lanes = Lanes::new(&B8_WIDE.footprint(), &H100_WARP_SPE
 pub const GATE_UP_LANES: Lanes = Lanes::new(&GATE_UP_FOOTPRINT, &H100_WARP_SPEC, &H100_SXM);
 pub const ACT_QUANT_LANES: Lanes = Lanes::new(&ACT_QUANT.footprint(), &H100_WARP_SPEC, &H100_SXM);
 
+/// The bf16 shapes' lanes: their fp8 twins' footprints, two each.
+pub const B8_BF16_LANES: Lanes = Lanes::new(&B8_BF16.footprint(), &H100_WARP_SPEC, &H100_SXM);
+pub const B8_BF16_WIDE_LANES: Lanes =
+    Lanes::new(&B8_BF16_WIDE.footprint(), &H100_WARP_SPEC, &H100_SXM);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +445,40 @@ mod tests {
         assert_eq!(GATE_UP_FOOTPRINT.smem, 98_304 + 8192);
         assert_eq!(ACT_QUANT.tiles(8, 17_408), 8 * 9);
         assert_eq!(ACT_QUANT.tiles(1, 2112), 2);
+    }
+
+    #[test]
+    fn the_bf16_shapes_are_their_fp8_twins_at_half_the_k_step() {
+        // Each stage's bytes, and each box's, the twin's: one ring behind the same semaphores.
+        assert_eq!((B8_BF16.stage_bytes(), B8.stage_bytes()), (24_576, 24_576));
+        assert_eq!(
+            (B8_BF16_WIDE.stage_bytes(), B8_WIDE.stage_bytes()),
+            (16_384, 16_384)
+        );
+        assert_eq!(B8_BF16.weight_bytes(), B8.weight_bytes());
+        assert_eq!(B8_BF16_WIDE.act_bytes(), B8_WIDE.act_bytes());
+        assert_eq!(B8_BF16.footprint(), B8.footprint());
+        assert_eq!(B8_BF16_WIDE.footprint(), B8_WIDE.footprint());
+        assert_eq!((B8_BF16.k_step, B8_BF16_WIDE.k_step), (128, 64));
+        for l in [B8_BF16_LANES, B8_BF16_WIDE_LANES] {
+            assert_eq!(l.get(), 2);
+        }
+        // Tiles by 64 output rows, rounding up: the 35B's GDN a/b (32), its hidden (2,048), the
+        // lm_head's vocabulary (248,320).
+        assert_eq!(
+            (
+                B8_BF16.tiles(32),
+                B8_BF16.tiles(2048),
+                B8_BF16.tiles(248_320)
+            ),
+            (1, 32, 3880)
+        );
+        assert_eq!(
+            (B8_BF16.k_steps(5120), B8_BF16_WIDE.k_steps(5120)),
+            (40, 80)
+        );
+        assert_eq!((GemvElem::E4m3.bytes(), GemvElem::Bf16.bytes()), (1, 2));
+        assert!(GemvElem::E4m3.scaled() && !GemvElem::Bf16.scaled());
     }
 
     #[test]

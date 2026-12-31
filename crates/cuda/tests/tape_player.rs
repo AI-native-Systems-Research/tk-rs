@@ -62,7 +62,7 @@ use scratchy_target_cuda::runtime::{
 };
 use scratchy_target_cuda::step::MatmulKernel;
 use scratchy_target_cuda::step::{
-    AttnDecodeBf16, CudaStep, GemvBf16, RopeAppendBf16, gdn_bundle, gdn_scratch,
+    AttnDecodeBf16, CudaStep, RopeAppendBf16, gdn_bundle, gdn_scratch,
 };
 use scratchy_target_cuda::tape::{
     ArenaLayout, ArenaOffset, ArenaSpan, CudaTape, GdnTape, KvTape, RotaryTable, TapeError,
@@ -4907,38 +4907,40 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
 
 /// A launcher's shape refusal now surfaces when the worker records its graphs, as
 /// `WorkerError::Launch`, naming the bucket and the step, instead of at a forward. A one-row tape
-/// whose GEMV has a `k` the launcher refuses (`k` = 4: `validate` checks the spans, not the GEMV's
-/// 8-wide vector), and nothing runs.
+/// whose narrow GEMM is the one-column form at a `k` its launcher refuses (`n` = 1, `k` = 8: the
+/// form walks whole 256-element rows, `step::GEMM_NARROW_BF16_ONE_K_MULTIPLE`, which only the
+/// launcher checks), and nothing runs. (A bf16 GEMV off its vector, this test's fixture before
+/// #83 3.3, is `validate`'s refusal now: `tape::tests`.)
 #[test]
 fn a_launcher_refusal_is_a_worker_error_at_construction() {
     let device = h100();
     static BAD: std::sync::OnceLock<[CudaTape; 1]> = std::sync::OnceLock::new();
     let tapes = BAD.get_or_init(|| {
         let mut t = whole_arena_tape(4096);
-        t.steps = Box::leak(Box::new([CudaStep::Gemv(GemvBf16::of(
+        t.steps = Box::leak(Box::new([CudaStep::GemmNarrow(
             scratchy_target_cuda::step::GemmBf16 {
                 a: ArenaOffset(0),
                 b: WeightIx(0),
                 c: ArenaOffset(1024),
                 m: 1,
-                n: 8,
-                k: 4,
+                n: 1,
+                k: 8,
                 residual: None,
             },
-        ))]));
+        )]));
         t.weight_bytes = Box::leak(Box::new([64]));
         [t]
     });
     let table = [DeviceBuffer::upload(&device, &[0u16; 32]).expect("upload W")];
     let got = CudaWorker::new(&device, tapes, &table, None, None).err();
-    eprintln!("a refused GEMV at worker build: {got:?}");
+    eprintln!("a refused narrow GEMM at worker build: {got:?}");
     assert!(
         matches!(
             got,
             Some(WorkerError::Launch {
                 bucket: 0,
                 step: 0,
-                error: scratchy_target_cuda::kernels::KernelError::GemvShape { n: 8, k: 4 },
+                error: scratchy_target_cuda::kernels::KernelError::NarrowShape { m: 1, n: 1, k: 8 },
             })
         ),
         "{got:?}"

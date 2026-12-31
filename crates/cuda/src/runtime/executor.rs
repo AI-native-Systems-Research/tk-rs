@@ -18,14 +18,15 @@ use super::buffer::DeviceBuffer;
 use super::device::{Bound, CudaDevice};
 use super::{CudaError, check};
 use crate::executor::{
-    ENTRY, GATE_UP_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
+    ENTRY, GATE_UP_WEIGHT, GEMV_BF16_ACT, GEMV_BF16_WEIGHT, GEMV_BF16_WIDE_ACT,
+    GEMV_BF16_WIDE_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
     GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
     SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
 use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
 use crate::tape::{ArenaOffset, WeightIx};
-use crate::template::{ACT_QUANT, B8, GemvTcShape};
+use crate::template::{ACT_QUANT, GemvElem, GemvTcShape};
 use crate::tma::{TileBox, View};
 
 /// The executor's cubin, built by `build.rs`.
@@ -126,11 +127,18 @@ impl Operands<'_> {
         self.arena as u64 + at.0
     }
 
-    /// Weight `b`'s `[n, k]` e4m3 bytes and its `[n]` f32 scales (`step::fp8_weight`).
-    fn weight(&self, b: WeightIx, n: u32, k: u32) -> (u64, u64) {
+    /// Weight `b`'s `[n, k]` bytes, and where its rows' scales are: an e4m3 weight's `[n]` f32
+    /// after them (`step::fp8_weight`); a bf16 weight has none, and the second address is the
+    /// weight's own (only the near-miss reads it, `executor::GemvTcArgs`).
+    fn weight(&self, elem: GemvElem, b: WeightIx, n: u32, k: u32) -> (u64, u64) {
         let w = self.weights[b.0 as usize].ptr() as u64;
-        let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
-        (w, w + at.scale)
+        match elem {
+            GemvElem::E4m3 => {
+                let at = fp8_weight(n, k).expect("`validate` checked the weight's extent");
+                (w, w + at.scale)
+            }
+            GemvElem::Bf16 => (w, w),
+        }
     }
 }
 
@@ -304,7 +312,7 @@ impl DeviceSegment {
                 push(map(x_box, at.slot(g.a), g.m, g.k)?);
             }
             for m in &g.members {
-                let (w, _) = at.weight(m.b, m.n, g.k);
+                let (w, _) = at.weight(g.shape().elem, m.b, m.n, g.k);
                 push(map(w_box, w, m.n, g.k)?);
             }
             let amax = match g.folds() {
@@ -411,6 +419,25 @@ impl StepArgs {
                     ..g
                 }))
             }
+            (
+                Template::GemvBf16 | Template::GemvBf16Narrow | Template::GemvBf16Wide,
+                CudaStep::Gemv(GemmBf16 {
+                    a,
+                    b,
+                    c,
+                    m,
+                    n,
+                    k,
+                    residual,
+                }),
+            ) => gemv(template, a, (m, k), [member(b, c, n), None, None], residual),
+            (
+                Template::GemvBf16 | Template::GemvBf16Narrow | Template::GemvBf16Wide,
+                CudaStep::GemvGroup(g),
+            ) => {
+                let members = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
+                gemv(template, g.a, (g.m, g.k), members, None)
+            }
             (Template::QuantAct, CudaStep::ActQuantFp8(q)) => Some(Self::Quant(q)),
             (
                 Template::GemvQuantTc,
@@ -438,7 +465,8 @@ impl StepArgs {
     }
 }
 
-/// One ring step, as the executor's operands take it: dense, bf16 store, `m` activation rows.
+/// One ring step, as the executor's operands take it: dense, bf16 store, `m` activation rows, its
+/// boxes its template's element (e4m3 or bf16).
 #[derive(Clone, Copy)]
 struct Gemv {
     template: Template,
@@ -537,7 +565,10 @@ impl Gemv {
             }
             Template::GemvTcWide => (GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT),
             Template::GateUpTc | Template::GateUpTcNarrow => (GEMV_TC_ACT, GATE_UP_WEIGHT),
-            _ => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
+            Template::GateUpTcWide => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
+            Template::GemvBf16 | Template::GemvBf16Narrow => (GEMV_BF16_ACT, GEMV_BF16_WEIGHT),
+            Template::GemvBf16Wide => (GEMV_BF16_WIDE_ACT, GEMV_BF16_WIDE_WEIGHT),
+            Template::QuantAct => unreachable!("the quantization has no ring"),
         }
     }
 
@@ -549,7 +580,11 @@ impl Gemv {
             Template::GateUpTc => TemplateId::GateUpTc,
             Template::GateUpTcNarrow => TemplateId::GateUpTcNarrow,
             Template::GemvQuantTc => TemplateId::GemvQuantTc,
-            _ => TemplateId::GateUpTcWide,
+            Template::GateUpTcWide => TemplateId::GateUpTcWide,
+            Template::GemvBf16 => TemplateId::GemvBf16,
+            Template::GemvBf16Narrow => TemplateId::GemvBf16Narrow,
+            Template::GemvBf16Wide => TemplateId::GemvBf16Wide,
+            Template::QuantAct => TemplateId::QuantAct,
         }
     }
 
@@ -559,17 +594,18 @@ impl Gemv {
     /// Absent members repeat the last (never read: their tiles are none).
     fn args(&self, at: Operands<'_>, map: impl Fn(usize) -> u64) -> GemvTcArgs {
         let x_maps = usize::from(!self.folds());
-        let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(self.shape(), self.k);
+        let shape = self.shape();
+        let (k_steps, tail_from, tail_to) = GemvTcArgs::k_shape(shape, self.k);
         let present: Vec<&Member> = self.members.into_iter().collect();
         let last = present.len() - 1;
         let pick = |i: usize| present[i.min(last)];
         let tiles = |i: usize| match present.get(i) {
-            Some(m) => B8.tiles(m.n),
+            Some(m) => shape.tiles(m.n),
             None => 0,
         };
         let (start1, start2, block_tiles) = match self.pair() {
             true => {
-                let t = B8.pair_tiles(present[0].n);
+                let t = shape.pair_tiles(present[0].n);
                 (t, t, t)
             }
             false => {
@@ -594,13 +630,13 @@ impl Gemv {
             act: self.act,
             amax: 0,
             x_map: if self.folds() { 0 } else { map(0) },
-            a_scale: if self.folds() {
+            a_scale: if self.folds() || !shape.elem.scaled() {
                 0
             } else {
                 scales(at, self.a, self.m, self.k)
             },
             w_map: [0, 1, 2].map(|i| map(x_maps + i.min(last))),
-            w_scale: [0, 1, 2].map(|i| at.weight(pick(i).b, pick(i).n, self.k).1),
+            w_scale: [0, 1, 2].map(|i| at.weight(shape.elem, pick(i).b, pick(i).n, self.k).1),
             out: [0, 1, 2].map(|i| at.slot(pick(i).c)),
             residual: [0, 1, 2].map(|i| match self.residual {
                 Some(r) => at.slot(r),
@@ -615,8 +651,9 @@ impl Gemv {
     }
 }
 
-/// `b`'s map over the `[1, 1, rows, cols]` e4m3 view at `ptr`, along axis 2 (TK's default for a
-/// tile): `create_tensor_map`'s geometry (`tma::TileBox::geometry`), encoded by the driver.
+/// `b`'s map over the `[1, 1, rows, cols]` view at `ptr` of the box's element (e4m3 as UINT8,
+/// bf16 as BFLOAT16: TK's `tma_format`), along axis 2 (TK's default for a tile):
+/// `create_tensor_map`'s geometry (`tma::TileBox::geometry`), encoded by the driver.
 fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, DriverError> {
     let g = b.geometry(
         2,
@@ -633,12 +670,17 @@ fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, Driver
         128 => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
         _ => sys::CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE,
     };
+    let format = match b.elem_bytes {
+        1 => sys::CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        2 => sys::CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        e => unreachable!("no GEMV box holds {e}-byte elements"),
+    };
     let mut map = MaybeUninit::<sys::CUtensorMap>::uninit();
     // SAFETY: every array outlives the call and holds `g.dim` entries (or `g.dim - 1` strides).
     unsafe {
         sys::cuTensorMapEncodeTiled(
             map.as_mut_ptr(),
-            sys::CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            format,
             g.dim,
             ptr as *mut c_void,
             g.gmem_shape.as_ptr(),

@@ -43,7 +43,7 @@ use scratchy_subtile::subtile_ir::{
 use scratchy_subtile::subtile_tape::Instr;
 use scratchy_target_cuda::step::{
     AttnDecodeBf16, CudaStep, ExpertGateUpGemvBf16, ExpertGemvSplitBf16, GemmBf16, GemmGroupBf16,
-    GemvBf16, GemvGroupBf16, RopeAppendBf16,
+    RopeAppendBf16,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ARENA_ALIGN, CudaTape, TapeInput, WeightIx,
@@ -176,15 +176,12 @@ fn a_decode_gemm_lowers_to_the_gemv() {
         .expect("a one-row GEMM lowers");
     assert!(matches!(
         c.steps.as_slice(),
-        [CudaStep::Gemv(GemvBf16 {
-            gemm: GemmBf16 {
-                a: ArenaOffset(0),
-                b: WeightIx(1),
-                m: 1,
-                n: 2048,
-                k: 2048,
-                ..
-            },
+        [CudaStep::Gemv(GemmBf16 {
+            a: ArenaOffset(0),
+            b: WeightIx(1),
+            m: 1,
+            n: 2048,
+            k: 2048,
             ..
         })]
     ));
@@ -1488,20 +1485,14 @@ fn a_one_row_attention_lowers_to_the_decode_attention() {
         ]
     ));
     assert!(
-        matches!(
-            c.steps[1],
-            CudaStep::GemvGroup(GemvGroupBf16 {
-                group: GemmGroupBf16 { m: 1, .. },
-                ..
-            })
-        ),
+        matches!(c.steps[1], CudaStep::GemvGroup(GemmGroupBf16 { m: 1, .. })),
         "step 1: {:?}",
         c.steps[1]
     );
     assert!(
         matches!(
             c.steps[8],
-            CudaStep::Gemv(GemvBf16 { gemm: GemmBf16 { m: 1, residual, .. }, .. })
+            CudaStep::Gemv(GemmBf16 { m: 1, residual, .. })
                 if residual.is_some()
         ),
         "step 8: {:?}",

@@ -19,10 +19,10 @@ use crate::step::{
     AddRmsNormQuantFp8, AttnDecodeBf16, AttnPrefillBf16, CUDA_KV_BLOCK_SIZE, CudaStep, EmbedBf16,
     ExpertCombineBf16, ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection,
     ExpertSortBf16, GDN_CONV_KERNEL_RANGE, GDN_HEAD_K, GDN_HEAD_V_MAX, GDN_HEAD_V_MULTIPLE,
-    GDN_SEQUENCE_BYTES, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16, GemmBf16, GemvBf16,
-    MoeRouteBf16, MoeWeight, QuantChainError, RmsNormBf16, RmsNormQuantFp8, RopeAppendBf16,
-    RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch, quant_chain,
-    sort_index_regions,
+    GDN_SEQUENCE_BYTES, GEMV_BF16_MULTIPLE, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16,
+    GemmBf16, GemvBf16, MoeRouteBf16, MoeWeight, QuantChainError, RmsNormBf16, RmsNormQuantFp8,
+    RopeAppendBf16, RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch,
+    gemv_bf16_takes, quant_chain, sort_index_regions,
 };
 
 /// Bytes per activation element: CUDA's activations are bf16.
@@ -703,6 +703,9 @@ pub enum TapeError {
     /// The `step`-th step is a one-row kernel's (a GEMV or the decode attention) and its rows are
     /// `rows`, not 1, or the tape's bucket is not one row.
     OneRowStep { step: usize, rows: u32 },
+    /// The `step`-th step is a bf16 GEMV (or a member of a group of them) of an `n` × `k` weight
+    /// its template does not take (`step::gemv_bf16_takes`): its maps would not encode at load.
+    GemvShape { step: usize, n: u32, k: u32 },
     /// The GEMV scratch is missing, present with no split step, of other bytes than the largest
     /// split step writes (`want`), misaligned, past the arena, or over a region.
     GemvScratch {
@@ -1042,6 +1045,11 @@ impl std::fmt::Display for TapeError {
                 f,
                 "step {step} is a one-row kernel's (the GEMV or the decode attention) at \
                  {rows} rows, or in a bucket of more than one row"
+            ),
+            Self::GemvShape { step, n, k } => write!(
+                f,
+                "step {step} is a bf16 GEMV of n={n} k={k}: its template takes a non-zero n and \
+                 a non-zero k that is a multiple of {GEMV_BF16_MULTIPLE}"
             ),
             Self::RotaryMismatch { step, table, tape } => match tape {
                 Some(t) => write!(
@@ -1808,8 +1816,11 @@ impl CudaTape {
                 }
                 Ok(())
             }
-            CudaStep::Gemv(_)
-            | CudaStep::GemvFp8(_)
+            CudaStep::Gemv(GemmBf16 { n, k, .. }) => match gemv_bf16_takes(n, k) {
+                true => self.one_row(step, s),
+                false => Err(TapeError::GemvShape { step, n, k }),
+            },
+            CudaStep::GemvFp8(_)
             | CudaStep::GemvTcFp8(_)
             | CudaStep::GemvQuantTcFp8(_)
             | CudaStep::RmsNormQuantFp8(_)
@@ -2442,10 +2453,7 @@ impl CudaTape {
     /// passes.
     fn one_row(&self, step: usize, s: &CudaStep) -> Result<(), TapeError> {
         let rows = match *s {
-            CudaStep::Gemv(GemvBf16 {
-                gemm: GemmBf16 { m, .. },
-                ..
-            })
+            CudaStep::Gemv(GemmBf16 { m, .. })
             | CudaStep::GemvFp8(GemvBf16 {
                 gemm: GemmBf16 { m, .. },
                 ..
@@ -4034,6 +4042,11 @@ mod tests {
                 error: QuantChainError::Overwritten { step: 1 },
             },
             TapeError::Mega { step: 1 },
+            TapeError::GemvShape {
+                step: 1,
+                n: 8,
+                k: 4,
+            },
         ];
         for e in &all {
             match e {
@@ -4066,6 +4079,7 @@ mod tests {
                 | TapeError::KvStepGeometry { .. }
                 | TapeError::KvClasses
                 | TapeError::OneRowStep { .. }
+                | TapeError::GemvShape { .. }
                 | TapeError::RotaryMismatch { .. }
                 | TapeError::WriteOverRegion { .. }
                 | TapeError::GdnRegionOutside { .. }
@@ -4151,8 +4165,40 @@ mod tests {
         }
     }
 
+    /// The one-row GEMV's step: `x [1, 512] → W [1024, 512] → y [1, 1024]`.
+    const ONE_ROW_GEMV: CudaStep = CudaStep::Gemv(GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(1),
+        c: ArenaOffset(1024),
+        m: 1,
+        n: 1024,
+        k: 512,
+        residual: None,
+    });
+
+    /// A megakernel segment of one bf16 GEMV step, `n` × `k` at one row: what `check_mega` holds a
+    /// ported step to (its streams, `sm_assign`'s, unchecked here).
+    fn gemv_segment(n: u32, k: u32) -> MegaSegment {
+        use crate::program::{MegaStep, Template};
+        use crate::template::B8_BF16;
+        MegaSegment {
+            steps: Box::leak(Box::new([MegaStep {
+                step: 0,
+                template: Template::GemvBf16Narrow,
+                tiles: B8_BF16.tiles(n),
+                stages: B8_BF16.k_steps(k),
+                level: 0,
+                arrives: None,
+                waits: &[],
+            }])),
+            counters: &[],
+            streams: &[],
+            lanes: &[],
+        }
+    }
+
     /// `x [1, 512] → GEMV (N = 1024) → y [1, 1024]`, the one-row tape: colours 0 `x` at 0 and 1
-    /// `y` at 1024 (256-aligned), weight 1 `W [1024, 512]`.
+    /// `y` at 1024 (256-aligned), weight 1 `W [1024, 512]`; the GEMV a megakernel step.
     const ONE_ROW: CudaTape = CudaTape {
         bucket_m: 1,
         arena: ArenaLayout {
@@ -4163,15 +4209,7 @@ mod tests {
         input: TapeInput::Hidden(span(0, 1024)),
         result: span(1024, 2048),
         weight_bytes: &[0, 1048576],
-        steps: &[CudaStep::Gemv(GemvBf16::of(GemmBf16 {
-            a: ArenaOffset(0),
-            b: WeightIx(1),
-            c: ArenaOffset(1024),
-            m: 1,
-            n: 1024,
-            k: 512,
-            residual: None,
-        }))],
+        steps: &[ONE_ROW_GEMV],
         rotary: None,
         kv: None,
         gdn: None,
@@ -4179,11 +4217,24 @@ mod tests {
         rotary_local: None,
         gemv_scratch: None,
         greedy: Some(GreedyArgmax { width: 1024 }),
-        mega: &[],
+        mega: &[MegaSegment {
+            steps: &[crate::program::MegaStep {
+                step: 0,
+                template: crate::program::Template::GemvBf16Narrow,
+                tiles: crate::template::B8_BF16.tiles(1024),
+                stages: crate::template::B8_BF16.k_steps(512),
+                level: 0,
+                arrives: None,
+                waits: &[],
+            }],
+            counters: &[],
+            streams: &[],
+            lanes: &[],
+        }],
     };
 
-    /// One lowering per opcode (`check_mega`): `steps` is a B8 step, the GEMV, then a B8 step,
-    /// each B8 step in its own segment at its template's tiles. Every near-miss is refused at
+    /// One lowering per opcode (`check_mega`): `steps` is a B8 step, a legacy GEMM, then two B8
+    /// steps, each B8 step in a segment at its template's tiles. Every near-miss is refused at
     /// the step it names: a ported step left to the chain, a legacy step in a segment, a
     /// template's tiles that are not the step's, segments out of order, a segment's steps not
     /// consecutive.
@@ -4199,7 +4250,15 @@ mod tests {
             k: 512,
             residual: None,
         });
-        let steps: &'static [CudaStep] = Box::leak(Box::new([b8, ONE_ROW.steps[0], b8, b8]));
+        let legacy = CudaStep::Gemm(GemmBf16 {
+            m: 256,
+            ..match ONE_ROW_GEMV {
+                CudaStep::Gemv(g) => g,
+                _ => unreachable!("the one-row GEMV"),
+            }
+        });
+        assert_eq!(template_of(&legacy), None, "a legacy step");
+        let steps: &'static [CudaStep] = Box::leak(Box::new([b8, legacy, b8, b8]));
         let at = |step: u32, tiles: u32| MegaStep {
             step,
             template: Template::GemvTcNarrow,
@@ -4260,13 +4319,23 @@ mod tests {
         }
     }
 
-    /// A GEMV whose `k` is off the launcher's 8-wide vector (`k` = 4) validates: `validate` checks
-    /// the spans, and the launcher's own shape rule is what refuses it, at worker build (#1048,
-    /// `tests/tape_player.rs`, `a_launcher_refusal_is_a_worker_error_at_construction`, whose
-    /// fixture this is).
+    /// A bf16 GEMV whose `k` is off its template's 8-wide vector (`k` = 4) is refused by
+    /// `validate` (`step::gemv_bf16_takes`), not at load: its maps would not encode. The
+    /// near-miss, `k` = 8 in its megakernel segment, validates.
     #[test]
-    fn a_gemv_off_the_launchers_vector_passes_validate() {
-        let t = CudaTape {
+    fn a_gemv_off_its_templates_vector_is_refused_by_validate() {
+        let gemv = |k: u32| {
+            CudaStep::Gemv(GemmBf16 {
+                a: ArenaOffset(0),
+                b: WeightIx(0),
+                c: ArenaOffset(1024),
+                m: 1,
+                n: 8,
+                k,
+                residual: None,
+            })
+        };
+        let t = |k: u32| CudaTape {
             bucket_m: 1,
             arena: ArenaLayout {
                 colour_bytes: &[4096],
@@ -4275,18 +4344,8 @@ mod tests {
             },
             input: TapeInput::Hidden(span(0, 4096)),
             result: span(0, 2),
-            weight_bytes: &[64],
-            steps: &const {
-                [CudaStep::Gemv(GemvBf16::of(GemmBf16 {
-                    a: ArenaOffset(0),
-                    b: WeightIx(0),
-                    c: ArenaOffset(1024),
-                    m: 1,
-                    n: 8,
-                    k: 4,
-                    residual: None,
-                }))]
-            },
+            weight_bytes: &[128],
+            steps: Box::leak(Box::new([gemv(k)])),
             rotary: None,
             kv: None,
             gdn: None,
@@ -4294,18 +4353,33 @@ mod tests {
             rotary_local: None,
             gemv_scratch: None,
             greedy: None,
-            mega: &[],
+            mega: Box::leak(Box::new([gemv_segment(8, k)])),
         };
-        assert_eq!(t.validate(), Ok(()));
+        assert_eq!(
+            t(4).validate(),
+            Err(TapeError::GemvShape {
+                step: 0,
+                n: 8,
+                k: 4
+            })
+        );
+        assert_eq!(t(8).validate(), Ok(()));
     }
 
-    /// A one-row GEMV tape validates; a GEMV of more than one row, or one in a bucket of more
-    /// than one row, is refused: the kernel reads one row of `a`.
+    /// A one-row GEMV tape validates, its GEMV in its megakernel segment; one off a segment, of
+    /// more than one row, or in a bucket of more than one row, is refused (the lowering takes it
+    /// at one row only: its m > 1 buckets are #83's next steps).
     #[test]
     fn a_gemv_is_one_row_of_a_one_row_bucket() {
         assert_eq!(ONE_ROW.validate(), Ok(()));
+        // A megakernel opcode (#83 3.3): off its segment, the legacy chain would play it.
+        let chained = CudaTape {
+            mega: &[],
+            ..ONE_ROW
+        };
+        assert_eq!(chained.validate(), Err(TapeError::Mega { step: 0 }));
         let two = CudaTape {
-            steps: Box::leak(Box::new([CudaStep::Gemv(GemvBf16::of(GemmBf16 {
+            steps: Box::leak(Box::new([CudaStep::Gemv(GemmBf16 {
                 a: ArenaOffset(0),
                 b: WeightIx(1),
                 c: ArenaOffset(1024),
@@ -4313,7 +4387,7 @@ mod tests {
                 n: 512,
                 k: 256,
                 residual: None,
-            }))])),
+            })])),
             ..ONE_ROW
         };
         assert_eq!(

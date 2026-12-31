@@ -46,10 +46,10 @@ fn every_stored_kernel_choice_is_its_constants_pick() {
             for (i, s) in tape.steps.iter().enumerate() {
                 let at = format!("{} m={} step {i}", entry.stem, tape.bucket_m);
                 match s {
-                    CudaStep::Gemv(g) | CudaStep::GemvFp8(g) => {
+                    CudaStep::GemvFp8(g) => {
                         assert_eq!(g.split, split(g.gemm.n, g.gemm.k, 1), "{at}");
                     }
-                    CudaStep::GemvGroup(g) | CudaStep::GemvGroupFp8(g) => {
+                    CudaStep::GemvGroupFp8(g) => {
                         let members = g.group.members();
                         for (m, stored) in members.iter().zip(g.splits()) {
                             let want = m.map(|m| split(m.n, g.group.k, 1));

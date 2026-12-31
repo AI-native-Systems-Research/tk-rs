@@ -22,6 +22,14 @@
 //!   (B8 at `pairs = m` into f32, `act_quant_fp8`, B8 for the down) bit for bit; each layer timed
 //!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
 //!
+//! - The bf16 GEMVs (#83 3.3): every bf16 decode GEMV shape of the FP8 tapes (the three
+//!   lm_heads, the 35B's GDN groups and its residual out-projection) and a near-miss of both
+//!   tails, at m = 1, 8, 16, 32 and 64, against an f64 reference beside the legacy launches
+//!   (`gemv_bf16_abt` and its split, residual and group forms, one launch a row): a named change
+//!   of reduction order (WGMMA's f32 over 16-element K chunks for the legacy kernel's per-lane
+//!   sums over 256-element chunks and a shuffle tree), held to the legacy error, not its bits;
+//!   each timed in three cache modes; and the template ABI's near-miss over a bf16 weight.
+//!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
 pub mod common {
@@ -39,7 +47,7 @@ use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
     CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
+    GemvGroupBf16, GemvSplit, GroupMember, QuantRowsFp8, fp8_weight, gemv_scratch_bytes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
@@ -441,6 +449,13 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: CudaEvent) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> i32;
     fn cudaEventDestroy(event: CudaEvent) -> i32;
+    fn cudaMalloc(ptr: *mut *mut std::ffi::c_void, bytes: usize) -> i32;
+    fn cudaMemsetAsync(
+        ptr: *mut std::ffi::c_void,
+        value: i32,
+        bytes: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 type CudaEvent = *mut std::ffi::c_void;
@@ -937,4 +952,522 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
             );
         }
     }
+}
+
+// ── The bf16 GEMVs (#83 3.3) ───────────────────────────────────────────────────────────────────
+
+/// One bf16 GEMV of the FP8 decode tapes: its members' rows (one for a dense GEMV, two for a
+/// group), its `k`, whether it adds a residual, and the stride of the weight rows the f64
+/// reference checks (1: every row; an lm_head's a subsample, with its last row).
+struct Bf16Case {
+    name: &'static str,
+    ns: &'static [u32],
+    k: u32,
+    residual: bool,
+    every: usize,
+}
+
+const BF16_CASES: [Bf16Case; 7] = [
+    Bf16Case {
+        name: "27b-lm_head",
+        ns: &[248_320],
+        k: 5120,
+        residual: false,
+        every: 97,
+    },
+    Bf16Case {
+        name: "35b-lm_head",
+        ns: &[248_320],
+        k: 2048,
+        residual: false,
+        every: 97,
+    },
+    Bf16Case {
+        name: "gemma-lm_head",
+        ns: &[262_144],
+        k: 2816,
+        residual: false,
+        every: 97,
+    },
+    Bf16Case {
+        name: "35b-gdn-qkv/z",
+        ns: &[8192, 4096],
+        k: 2048,
+        residual: false,
+        every: 1,
+    },
+    Bf16Case {
+        name: "35b-gdn-a/b",
+        ns: &[32, 32],
+        k: 2048,
+        residual: false,
+        every: 1,
+    },
+    Bf16Case {
+        name: "35b-out-proj",
+        ns: &[2048],
+        k: 4096,
+        residual: true,
+        every: 1,
+    },
+    // The near-miss of both tails no tape shape has: a last tile of 40 rows (1,000 = 15·64 + 40)
+    // and a K tail of 8 columns (520 = 4·128 + 8, its zeroed atom 56 two-byte elements).
+    Bf16Case {
+        name: "tails-1000x520",
+        ns: &[1000],
+        k: 520,
+        residual: true,
+        every: 1,
+    },
+];
+
+/// The bucket sizes the bf16 GEMVs are measured at: B8's narrow epilogue, its box, the wide box.
+const BF16_MS: [u32; 5] = [1, 8, 16, 32, 64];
+
+/// The bytes past each output that no store may reach (a last tile's rows past `n`).
+const BF16_GUARD: u64 = 4096;
+
+/// The arena's slots: the input rows, the residual, each member's output, the legacy partials.
+const BF16_X: u64 = 0;
+const BF16_RESIDUAL: u64 = 1;
+const BF16_OUT: u64 = 2;
+const BF16_PARTIALS: u64 = 4;
+const BF16_SLOTS: u64 = 5;
+
+impl Bf16Case {
+    /// The step the decode tape lowers it to, at `m` rows over slots of `slot` bytes.
+    fn step(&self, m: u32, slot: u64) -> CudaStep {
+        let at = |s: u64| ArenaOffset(s * slot);
+        let member = |i: usize| GroupMember {
+            b: WeightIx(i as u32),
+            c: at(BF16_OUT + i as u64),
+            n: self.ns[i],
+        };
+        match self.ns {
+            [n] => CudaStep::Gemv(GemmBf16 {
+                a: at(BF16_X),
+                b: WeightIx(0),
+                c: at(BF16_OUT),
+                m,
+                n: *n,
+                k: self.k,
+                residual: self.residual.then(|| at(BF16_RESIDUAL)),
+            }),
+            _ => CudaStep::GemvGroup(GemmGroupBf16 {
+                a: at(BF16_X),
+                m,
+                k: self.k,
+                first: member(0),
+                second: member(1),
+                third: None,
+            }),
+        }
+    }
+
+    /// The K-split partials the legacy launches of one row take: the worker's GEMV scratch.
+    fn partials(&self) -> u64 {
+        match self.step(1, 0) {
+            CudaStep::Gemv(g) => {
+                gemv_scratch_bytes(g.n, 1, GemvSplit::of(g.n, g.k, 1).splits).unwrap()
+            }
+            CudaStep::GemvGroup(g) => GemvGroupBf16::of(g).gemv_scratch_before(3).unwrap(),
+            _ => unreachable!("a bf16 GEMV"),
+        }
+    }
+
+    /// A slot's bytes at `m` rows: the widest operand, an output's guard, 1 MiB-aligned.
+    fn slot(&self, m: u32) -> u64 {
+        let (m, k) = (u64::from(m), u64::from(self.k));
+        let n = u64::from(*self.ns.iter().max().unwrap());
+        [m * k * 2, m * n * 2 + BF16_GUARD, self.partials()]
+            .into_iter()
+            .max()
+            .unwrap()
+            .next_multiple_of(1 << 20)
+    }
+
+    /// Every member's `[n, k]` bf16 weight, splitmix64 in [-1, 1].
+    fn weights(&self) -> Vec<Vec<u16>> {
+        (self.ns.iter().enumerate())
+            .map(|(i, &n)| bf16_inputs(n as usize * self.k as usize, 0xB16 ^ ((i as u64) << 8)))
+            .collect()
+    }
+
+    /// The weight bytes one play streams.
+    fn weight_bytes(&self) -> u64 {
+        self.ns
+            .iter()
+            .map(|&n| 2 * u64::from(n) * u64::from(self.k))
+            .sum()
+    }
+}
+
+/// A bf16 case's arena at `m` rows, poisoned (0xA5), its input rows and residual (each member's
+/// `[m, n]`; only a dense GEMV reads it) written; and those rows.
+fn bf16_arena(
+    device: &CudaDevice,
+    case: &Bf16Case,
+    m: u32,
+    seed: u64,
+) -> (DeviceBuffer, Vec<u16>, Vec<u16>) {
+    let slot = case.slot(m);
+    let mut host = vec![0xA5u8; (BF16_SLOTS * slot) as usize];
+    let x = bf16_inputs((m * case.k) as usize, seed);
+    let residual = bf16_inputs((m * case.ns[0]) as usize, seed ^ 0xFF);
+    let mut put = |at: u64, words: &[u16]| {
+        for (i, w) in words.iter().enumerate() {
+            host[at as usize + 2 * i..][..2].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    put(BF16_X * slot, &x);
+    put(BF16_RESIDUAL * slot, &residual);
+    let arena = DeviceBuffer::upload_bytes(device, &host).unwrap();
+    (arena, x, residual)
+}
+
+/// The legacy launches of `step` (the worker's `Gemv` and `GemvGroup` arms before #83 3.3, at the
+/// split `GemvSplit::of` picks), one a row, on the legacy default stream, not waited for.
+fn bf16_legacy_async(arena: &DeviceBuffer, weights: &[DeviceBuffer], step: &CudaStep, slot: u64) {
+    let at = |a: ArenaOffset, bytes: u64| arena.ptr().wrapping_byte_add((a.0 + bytes) as usize);
+    let partials = ArenaOffset(BF16_PARTIALS * slot);
+    let null = std::ptr::null_mut();
+    match *step {
+        CudaStep::Gemv(g) => {
+            let b = weights[g.b.0 as usize].ptr().cast_const();
+            let (n, k) = (u64::from(g.n), u64::from(g.k));
+            let splits = GemvSplit::of(g.n, g.k, 1).splits;
+            let parts = at(partials, 0);
+            for row in 0..u64::from(g.m) {
+                let (a, c) = (at(g.a, 2 * row * k).cast_const(), at(g.c, 2 * row * n));
+                // SAFETY: every pointer is the arena's or the weight's, each slot wider than its
+                // operand, the partials slot the split's scratch; the worker's legacy launches.
+                let r = unsafe {
+                    match g.residual {
+                        Some(r) => kernels::gemv_bf16_residual(
+                            (a, b, c),
+                            parts,
+                            (g.n, g.k, splits),
+                            at(r, 2 * row * n).cast_const(),
+                            null,
+                        ),
+                        None if splits == 1 => kernels::gemv_bf16_abt(a, b, c, (g.n, g.k), null),
+                        None => {
+                            kernels::gemv_split_bf16_abt((a, b, c), parts, (g.n, g.k, splits), null)
+                        }
+                    }
+                };
+                r.expect("the legacy bf16 GEMV");
+            }
+        }
+        CudaStep::GemvGroup(g) => {
+            let gw = GemvGroupBf16::of(g);
+            let present: Vec<(usize, GroupMember)> = (g.members().iter().enumerate())
+                .filter_map(|(i, m)| m.map(|m| (i, m)))
+                .collect();
+            let splits: Vec<u32> = gw.splits().iter().flatten().map(|s| s.splits).collect();
+            let parts: Vec<*mut std::ffi::c_void> = (present.iter().zip(&splits))
+                .map(|(&(i, _), &sp)| match sp {
+                    1 => null,
+                    _ => at(partials, gw.gemv_scratch_before(i).unwrap()),
+                })
+                .collect();
+            for row in 0..u64::from(g.m) {
+                let members: Vec<_> = (present.iter())
+                    .map(|(_, mm)| {
+                        let b = weights[mm.b.0 as usize].ptr().cast_const();
+                        (b, at(mm.c, 2 * row * u64::from(mm.n)), mm.n)
+                    })
+                    .collect();
+                let a = at(g.a, 2 * row * u64::from(g.k)).cast_const();
+                // SAFETY: as the dense arm's; each member's partials after the ones before it.
+                unsafe { kernels::gemv_group_bf16_abt(a, &members, &parts, (g.k, &splits), null) }
+                    .expect("the legacy bf16 GEMV group");
+            }
+        }
+        _ => unreachable!("a bf16 GEMV"),
+    }
+}
+
+/// A bf16 word as the f64 it is.
+fn bf16_f64(b: u16) -> f64 {
+    f64::from(f32::from_bits(u32::from(b) << 16))
+}
+
+/// `Σ x[c, :] · w[j, :]` in f64 for each of the `m` activation rows `c` and each weight row `j` of
+/// `rows`: `[rows.len(), m]`, split across threads by weight row.
+fn bf16_reference(x: &[u16], w: &[u16], m: usize, k: usize, rows: &[usize]) -> Vec<f64> {
+    let x: Vec<f64> = x.iter().map(|&b| bf16_f64(b)).collect();
+    let mut out = vec![0f64; rows.len() * m];
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let per = rows.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (chunk, cells) in out.chunks_mut(per * m).enumerate() {
+            let x = &x;
+            s.spawn(move || {
+                for (r, cell) in cells.chunks_mut(m).enumerate() {
+                    let wr = &w[rows[chunk * per + r] * k..][..k];
+                    let wr: Vec<f64> = wr.iter().map(|&b| bf16_f64(b)).collect();
+                    for (c, v) in cell.iter_mut().enumerate() {
+                        *v = (x[c * k..][..k].iter().zip(&wr)).map(|(a, b)| a * b).sum();
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// One output's errors against its f64 reference.
+#[derive(Default)]
+struct Errs {
+    max: f64,
+    sq: f64,
+    count: u64,
+    /// The largest |reference|: the scale of the one bf16 ulp the rule allows.
+    mag: f64,
+}
+
+impl Errs {
+    fn add(&mut self, gpu: u16, want: f64) {
+        let e = (bf16_f64(gpu) - want).abs();
+        self.max = if e.is_nan() {
+            f64::INFINITY
+        } else {
+            self.max.max(e)
+        };
+        self.sq += e * e;
+        self.count += 1;
+        self.mag = self.mag.max(want.abs());
+    }
+
+    fn rms(&self) -> f64 {
+        (self.sq / self.count as f64).sqrt()
+    }
+}
+
+/// One bf16 ulp at magnitude `v`: `2^(⌊log₂ v⌋ − 7)`.
+fn bf16_ulp(v: f64) -> f64 {
+    2f64.powi(v.log2().floor() as i32 - 7)
+}
+
+/// The correctness rule of the bf16 GEMV (a named change of reduction order, #15): against an f64
+/// reference of the same bf16 inputs, the executor's max abs error at most the legacy launches'
+/// plus one bf16 ulp of the outputs' magnitude, its RMS error at most 1.25× theirs; every output
+/// written, and no store past a member's `n` rows (its guard still poisoned). Both are one f32 sum
+/// rounded once to bf16 (twice with a residual), so their errors are that rounding's and differ
+/// only where the f32 sums' orders tip a rounding: an output's error grows by at most one ulp.
+#[test]
+fn the_bf16_gemvs_play_within_the_legacy_gemvs_error() {
+    let device = h100();
+    let mut failed = 0;
+    for case in &BF16_CASES {
+        let hosts = case.weights();
+        let weights: Vec<DeviceBuffer> = (hosts.iter())
+            .map(|w| DeviceBuffer::upload(&device, w).unwrap())
+            .collect();
+        for m in BF16_MS {
+            let slot = case.slot(m);
+            let step = case.step(m, slot);
+            let (theirs, x, residual) = bf16_arena(&device, case, m, 61 + u64::from(m));
+            {
+                let _bound = device.bind().unwrap();
+                bf16_legacy_async(&theirs, &weights, &step, slot);
+                sync(&device);
+            }
+            let (ours, _, _) = bf16_arena(&device, case, m, 61 + u64::from(m));
+            let seg = segment(&[step]);
+            let operands = Operands {
+                arena: ours.ptr(),
+                weights: &weights,
+            };
+            let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
+            play(&device, &dev, Entry::Executor);
+            let (ours, theirs) = (ours.download().unwrap(), theirs.download().unwrap());
+            let (mut e_ours, mut e_theirs) = (Errs::default(), Errs::default());
+            let (mm, k) = (m as usize, case.k as usize);
+            let mut ok = true;
+            for (i, &n) in case.ns.iter().enumerate() {
+                let n = n as usize;
+                let out = ((BF16_OUT + i as u64) * slot / 2) as usize;
+                let ours_out = &ours[out..][..mm * n];
+                let unwritten = ours_out.iter().filter(|&&w| w == 0xA5A5).count();
+                let guard = &ours[out + mm * n..][..(BF16_GUARD / 2) as usize];
+                let past = guard.iter().filter(|&&w| w != 0xA5A5).count();
+                ok &= unwritten == 0 && past == 0;
+                if unwritten + past > 0 {
+                    println!(
+                        "EXEC_BF16 {} m={m} member {i}: {unwritten} outputs unwritten, {past} \
+                         words past n written",
+                        case.name
+                    );
+                }
+                let mut rows: Vec<usize> = (0..n).step_by(case.every).collect();
+                if rows.last() != Some(&(n - 1)) {
+                    rows.push(n - 1);
+                }
+                let want = bf16_reference(&x, &hosts[i], mm, k, &rows);
+                for (r, &j) in rows.iter().enumerate() {
+                    for c in 0..mm {
+                        let add = match case.residual {
+                            true => bf16_f64(residual[c * n + j]),
+                            false => 0.0,
+                        };
+                        let v = want[r * mm + c] + add;
+                        e_ours.add(ours[out + c * n + j], v);
+                        let t = theirs[out + c * n + j];
+                        assert_ne!(t, 0xA5A5, "{} m={m}: the legacy launch wrote", case.name);
+                        e_theirs.add(t, v);
+                    }
+                }
+            }
+            let ulp = bf16_ulp(e_ours.mag.max(e_theirs.mag));
+            let max_ok = e_ours.max <= e_theirs.max + ulp;
+            let rms_ok = e_ours.rms() <= 1.25 * e_theirs.rms();
+            ok &= max_ok && rms_ok;
+            println!(
+                "EXEC_BF16 {} m={m} checked {} ours max {:.4e} rms {:.4e} legacy max {:.4e} rms \
+                 {:.4e} ulp {ulp:.4e} rms_ratio {:.3}: {}",
+                case.name,
+                e_ours.count,
+                e_ours.max,
+                e_ours.rms(),
+                e_theirs.max,
+                e_theirs.rms(),
+                e_ours.rms() / e_theirs.rms(),
+                if ok { "PASS" } else { "FAIL" }
+            );
+            failed += u32::from(!ok);
+        }
+    }
+    assert_eq!(failed, 0, "every bf16 GEMV within the legacy GEMV's error");
+}
+
+/// Every bf16 case at every m, timed by CUDA events in each cache mode: warm (back to back), L2
+/// flushed (a 125 MB legacy GEMV first), and decode's (an 8 GB write past L2 and the TLB's
+/// reach, then the near-miss entry, which evicts the executor's instructions), the executor's
+/// one launch against the legacy launches (one a row), with each one's weight read rate.
+#[test]
+fn every_decode_bf16_gemv_is_timed_against_its_legacy_launches() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: an out-pointer to a local; never freed (the test process exits).
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
+    for case in &BF16_CASES {
+        let weights: Vec<DeviceBuffer> = (case.weights().iter())
+            .map(|w| DeviceBuffer::upload(&device, w).unwrap())
+            .collect();
+        let gb = case.weight_bytes() as f64 / 1e9;
+        for m in BF16_MS {
+            let slot = case.slot(m);
+            let step = case.step(m, slot);
+            let (arena, _, _) = bf16_arena(&device, case, m, 71);
+            let seg = segment(&[step]);
+            let operands = Operands {
+                arena: arena.ptr(),
+                weights: &weights,
+            };
+            let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
+            let bound = device.bind().unwrap();
+            let launch = |entry| unsafe {
+                device
+                    .executor()
+                    .launch(&bound, entry, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            };
+            for mode in ["warm", "flushed", "decode"] {
+                let before = || match mode {
+                    "warm" => {}
+                    "flushed" => legacy_async(&flush, &flush_step),
+                    _ => {
+                        // SAFETY: `big` is `BIG` bytes of this device, on the default stream.
+                        let r = unsafe { cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()) };
+                        assert_eq!(r, 0, "memset");
+                        launch(Entry::NearMiss);
+                    }
+                };
+                let ours = timed(before, || launch(Entry::Executor));
+                let theirs = timed(before, || bf16_legacy_async(&arena, &weights, &step, slot));
+                println!(
+                    "EXEC_BF16_TIME {} m={m} {mode} executor_us {ours:.2} legacy_us {theirs:.2} \
+                     ratio {:.3} executor_GBps {:.0} legacy_GBps {:.0}",
+                    case.name,
+                    ours / theirs,
+                    gb / (ours * 1e-6),
+                    gb / (theirs * 1e-6)
+                );
+            }
+        }
+    }
+}
+
+/// The template ABI's near-miss over a bf16 weight: tile 5's first weight element is +0, so the
+/// near-miss's consumer skips that tile's ring releases (its probe for an unscaled weight) and
+/// its producer's refill waits on a phase that never completes: the hang its own SM reports. The
+/// executor plays the same data, every output written, the same bits on a second play.
+#[test]
+fn the_template_near_miss_catches_a_skipped_arrive_in_the_bf16_gemv() {
+    let device = h100();
+    let (n, k) = (4096u32, 17_408u32);
+    let mut w = bf16_inputs(n as usize * k as usize, 0xB16E);
+    w[5 * 64 * k as usize] = 0;
+    // No other tile's probe is +0: the hang is tile 5's alone.
+    for t in (0..n / 64).filter(|&t| t != 5) {
+        if w[(t * 64 * k) as usize] == 0 {
+            w[(t * 64 * k) as usize] = 0x3F80;
+        }
+    }
+    let weights = [DeviceBuffer::upload(&device, &w).unwrap()];
+    let case = Bf16Case {
+        name: "near-miss",
+        ns: &[4096],
+        k,
+        residual: false,
+        every: 1,
+    };
+    let slot = case.slot(1);
+    let step = case.step(1, slot);
+    let seg = segment(&[step]);
+    let run = |entry| {
+        let (arena, _, _) = bf16_arena(&device, &case, 1, 81);
+        let operands = Operands {
+            arena: arena.ptr(),
+            weights: &weights,
+        };
+        let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
+        play(&device, &dev, entry);
+        let out = arena.download().unwrap();
+        let at = (BF16_OUT * slot / 2) as usize;
+        (dev.stalls().unwrap(), out[at..][..n as usize].to_vec())
+    };
+    let (stalls, _) = run(Entry::NearMiss);
+    let hit: Vec<usize> = (stalls.iter().enumerate())
+        .filter(|(_, s)| **s != 0)
+        .map(|(sm, _)| sm)
+        .collect();
+    let sm = (0..PROGRAM_SMS as u32)
+        .find(|&sm| sm_run(64, sm) == (5, 1))
+        .expect("tile 5 runs alone on one SM") as usize;
+    println!("EXEC_BF16 near-miss stalled SMs {hit:?}");
+    assert_eq!(
+        hit,
+        vec![sm],
+        "the skip hangs its own SM's ring, and only it"
+    );
+    let (_, first) = run(Entry::Executor);
+    assert!(first.iter().all(|&w| w != 0xA5A5), "every output written");
+    assert_eq!(
+        run(Entry::Executor).1,
+        first,
+        "the same bits on a second play"
+    );
+    println!("EXEC_BF16 near-miss OBSERVED, executor deterministic");
 }

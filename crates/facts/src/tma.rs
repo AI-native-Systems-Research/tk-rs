@@ -41,6 +41,11 @@ pub struct TileBox {
 }
 
 impl TileBox {
+    /// The box's bytes: what one load of it lands.
+    pub const fn bytes(&self) -> u32 {
+        self.elem_bytes * self.rows * self.cols
+    }
+
     /// `create_tensor_map<ST, axis>`'s geometry of this box along `axis` (0, 1 or 2; an
     /// unswizzled tile only along 2) over `v`.
     pub const fn geometry(&self, axis: i32, v: View) -> Geometry {

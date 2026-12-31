@@ -1490,7 +1490,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     }
                     // One lowering per opcode: `validate` (`check_mega`) holds every ported step to
                     // its megakernel segment, which the arm above launches.
-                    CudaStep::GemvTcFp8(_)
+                    CudaStep::Gemv(_)
+                    | CudaStep::GemvGroup(_)
+                    | CudaStep::GemvTcFp8(_)
                     | CudaStep::GemvGroupTcFp8(_)
                     | CudaStep::GateUpTcFp8(_)
                     | CudaStep::ActQuantFp8(_)
@@ -1697,48 +1699,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             kernels::gemm_narrow_bf16_abt(slot(a), b, slot(c), (m, n, k), stream.0)
                         }
                     }
-                    CudaStep::Gemv(GemvBf16 {
-                        gemm:
-                            GemmBf16 {
-                                a,
-                                b,
-                                c,
-                                n,
-                                k,
-                                residual,
-                                ..
-                            },
-                        split,
-                    }) => {
-                        let b = weights[b.0 as usize].ptr();
-                        let splits = split.splits;
-                        // SAFETY: as above, for `a` (`k`, its `m` is 1: `validate`), `b` (`n*k`) and
-                        // `c` (`n`); the scratch is the tape's GEMV scratch, at least this step's
-                        // partials' bytes, which no other step touches (`validate`).
-                        unsafe {
-                            // One split is the unsplit launcher, the same kernel and bits, so its
-                            // refusal stays `GemvShape` (#1048's `tape_player` pin).
-                            // FP8 S8 W4a: the residual epilogue (the 35B's GDN out_proj).
-                            if let Some(r) = residual {
-                                kernels::gemv_bf16_residual(
-                                    (slot(a), b, slot(c)),
-                                    partials,
-                                    (n, k, splits),
-                                    slot(r).cast_const(),
-                                    stream.0,
-                                )
-                            } else if splits == 1 {
-                                kernels::gemv_bf16_abt(slot(a), b, slot(c), (n, k), stream.0)
-                            } else {
-                                kernels::gemv_split_bf16_abt(
-                                    (slot(a), b, slot(c)),
-                                    partials,
-                                    (n, k, splits),
-                                    stream.0,
-                                )
-                            }
-                        }
-                    }
                     CudaStep::GemmGroup(g) => {
                         let members: Vec<(*const c_void, *mut c_void, u32)> = (g.members().iter())
                             .flatten()
@@ -1761,41 +1721,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                                 slot(g.a),
                                 &members,
                                 (g.m, g.k),
-                                stream.0,
-                            )
-                        }
-                    }
-                    CudaStep::GemvGroup(gw @ GemvGroupBf16 { group: g, .. }) => {
-                        let present: Vec<(usize, GroupMember)> = (g.members().iter().enumerate())
-                            .filter_map(|(i, m)| m.map(|m| (i, m)))
-                            .collect();
-                        let members: Vec<(*const c_void, *mut c_void, u32)> = (present.iter())
-                            .map(|(_, m)| {
-                                (weights[m.b.0 as usize].ptr().cast_const(), slot(m.c), m.n)
-                            })
-                            .collect();
-                        let splits = Self::member_splits(&gw, &present);
-                        // Member `i`'s partials follow the members' before it
-                        // (`GemvGroupBf16::gemv_scratch_before`), null at one split.
-                        let parts: Vec<*mut c_void> = (present.iter().zip(&splits))
-                            .map(|(&(i, _), &sp)| {
-                                (gw.gemv_scratch_before(i))
-                                    .filter(|_| sp > 1 && !partials.is_null())
-                                    .map_or(std::ptr::null_mut(), |before| {
-                                        partials.cast::<u8>().wrapping_add(before as usize).cast()
-                                    })
-                            })
-                            .collect();
-                        // SAFETY: as the `Gemv` arm, for `a` (`k`) and each member's `b`, `c` and
-                        // partials: the tape's GEMV scratch holds every member's partials one after
-                        // another (`CudaStep::gemv_scratch`, which `validate` checked), so no two
-                        // members' overlap.
-                        unsafe {
-                            kernels::gemv_group_bf16_abt(
-                                slot(g.a),
-                                &members,
-                                &parts,
-                                (g.k, &splits),
                                 stream.0,
                             )
                         }

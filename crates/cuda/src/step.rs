@@ -52,9 +52,10 @@ pub enum CudaStep {
     /// [`Self::Gemm`], another kernel. The lowering's `MatmulTile` arm chooses it at expansion.
     GemmNarrow(GemmBf16),
     /// The bf16 GEMV, a one-row GEMM, lowered from `SubOp::MatmulTile` of a one-row bucket whose
-    /// `n` the narrow GEMM does not take (`kernels/gemv_bf16.cu`): the operands of [`Self::Gemm`]
-    /// with `m = 1`, another kernel. The lowering's `MatmulTile` arm chooses it at expansion.
-    Gemv(GemvBf16),
+    /// `n` the narrow GEMM does not take: the operands of [`Self::Gemm`] with `m = 1`, another
+    /// kernel. The lowering's `MatmulTile` arm chooses it at expansion. A megakernel step
+    /// (`program::Template::GemvBf16`, #83 3.3): the bf16 B8, no K split.
+    Gemv(GemmBf16),
     /// The bf16 RMSNorm, lowered from `SubOp::RmsNorm` (`kernels/rms_norm_bf16.cu`).
     RmsNorm(RmsNormBf16),
     /// The bf16 elementwise add, lowered from `Elementwise(Add)` (`kernels/add_bf16.cu`).
@@ -165,12 +166,10 @@ pub enum CudaStep {
     /// (`kernels/gemm_narrow_bf16.cu`, `scratchy_cuda_gemm_narrow_group_bf16_abt`). Each member's
     /// output is the bits of its own [`Self::GemmNarrow`].
     GemmNarrowGroup(GemmGroupBf16),
-    /// [`Self::Gemv`] of up to three weights off one input in one launch, lowered from the
-    /// `SiblingMatmuls` fold of a one-row bucket (`kernels/gemv_bf16.cu`,
-    /// `scratchy_cuda_gemv_group_bf16_abt`). Each member takes its own K split
-    /// ([`gemv_splits`]), its partials at its own place in the GEMV scratch, so its output is the
-    /// bits of its own [`Self::Gemv`].
-    GemvGroup(GemvGroupBf16),
+    /// [`Self::Gemv`] of up to three weights off one input, lowered from the `SiblingMatmuls` fold
+    /// of a one-row bucket: one megakernel step whose tiles are its members' (#83 3.3), each
+    /// member's output the bits of its own [`Self::Gemv`].
+    GemvGroup(GemmGroupBf16),
     /// `sum = a + b`, then `y = rmsnorm(sum)`, in one launch, lowered from the `AddRmsNorm` fold
     /// of an `Elementwise(Add)` into the `RmsNorm` reading it (#1049, Qwen's residual add and the
     /// next norm; `kernels/rms_norm_bf16.cu`, `scratchy_cuda_add_rms_norm_bf16`). Both outputs
@@ -368,6 +367,19 @@ pub const fn gemv_tc_f32_bytes(rows: u32, n: u32) -> Option<u64> {
         return None;
     };
     one.checked_mul(2)
+}
+
+/// Whether the bf16 GEMV ([`CudaStep::Gemv`], a member of [`CudaStep::GemvGroup`]) takes an
+/// `n` × `k` weight: `n` non-zero (any: its stores are masked to `n`), `k` a non-zero multiple of
+/// [`GEMV_BF16_MULTIPLE`] (every row stride of its weight and activation maps a multiple of 16
+/// bytes, as a TMA map needs), both at most `i32::MAX`. `validate` holds every such step to it, so
+/// a map the runtime encodes at load is one the driver takes.
+pub const fn gemv_bf16_takes(n: u32, k: u32) -> bool {
+    n != 0
+        && k != 0
+        && k.is_multiple_of(GEMV_BF16_MULTIPLE)
+        && n <= i32::MAX as u32
+        && k <= i32::MAX as u32
 }
 
 /// The weight bytes a decode fp8 GEMV launch reads at or above which it runs on the tensor cores
@@ -618,7 +630,8 @@ impl GateUpKernel {
         match self {
             Self::Gemm => CudaStep::Gemm(g),
             Self::GemmCol64 => CudaStep::GemmCol64(g),
-            Self::Gemv(split) => CudaStep::Gemv(GemvBf16 { gemm: g, split }),
+            // The fused launch's own split; on its own the GEMV is the megakernel's, unsplit.
+            Self::Gemv(_) => CudaStep::Gemv(g),
             Self::GemmFp8 => CudaStep::GemmFp8(g),
             Self::GemmCol64Fp8 => CudaStep::GemmCol64Fp8(g),
             Self::GemvFp8(split) => CudaStep::GemvFp8(GemvBf16 { gemm: g, split }),
@@ -759,12 +772,13 @@ pub enum GroupKind {
 }
 
 impl GroupKind {
-    /// A member as the step it is on its own (a GEMV at its shape's split, [`GemvBf16::of`]).
+    /// A member as the step it is on its own (a CUDA-core GEMV at its shape's split,
+    /// [`GemvBf16::of`]).
     pub const fn step(self, g: GemmBf16) -> CudaStep {
         match self {
             Self::Gemm => CudaStep::Gemm(g),
             Self::GemmNarrow => CudaStep::GemmNarrow(g),
-            Self::Gemv => CudaStep::Gemv(GemvBf16::of(g)),
+            Self::Gemv => CudaStep::Gemv(g),
             Self::GemmFp8 => CudaStep::GemmFp8(g),
             Self::GemmNarrowFp8 => CudaStep::GemmNarrowFp8(g),
             Self::GemvFp8 => CudaStep::GemvFp8(GemvBf16::of(g)),
@@ -772,12 +786,13 @@ impl GroupKind {
         }
     }
 
-    /// The grouped step of `g` (a GEMV group at each member's split, [`GemvGroupBf16::of`]).
+    /// The grouped step of `g` (a CUDA-core GEMV group at each member's split,
+    /// [`GemvGroupBf16::of`]).
     pub const fn grouped(self, g: GemmGroupBf16) -> CudaStep {
         match self {
             Self::Gemm => CudaStep::GemmGroup(g),
             Self::GemmNarrow => CudaStep::GemmNarrowGroup(g),
-            Self::Gemv => CudaStep::GemvGroup(GemvGroupBf16::of(g)),
+            Self::Gemv => CudaStep::GemvGroup(g),
             Self::GemmFp8 => CudaStep::GemmGroupFp8(g),
             Self::GemmNarrowFp8 => CudaStep::GemmNarrowGroupFp8(g),
             Self::GemvFp8 => CudaStep::GemvGroupFp8(GemvGroupBf16::of(g)),
@@ -1027,8 +1042,7 @@ impl GemvSplit {
     }
 }
 
-/// A dense decode GEMV ([`CudaStep::Gemv`], [`CudaStep::GemvFp8`]): the GEMM it computes, at
-/// its K split.
+/// A dense CUDA-core decode GEMV ([`CudaStep::GemvFp8`]): the GEMM it computes, at its K split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct GemvBf16 {
     pub gemm: GemmBf16,
@@ -1045,7 +1059,7 @@ impl GemvBf16 {
     }
 }
 
-/// A grouped decode GEMV ([`CudaStep::GemvGroup`], [`CudaStep::GemvGroupFp8`]): the group, and
+/// A grouped CUDA-core decode GEMV ([`CudaStep::GemvGroupFp8`]): the group, and
 /// each member's K split, as [`GemmGroupBf16`]'s members (`third` exactly when it has one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct GemvGroupBf16 {
@@ -2157,9 +2171,7 @@ impl CudaStep {
     /// named, so a new step states whether it is one.
     pub const fn gemv_split(&self) -> Option<(u32, u32, u32)> {
         match *self {
-            Self::Gemv(GemvBf16 { gemm, split }) | Self::GemvFp8(GemvBf16 { gemm, split }) => {
-                Some((gemm.n, 1, split.splits))
-            }
+            Self::GemvFp8(GemvBf16 { gemm, split }) => Some((gemm.n, 1, split.splits)),
             Self::RouterLogits(RouterLogitsBf16 {
                 experts,
                 kernel: MatmulKernel::Gemv(split),
@@ -2206,7 +2218,6 @@ impl CudaStep {
             // scratch ([`GemmGroupBf16::gemv_scratch_before`]); [`Self::gemv_scratch`] sums them.
             | Self::GemmGroup(_)
             | Self::GemmNarrowGroup(_)
-            | Self::GemvGroup(_)
             | Self::AddRmsNorm(_)
             | Self::NormAdd(_)
             | Self::GateUpAct(_)
@@ -2219,7 +2230,10 @@ impl CudaStep {
             | Self::GemmGroupFp8(_)
             | Self::GemmNarrowGroupFp8(_)
             | Self::GemvGroupFp8(_)
-            // B8 takes no K split; a gate/up's f32 rows are its own scratch (`gemv_scratch`).
+            // B8 takes no K split, fp8 or bf16; a gate/up's f32 rows are its own scratch
+            // (`gemv_scratch`).
+            | Self::Gemv(_)
+            | Self::GemvGroup(_)
             | Self::GemvTcFp8(_)
             | Self::GemvGroupTcFp8(_)
             | Self::GateUpTcFp8(_)
@@ -2239,7 +2253,7 @@ impl CudaStep {
         match *self {
             Self::Gemm(g) => Some((GroupKind::Gemm, g)),
             Self::GemmNarrow(g) => Some((GroupKind::GemmNarrow, g)),
-            Self::Gemv(GemvBf16 { gemm: g, .. }) => Some((GroupKind::Gemv, g)),
+            Self::Gemv(g) => Some((GroupKind::Gemv, g)),
             Self::GemmFp8(g) => Some((GroupKind::GemmFp8, g)),
             Self::GemmNarrowFp8(g) => Some((GroupKind::GemmNarrowFp8, g)),
             Self::GemvFp8(GemvBf16 { gemm: g, .. }) => Some((GroupKind::GemvFp8, g)),
@@ -2303,7 +2317,7 @@ impl CudaStep {
         match *self {
             Self::GemmGroup(g) => Some((GroupKind::Gemm, g)),
             Self::GemmNarrowGroup(g) => Some((GroupKind::GemmNarrow, g)),
-            Self::GemvGroup(GemvGroupBf16 { group: g, .. }) => Some((GroupKind::Gemv, g)),
+            Self::GemvGroup(g) => Some((GroupKind::Gemv, g)),
             Self::GemmGroupFp8(g) => Some((GroupKind::GemmFp8, g)),
             Self::GemmNarrowGroupFp8(g) => Some((GroupKind::GemmNarrowFp8, g)),
             Self::GemvGroupFp8(GemvGroupBf16 { group: g, .. }) => Some((GroupKind::GemvFp8, g)),
@@ -2540,7 +2554,7 @@ impl CudaStep {
                 None => None,
             };
         }
-        if let Self::GemvGroup(g) | Self::GemvGroupFp8(g) = self {
+        if let Self::GemvGroupFp8(g) = self {
             return g.gemv_scratch_before(3);
         }
         if let Self::GateUpAct(g) = self {
@@ -2564,9 +2578,7 @@ impl CudaStep {
     /// `validate` checks every member's through [`Self::parts`].
     pub const fn extents(&self) -> Option<StepExtents> {
         match *self {
-            Self::GemmGroup(g)
-            | Self::GemmNarrowGroup(g)
-            | Self::GemvGroup(GemvGroupBf16 { group: g, .. }) => {
+            Self::GemmGroup(g) | Self::GemmNarrowGroup(g) | Self::GemvGroup(g) => {
                 Self::Gemm(g.member(g.first)).extents()
             }
             // Its parts' ([`Self::parts`]), each checked as the step it is; here the gate's.
@@ -2726,18 +2738,14 @@ impl CudaStep {
                 k,
                 residual,
             })
-            | Self::Gemv(GemvBf16 {
-                gemm:
-                    GemmBf16 {
-                        a,
-                        b,
-                        c,
-                        m,
-                        n,
-                        k,
-                        residual,
-                    },
-                ..
+            | Self::Gemv(GemmBf16 {
+                a,
+                b,
+                c,
+                m,
+                n,
+                k,
+                residual,
             }) => {
                 let (Some(ab), Some(bb), Some(cb)) =
                     (bf16_bytes(m, k), bf16_bytes(n, k), bf16_bytes(m, n))
@@ -3642,10 +3650,7 @@ impl CudaStep {
             Self::Gemm(GemmBf16 { b, .. })
             | Self::GemmCol64(GemmBf16 { b, .. })
             | Self::GemmNarrow(GemmBf16 { b, .. })
-            | Self::Gemv(GemvBf16 {
-                gemm: GemmBf16 { b, .. },
-                ..
-            })
+            | Self::Gemv(GemmBf16 { b, .. })
             | Self::GemmFp8(GemmBf16 { b, .. })
             | Self::GemmCol64Fp8(GemmBf16 { b, .. })
             | Self::GemmNarrowFp8(GemmBf16 { b, .. })
@@ -3730,10 +3735,7 @@ impl CudaStep {
             // A grouped GEMM's first member's; [`Self::weights_mut`] gives every member's.
             Self::GemmGroup(GemmGroupBf16 { first, .. })
             | Self::GemmNarrowGroup(GemmGroupBf16 { first, .. })
-            | Self::GemvGroup(GemvGroupBf16 {
-                group: GemmGroupBf16 { first, .. },
-                ..
-            })
+            | Self::GemvGroup(GemmGroupBf16 { first, .. })
             | Self::GemmGroupFp8(GemmGroupBf16 { first, .. })
             | Self::GemmNarrowGroupFp8(GemmGroupBf16 { first, .. })
             | Self::GemvGroupFp8(GemvGroupBf16 {
@@ -3770,7 +3772,7 @@ impl CudaStep {
         match self {
             Self::GemmGroup(g)
             | Self::GemmNarrowGroup(g)
-            | Self::GemvGroup(GemvGroupBf16 { group: g, .. })
+            | Self::GemvGroup(g)
             | Self::GemmGroupFp8(g)
             | Self::GemmNarrowGroupFp8(g)
             | Self::GemvGroupFp8(GemvGroupBf16 { group: g, .. })
