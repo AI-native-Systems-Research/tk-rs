@@ -47,12 +47,13 @@ pub enum CudaStep {
     /// The bf16 GEMM, lowered from `SubOp::MatmulTile` when `n` is a multiple of its tile's
     /// (`kernels/gemm_bf16.cu`).
     Gemm(GemmBf16),
-    /// The narrow bf16 GEMM, lowered from `SubOp::MatmulTile` when `n` is at most
-    /// [`GEMM_NARROW_BF16_MAX_N`] (`kernels/gemm_narrow_bf16.cu`): the operands of
-    /// [`Self::Gemm`], another kernel. The lowering's `MatmulTile` arm chooses it at expansion.
+    /// The narrow bf16 GEMM, lowered from `SubOp::MatmulTile` of two or more rows when `n` is at
+    /// most [`GEMM_NARROW_BF16_MAX_N`] (`kernels/gemm_narrow_bf16.cu`): the operands of
+    /// [`Self::Gemm`], another kernel. The lowering's `MatmulTile` arm chooses it at expansion; a
+    /// one-row bucket's narrow `n` is a [`Self::Gemv`] (#83 3.4).
     GemmNarrow(GemmBf16),
-    /// The bf16 GEMV, a one-row GEMM, lowered from `SubOp::MatmulTile` of a one-row bucket whose
-    /// `n` the narrow GEMM does not take: the operands of [`Self::Gemm`] with `m = 1`, another
+    /// The bf16 GEMV, a one-row GEMM, lowered from `SubOp::MatmulTile` of a one-row bucket at any
+    /// `n` (the narrow ones included, #83 3.4): the operands of [`Self::Gemm`] with `m = 1`, another
     /// kernel. The lowering's `MatmulTile` arm chooses it at expansion. A megakernel step
     /// (`program::Template::GemvBf16`, #83 3.3): the bf16 B8, no K split.
     Gemv(GemmBf16),

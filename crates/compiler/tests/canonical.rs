@@ -582,22 +582,31 @@ fn a_decode_gemm_lowers_to_the_gemv() {
     ));
 }
 
-/// A one-row GEMM whose `n` the narrow GEMM takes stays on the narrow GEMM, as at every other
-/// `m`: the GDN `a` and `b` projections keep the prefill row's bits.
+/// A one-row GEMM whose `n` the narrow GEMM takes at more rows lowers to the GEMV (#83 3.4): its
+/// template masks the last tile's rows to `n`, so the narrow GEMM is a multi-row opcode only. Its
+/// near-misses: the same `n` at two rows stays on the narrow GEMM, and the one-column form
+/// (`n = 1`, the 35B's shared-expert gate) is a GEMV too.
 #[test]
-fn a_decode_gemm_of_a_narrow_n_stays_on_the_narrow_gemm() {
-    let c = lower_canonical(&gemm_m1(16, 1024), FACTS, AT).expect("the narrow one-row GEMM lowers");
-    assert!(matches!(
-        c.steps.as_slice(),
-        [CudaStep::GemmNarrow(GemmBf16 {
-            a: ArenaOffset(0),
-            b: WeightIx(1),
-            m: 1,
-            n: 16,
-            k: 1024,
-            ..
-        })]
-    ));
+fn a_decode_gemm_of_a_narrow_n_lowers_to_the_gemv() {
+    for n in [16, 1] {
+        let c =
+            lower_canonical(&gemm_m1(n, 1024), FACTS, AT).expect("the narrow one-row GEMM lowers");
+        assert!(
+            matches!(
+                c.steps.as_slice(),
+                [CudaStep::Gemv(GemmBf16 {
+                    a: ArenaOffset(0),
+                    b: WeightIx(1),
+                    m: 1,
+                    n: got,
+                    k: 1024,
+                    ..
+                })] if *got == n
+            ),
+            "n={n}: {:?}",
+            c.steps
+        );
+    }
 }
 
 /// A GEMV's `k` off its 8-wide vector is refused by the GEMV's rule.
