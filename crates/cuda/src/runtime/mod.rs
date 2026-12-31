@@ -27,10 +27,7 @@ pub use buffer::DeviceBuffer;
 pub use device::{Bound, CudaDevice, DeviceError};
 pub use executor::{DeviceSegment, Entry, Executor, Operands, UploadError};
 pub use loader::load_weights;
-pub use worker::{
-    CudaWorker, ForwardError, GdnPoolConfig, GdnSequence, Input, KvHalf, KvPoolConfig, KvSequence,
-    WorkerError,
-};
+pub use worker::{CudaWorker, ForwardError, GdnPoolConfig, KvHalf, KvPoolConfig, WorkerError};
 
 /// A failed CUDA driver call: which one, its `CUresult`, and `cuGetErrorString`'s text.
 #[derive(Clone, Debug, PartialEq, Eq)]

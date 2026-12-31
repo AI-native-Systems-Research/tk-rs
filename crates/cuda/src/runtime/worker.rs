@@ -14,15 +14,16 @@
 //! A worker whose tapes attend also owns the paged KV pool: one device allocation, sized at
 //! construction from the tapes' KV geometry and the pool's block count, laid out per layer as
 //! `PagedKvLayout` (`scratchy-subtile`) says. A forward's sequence data (the block table, the
-//! prefix and query lengths) is checked on the host and uploaded into the tape's regions, with
-//! the slot of each row derived from it, before any step runs.
+//! prefix and query lengths, the slot of each row) is built and checked on the host where its
+//! batch is (`batch`), and uploaded into the tape's regions before any step runs.
 //!
 //! A worker whose tapes have Gated-DeltaNet layers also owns the GDN state pool: one more device
 //! allocation, sized at construction from the tapes' GDN geometry and the pool's slot count, laid
 //! out per layer as `GdnStateLayout` (`scratchy-subtile`) says, f32. It is never cleared. A
-//! forward's GDN sequence (its slot, its real rows, whether it is the sequence's first) is
-//! checked on the host and uploaded into the tape's GDN sequence region before any step runs; a
-//! first forward's kernels start from zero without reading the slot, then overwrite it in full.
+//! forward's GDN sequence (its slot, its real rows, whether it is the sequence's first) is built
+//! and checked with its batch and uploaded into the tape's GDN sequence region before any step
+//! runs; a first forward's kernels start from zero without reading the slot, then overwrite it in
+//! full.
 
 use std::ffi::c_void;
 use std::fmt;
@@ -39,6 +40,7 @@ use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
 use scratchy_tensors::RopeTheta;
 
+use crate::batch::{Batch, BatchError, Input, NonEmpty, Pools, Sequence};
 use crate::kernel_consts::{
     NO_SLOT, NORM_ROW_FORM_ADD_NORM, NORM_ROW_FORM_NORM, NORM_ROW_FORM_NORM_ADD,
 };
@@ -58,41 +60,15 @@ use crate::step::{
 };
 use crate::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, CudaTape, GdnTape, GreedyArgmax,
-    KV_ELEM_BYTES, KvTape, RotaryTable, TapeError, TapeInput, WeightIx,
+    KV_ELEM_BYTES, KvTape, RotaryTable, TapeError, WeightIx,
 };
 
-/// A forward's input, of the kind its tape takes ([`TapeInput`]).
-#[derive(Clone, Copy, Debug)]
-pub enum Input<'a> {
-    /// The embedded hidden, `[bucket_m, hidden]` bf16 bits.
-    Hidden(&'a [u16]),
-    /// One token id per bucket row, padding rows included (the caller pads).
-    TokenIds(&'a [u32]),
-}
-
-impl Input<'_> {
-    /// The input's name, for [`ForwardError::InputKind`].
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Hidden(_) => "hidden rows",
-            Self::TokenIds(_) => "token ids",
-        }
-    }
-
-    /// The input's bytes, as the forward uploads them.
-    fn bytes(&self) -> u64 {
-        match self {
-            Self::Hidden(h) => std::mem::size_of_val(*h) as u64,
-            Self::TokenIds(t) => std::mem::size_of_val(*t) as u64,
-        }
-    }
-
-    /// The host pointer the input copy reads.
-    fn ptr(&self) -> *const c_void {
-        match self {
-            Self::Hidden(h) => h.as_ptr().cast(),
-            Self::TokenIds(t) => t.as_ptr().cast(),
-        }
+/// The host pointer and the bytes of a batch's padded input, as the forward's input copy reads
+/// them: the tape's input span's bytes ([`Layout::input`]).
+fn input_bytes(input: Input<'_>) -> (*const c_void, usize) {
+    match input {
+        Input::Hidden(h) => (h.as_ptr().cast(), std::mem::size_of_val(h)),
+        Input::TokenIds(t) => (t.as_ptr().cast(), std::mem::size_of_val(t)),
     }
 }
 
@@ -108,29 +84,6 @@ pub struct KvPoolConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnPoolConfig {
     pub num_slots: u32,
-}
-
-/// One forward's GDN sequence: its state's `slot` in the pool, its `q_len` real rows, and whether
-/// this is the sequence's first forward (`fresh`), whose kernels start from zero without reading
-/// the slot.
-///
-/// The caller passes `fresh: true` on a sequence's first forward (whenever the slot is handed to a
-/// new sequence); the worker cannot tell sequences apart, so `fresh: false` for a new sequence
-/// continues from whatever the slot holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GdnSequence {
-    pub slot: u32,
-    pub q_len: u32,
-    pub fresh: bool,
-}
-
-/// One forward's sequence: the block table of its cached and new tokens, `prefix_len` tokens
-/// already in the cache, and `q_len` new ones at positions `prefix_len .. prefix_len + q_len`.
-#[derive(Clone, Copy, Debug)]
-pub struct KvSequence<'s> {
-    pub block_table: &'s [u32],
-    pub prefix_len: u32,
-    pub q_len: u32,
 }
 
 /// Which of a layer's two cache buffers [`CudaWorker::read_kv`] reads.
@@ -249,57 +202,18 @@ impl fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
-/// Why a forward, or an arena read, failed.
+/// Why a forward, or an arena read, failed. A forward's sequences are checked where its batch is
+/// built ([`Batch::build`], [`BatchError`]), before the forward is called.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForwardError {
-    /// No tape at this bucket index; nothing was enqueued.
-    Bucket { bucket: usize, buckets: usize },
-    /// The input is not the bucket's input span, in bytes; nothing was enqueued.
-    InputSize { expected: u64, got: u64 },
-    /// The input is `got` and the bucket's tape takes `expected` (hidden rows or token ids);
-    /// nothing was enqueued.
-    InputKind {
-        expected: &'static str,
-        got: &'static str,
-    },
-    /// Row `row`'s token id is `id`, outside the tape's `vocab`-row embedding table; nothing was
-    /// enqueued.
-    TokenOutOfVocab { row: usize, id: u32, vocab: u32 },
+    /// The batch was built for other tapes or other pools than the worker's (`batch` against
+    /// `worker`, their [`Pools`]), so its bucket, blocks and slots are not known to be the
+    /// worker's; nothing was enqueued.
+    ForeignBatch { batch: Pools, worker: Pools },
     /// The result buffer is not the bucket's result span, in bytes; nothing was enqueued.
     ResultSize { expected: u64, got: u64 },
-    /// The forward was given `got` positions; the bucket's tape takes `expected` (its `bucket_m`
-    /// when it has a rotary table, else 0). Nothing was enqueued.
-    Positions { expected: usize, got: usize },
     /// The host buffer of an arena read is not the span's size, in bytes; nothing was enqueued.
     ReadSize { expected: u64, got: u64 },
-    /// The tape has a KV cache and the forward was given no sequence; nothing was enqueued.
-    KvMissing,
-    /// The tape has no KV cache and the forward was given a sequence; nothing was enqueued.
-    KvUnexpected,
-    /// `q_len` is not in `1 ..= bucket_m`; nothing was enqueued.
-    KvQueryLength { q_len: u32, bucket_m: u32 },
-    /// `prefix_len + q_len` is above the `max` tokens a block table holds; nothing was enqueued.
-    KvTooLong { tokens: u64, max: u64 },
-    /// The block table has `got` entries; the sequence needs at least `need`, and the tape holds
-    /// at most `max`. Nothing was enqueued.
-    KvBlockTable { got: usize, need: usize, max: usize },
-    /// Block-table entry `entry` is block `block`, outside the pool's `num_blocks`; nothing was
-    /// enqueued.
-    KvBlockOutsidePool {
-        entry: usize,
-        block: u32,
-        num_blocks: u32,
-    },
-    /// Block `block` is used by entries `first` and `second` of the block table; nothing was
-    /// enqueued.
-    KvBlockRepeated {
-        block: u32,
-        first: usize,
-        second: usize,
-    },
-    /// Row `row`'s position is `got`; the sequence puts it at `prefix_len + row`, `want`. Nothing
-    /// was enqueued.
-    PositionsDisagree { row: usize, got: u32, want: u64 },
     /// A KV read names a layer index or a block outside the pool, or its host buffer is not one
     /// block's size; nothing was enqueued.
     KvRead {
@@ -308,20 +222,6 @@ pub enum ForwardError {
         expected: usize,
         got: usize,
     },
-    /// The tape has GDN layers and the forward was given no GDN sequence; nothing was enqueued.
-    GdnMissing,
-    /// The tape has no GDN layers and the forward was given a GDN sequence; nothing was enqueued.
-    GdnUnexpected,
-    /// The GDN sequence's slot is not one of the pool's `num_slots`; nothing was enqueued.
-    GdnSlotOutsidePool { slot: u32, num_slots: u32 },
-    /// The GDN sequence's `q_len` is not in `1 ..= bucket_m`; nothing was enqueued.
-    GdnQueryLength { q_len: u32, bucket_m: u32 },
-    /// The forward has both a KV sequence and a GDN sequence, and they disagree on whether it is
-    /// the sequence's first forward: the KV sequence has `prefix_len` cached tokens and the GDN
-    /// sequence says `fresh`. A fresh sequence has no prefix and a continued one has one, so one
-    /// of the two is wrong, and the KV and GDN layers would see different histories. Nothing was
-    /// enqueued.
-    FreshDisagrees { prefix_len: u32, fresh: bool },
     /// A GDN state read names a layer index or a slot outside the pool, or a host buffer that is
     /// not one slot's size; nothing was enqueued.
     GdnRead {
@@ -356,21 +256,10 @@ pub enum ForwardError {
 impl fmt::Display for ForwardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bucket { bucket, buckets } => {
-                write!(
-                    f,
-                    "bucket {bucket} does not exist; the worker has {buckets}"
-                )
-            }
-            Self::InputSize { expected, got } => {
-                write!(f, "the input is {got} bytes; the bucket takes {expected}")
-            }
-            Self::InputKind { expected, got } => {
-                write!(f, "the input is {got}; the bucket takes {expected}")
-            }
-            Self::TokenOutOfVocab { row, id, vocab } => write!(
+            Self::ForeignBatch { batch, worker } => write!(
                 f,
-                "row {row}'s token id is {id}; the embedding table has {vocab} rows"
+                "the batch was built for other tapes or pools ({batch:?}) than the worker's \
+                 ({worker:?})"
             ),
             Self::ResultSize { expected, got } => {
                 write!(
@@ -378,58 +267,9 @@ impl fmt::Display for ForwardError {
                     "the result buffer is {got} bytes; the bucket writes {expected}"
                 )
             }
-            Self::Positions { expected, got } => {
-                write!(
-                    f,
-                    "the forward was given {got} positions; the bucket takes {expected}"
-                )
-            }
             Self::ReadSize { expected, got } => {
                 write!(f, "the read buffer is {got} bytes; the span is {expected}")
             }
-            Self::KvMissing => write!(
-                f,
-                "the bucket attends over the KV cache and the forward was given no sequence"
-            ),
-            Self::KvUnexpected => write!(
-                f,
-                "the bucket has no KV cache and the forward was given a sequence"
-            ),
-            Self::KvQueryLength { q_len, bucket_m } => write!(
-                f,
-                "the sequence adds {q_len} tokens; the bucket takes 1 to {bucket_m}"
-            ),
-            Self::KvTooLong { tokens, max } => write!(
-                f,
-                "the sequence is {tokens} tokens; a block table holds at most {max}"
-            ),
-            Self::KvBlockTable { got, need, max } => write!(
-                f,
-                "the block table has {got} entries; the sequence needs {need}, and the tape \
-                 holds at most {max}"
-            ),
-            Self::KvBlockOutsidePool {
-                entry,
-                block,
-                num_blocks,
-            } => write!(
-                f,
-                "block-table entry {entry} is block {block}, outside the pool's {num_blocks} \
-                 blocks"
-            ),
-            Self::KvBlockRepeated {
-                block,
-                first,
-                second,
-            } => write!(
-                f,
-                "block {block} is block-table entries {first} and {second}; a block holds one \
-                 range of tokens"
-            ),
-            Self::PositionsDisagree { row, got, want } => write!(
-                f,
-                "row {row} is at position {got}; the sequence puts it at {want}"
-            ),
             Self::KvRead {
                 layer,
                 block,
@@ -439,27 +279,6 @@ impl fmt::Display for ForwardError {
                 f,
                 "cannot read layer {layer}'s block {block} into {got} elements: the pool has no \
                  such layer or block, or a block is {expected} elements"
-            ),
-            Self::GdnMissing => write!(
-                f,
-                "the bucket has GDN layers and the forward was given no GDN sequence"
-            ),
-            Self::GdnUnexpected => write!(
-                f,
-                "the bucket has no GDN layers and the forward was given a GDN sequence"
-            ),
-            Self::GdnSlotOutsidePool { slot, num_slots } => write!(
-                f,
-                "the GDN sequence's slot is {slot}, outside the pool's {num_slots} slots"
-            ),
-            Self::GdnQueryLength { q_len, bucket_m } => write!(
-                f,
-                "the GDN sequence has {q_len} rows; the bucket takes 1 to {bucket_m}"
-            ),
-            Self::FreshDisagrees { prefix_len, fresh } => write!(
-                f,
-                "the KV sequence has {prefix_len} cached tokens and the GDN sequence says \
-                 fresh={fresh}: a fresh sequence has no prefix, a continued one has one"
             ),
             Self::GdnRead {
                 layer,
@@ -857,8 +676,8 @@ impl<'a> CudaWorker<'a> {
     /// tape must share one geometry; the pool is then one more allocation: per GDN layer, in
     /// [`GdnTape::layers`] order, the conv buffer (`GdnStateLayout::conv_buffer_elems` f32) then
     /// the ssm buffer (`ssm_buffer_elems` f32), each at a multiple of 256. It is never cleared: a
-    /// sequence's first forward starts from zero without reading its slot (the `fresh` flag of
-    /// [`GdnSequence`]), and overwrites it in full. When no tape has GDN layers, `gdn_pool` must
+    /// sequence's first forward starts from zero without reading its slot (the `fresh` flag its
+    /// batch derives, `batch::GdnStart`), and overwrites it in full. When no tape has GDN layers, `gdn_pool` must
     /// be `None`.
     ///
     /// The graph capture assumes worker build is single-threaded per process: its `ThreadLocal`
@@ -964,8 +783,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             })
             .max()
             .unwrap_or(0);
-        // A KV forward's rows sit at `prefix_len ..`, padding rows included, and `fill_sequence`
-        // refuses `prefix_len + q_len` above the block table's tokens, so every position is below
+        // A KV forward's rows sit at `prefix_len ..`, padding rows included, and the batch's
+        // door refuses `prefix_len + q_len` above the block table's tokens, so every position is below
         // those tokens plus `bucket_m`. Tables alike across buckets are built once.
         let mut rotary_reach: Vec<((u32, u32, RopeTheta), u32)> = Vec::new();
         for t in tapes {
@@ -1148,48 +967,40 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         self.arena.bytes()
     }
 
-    /// Run bucket `bucket`'s tape: upload `input` into its input span (and, when the tape has a
-    /// rotary table, that table's rows for `positions`, one per token), run every step in
-    /// order (the bucket's CUDA Graph, recorded once when the worker was built), download its result span into `result`, and wait once. Returns once the GPU is done,
-    /// error or not, so nothing the forward touched is still in use.
+    /// The worker's tapes, one per bucket: what a [`Batch`] it plays is built against
+    /// ([`Batch::build`]).
+    pub fn tapes(&self) -> &'static [CudaTape] {
+        self.tapes
+    }
+
+    /// The sizes of the worker's KV and GDN pools, 0 for a pool it does not have: what a
+    /// [`Batch`]'s blocks and slots are checked against.
+    pub fn pools(&self) -> Pools {
+        Pools {
+            kv_blocks: self.kv.as_ref().map_or(0, |p| p.layout.num_blocks),
+            gdn_slots: self.gdn.as_ref().map_or(0, |p| p.layout.num_slots),
+        }
+    }
+
+    /// `sequences`, built into a batch of this worker's tapes and pools: [`Batch::build`].
+    pub fn batch(&self, sequences: NonEmpty<'_, Sequence<'_>>) -> Result<Batch, BatchError> {
+        Batch::build(self.tapes, self.pools(), sequences)
+    }
+
+    /// Run `batch`'s bucket's tape: upload its padded input into the tape's input span (and, when
+    /// the tape has a rotary table, that table's rows for the batch's positions), run every step in
+    /// order (the bucket's CUDA Graph, recorded once when the worker was built), download its
+    /// result span into `result`, and wait once. Returns once the GPU is done, error or not, so
+    /// nothing the forward touched is still in use.
     ///
-    /// `input` is of the kind the tape takes ([`TapeInput`]), else [`ForwardError::InputKind`],
-    /// before any copy: the embedded hidden rows, exactly the input span's bytes, or one token id
-    /// per bucket row, each below the tape's `vocab` ([`ForwardError::TokenOutOfVocab`]); a count
-    /// other than `bucket_m` is [`ForwardError::InputSize`].
-    ///
-    /// `positions` holds one position per token when the tape has a rotary table, and is empty
-    /// when it has none; anything else is [`ForwardError::Positions`], before any copy.
-    ///
-    /// `kv` is the forward's sequence, given exactly when the tape has a KV cache. Before any copy
-    /// it is checked to be one the kernels can run safely: `1 ≤ q_len ≤ bucket_m`, the tokens fit
-    /// a block table, the table has the entries the tokens need and no more than the tape holds,
-    /// every used entry is a distinct block inside the pool, and the real rows' positions are
-    /// `prefix_len, prefix_len + 1, …`. Then the used entries (the rest `u32::MAX`), each row's
-    /// slot (`u32::MAX` for a padding row) and `[prefix_len, q_len]` are uploaded with the input.
-    ///
-    /// `gdn` is the forward's GDN sequence, given exactly when the tape has GDN layers. Before any
-    /// copy it is checked: its slot is one of the pool's, and `1 ≤ q_len ≤ bucket_m`. Then
-    /// `[slot, q_len, fresh as u32, 0]` is uploaded into the tape's GDN sequence region with the
-    /// input.
-    ///
-    /// Given both, they must agree on whether this is the sequence's first forward: `fresh`
-    /// exactly when `prefix_len` is 0, else [`ForwardError::FreshDisagrees`], before any copy.
-    pub fn forward(
-        &mut self,
-        bucket: usize,
-        input: Input<'_>,
-        positions: &[u32],
-        kv: Option<&KvSequence<'_>>,
-        gdn: Option<&GdnSequence>,
-        result: &mut [u16],
-    ) -> Result<(), ForwardError> {
-        self.forward_as(
-            None,
-            (bucket, input, positions),
-            (kv, gdn),
-            Out::Result(result),
-        )
+    /// Every sequence fact was checked where the batch was built ([`Batch::build`]), against this
+    /// worker's tapes and pools ([`ForwardError::ForeignBatch`] for a batch built against others).
+    /// When the tape has a KV cache, the batch's sequence's used block-table entries (the rest
+    /// `u32::MAX`), each row's slot (`u32::MAX` for a padding row) and `[prefix_len, q_len]` are
+    /// uploaded with the input. When it has GDN layers, `[slot, q_len, fresh, 0]` is uploaded into
+    /// its GDN sequence region, `fresh` exactly at the sequence's first forward (`prefix_len` 0).
+    pub fn forward(&mut self, batch: &Batch, result: &mut [u16]) -> Result<(), ForwardError> {
+        self.forward_as(None, batch, Out::Result(result))
     }
 
     /// Whether bucket `bucket`'s graph runs the greedy argmax after its last step, so a
@@ -1203,21 +1014,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// instead of the row. The token id, the lowest on a tie; `−1 − i` when the row holds a NaN, `i`
     /// its lowest NaN id. [`ForwardError::NoGreedy`] for a tape whose result the argmax does not
     /// take, before anything is enqueued.
-    pub fn forward_greedy(
-        &mut self,
-        bucket: usize,
-        input: Input<'_>,
-        positions: &[u32],
-        kv: Option<&KvSequence<'_>>,
-        gdn: Option<&GdnSequence>,
-    ) -> Result<i32, ForwardError> {
+    pub fn forward_greedy(&mut self, batch: &Batch) -> Result<i32, ForwardError> {
         let mut token = 0i32;
-        self.forward_as(
-            None,
-            (bucket, input, positions),
-            (kv, gdn),
-            Out::Token(&mut token),
-        )?;
+        self.forward_as(None, batch, Out::Token(&mut token))?;
         Ok(token)
     }
 
@@ -1228,19 +1027,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// `bucket_m` equal rows), [`ForwardError::ResultSize`] for an `out` of another size.
     pub fn forward_row(
         &mut self,
-        bucket: usize,
-        input: Input<'_>,
-        positions: &[u32],
-        kv: Option<&KvSequence<'_>>,
-        gdn: Option<&GdnSequence>,
+        batch: &Batch,
         (row, out): (u32, &mut [u16]),
     ) -> Result<(), ForwardError> {
-        self.forward_as(
-            None,
-            (bucket, input, positions),
-            (kv, gdn),
-            Out::Row(row, out),
-        )
+        self.forward_as(None, batch, Out::Row(row, out))
     }
 
     /// [`Self::forward`] with each step launched one by one, the launches the graph recorded,
@@ -1248,33 +1038,30 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     /// same checks and copies, for the tests that check the two give the same bits.
     pub fn forward_launched(
         &mut self,
-        bucket: usize,
-        input: Input<'_>,
-        positions: &[u32],
-        kv: Option<&KvSequence<'_>>,
-        gdn: Option<&GdnSequence>,
+        batch: &Batch,
         result: &mut [u16],
     ) -> Result<(), ForwardError> {
-        self.forward_as(
-            Some(Steps::Launches),
-            (bucket, input, positions),
-            (kv, gdn),
-            Out::Result(result),
-        )
+        self.forward_as(Some(Steps::Launches), batch, Out::Result(result))
     }
 
     /// [`Self::forward`] (`steps` `None`: the bucket's graph) or [`Self::forward_launched`].
     fn forward_as(
         &mut self,
         steps: Option<Steps<'_>>,
-        (bucket, input, positions): (usize, Input<'_>, &[u32]),
-        (kv, gdn): (Option<&KvSequence<'_>>, Option<&GdnSequence>),
+        batch: &Batch,
         out: Out<'_>,
     ) -> Result<(), ForwardError> {
-        let tape = self.tapes.get(bucket).ok_or(ForwardError::Bucket {
-            bucket,
-            buckets: self.tapes.len(),
-        })?;
+        let layout = batch.layout();
+        // The batch's bucket, blocks and slots were checked against its tapes and pools: these
+        // tapes and pools exactly, so they are this worker's.
+        if !std::ptr::eq(layout.tapes(), self.tapes) || layout.pools() != self.pools() {
+            return Err(ForwardError::ForeignBatch {
+                batch: layout.pools(),
+                worker: self.pools(),
+            });
+        }
+        let bucket = layout.bucket();
+        let tape = layout.tape();
         if let Some((step, op)) = (tape.steps.iter().enumerate())
             .find_map(|(step, s)| not_launched(s).map(|op| (step, op)))
         {
@@ -1285,31 +1072,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             .as_ref()
             .expect("`new` captured every tape that launches");
         let steps = steps.unwrap_or(Steps::Graph(graph));
-        let ids = match (tape.input, input) {
-            (TapeInput::Hidden(_), Input::Hidden(_)) => None,
-            (TapeInput::TokenIds { vocab, .. }, Input::TokenIds(ids)) => Some((ids, vocab)),
-            (TapeInput::Hidden(_), got) => {
-                return Err(ForwardError::InputKind {
-                    expected: "hidden rows",
-                    got: got.kind(),
-                });
-            }
-            (TapeInput::TokenIds { .. }, got) => {
-                return Err(ForwardError::InputKind {
-                    expected: "token ids",
-                    got: got.kind(),
-                });
-            }
-        };
-        let (got, expected) = (input.bytes(), tape.input.span().bytes);
-        if got != expected {
-            return Err(ForwardError::InputSize { expected, got });
-        }
-        if let Some((ids, vocab)) = ids
-            && let Some((row, &id)) = ids.iter().enumerate().find(|&(_, &id)| id >= vocab)
-        {
-            return Err(ForwardError::TokenOutOfVocab { row, id, vocab });
-        }
         match &out {
             Out::Result(result) => {
                 let got = std::mem::size_of_val(*result) as u64;
@@ -1346,54 +1108,28 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 }
             }
         }
-        let expected = tape.rotary.map_or(0, |_| tape.bucket_m as usize);
-        if positions.len() != expected {
-            return Err(ForwardError::Positions {
-                expected,
-                got: positions.len(),
-            });
-        }
-        if let (Some(kv), Some(gdn)) = (kv, gdn)
-            && (kv.prefix_len == 0) != gdn.fresh
-        {
-            return Err(ForwardError::FreshDisagrees {
-                prefix_len: kv.prefix_len,
-                fresh: gdn.fresh,
-            });
-        }
-        let sequence = match (tape.kv, kv) {
-            (Some(kv_tape), Some(seq)) => {
-                let pool = self.kv.as_mut().expect("`new` made a pool for a KV tape");
-                let data = fill_sequence(tape, &kv_tape, seq, positions, pool)?;
-                Some((kv_tape, data))
+        let positions = layout.positions();
+        let sequence = batch.region_sequence();
+        let kv_upload = match (tape.kv, self.kv.as_mut()) {
+            (Some(kv_tape), Some(pool)) => {
+                let table = &mut pool.block_table_host;
+                table.fill(NO_SLOT);
+                let blocks = layout.blocks(sequence);
+                table[..blocks.len()].copy_from_slice(blocks);
+                let slots = layout
+                    .slots()
+                    .expect("a KV tape's batch has its rows' slots");
+                pool.slot_mapping_host[..slots.len()].copy_from_slice(slots);
+                Some((kv_tape, [sequence.prefix_len, sequence.q_len.get()]))
             }
-            (Some(_), None) => return Err(ForwardError::KvMissing),
-            (None, Some(_)) => return Err(ForwardError::KvUnexpected),
-            (None, None) => None,
+            _ => None,
         };
-        let gdn_sequence = match (tape.gdn, gdn) {
-            (Some(gdn_tape), Some(seq)) => {
-                let pool = self.gdn.as_mut().expect("`new` made a pool for a GDN tape");
-                let num_slots = pool.layout.num_slots;
-                if seq.slot >= num_slots {
-                    return Err(ForwardError::GdnSlotOutsidePool {
-                        slot: seq.slot,
-                        num_slots,
-                    });
-                }
-                let bucket_m = tape.bucket_m;
-                if seq.q_len == 0 || seq.q_len > bucket_m {
-                    return Err(ForwardError::GdnQueryLength {
-                        q_len: seq.q_len,
-                        bucket_m,
-                    });
-                }
-                pool.sequence_host = [seq.slot, seq.q_len, u32::from(seq.fresh), 0];
+        let gdn_sequence = match (tape.gdn, self.gdn.as_mut(), sequence.gdn) {
+            (Some(gdn_tape), Some(pool), Some(start)) => {
+                pool.sequence_host = [start.slot, sequence.q_len.get(), u32::from(start.fresh), 0];
                 Some(gdn_tape.sequence)
             }
-            (Some(_), None) => return Err(ForwardError::GdnMissing),
-            (None, Some(_)) => return Err(ForwardError::GdnUnexpected),
-            (None, None) => None,
+            _ => None,
         };
         // The global table's rows, then the local table's after them; each table is a plain rope
         // at its own `rot_dim` and theta (the local table's `rot_dim` is its head dim, a full
@@ -1407,12 +1143,12 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             fill_table(tape.rotary, positions, built, global_host),
             fill_table(tape.rotary_local, positions, built, local_host),
         ];
-        let kv_upload = match (&sequence, &self.kv) {
-            (Some((kv_tape, data)), Some(pool)) => Some(KvUpload {
-                tape: *kv_tape,
+        let kv_upload = match (kv_upload, &self.kv) {
+            (Some((kv_tape, sequence)), Some(pool)) => Some(KvUpload {
+                tape: kv_tape,
                 block_table: &pool.block_table_host,
                 slot_mapping: &pool.slot_mapping_host[..tape.bucket_m as usize],
-                sequence: *data,
+                sequence,
             }),
             _ => None,
         };
@@ -1431,7 +1167,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             (self.kv.as_ref(), self.gdn.as_ref(), self.greedy.as_ref()),
             (tape, steps),
             Uploads {
-                input,
+                input: layout.input(),
                 tables,
                 kv: kv_upload,
                 gdn: gdn_upload,
@@ -1640,7 +1376,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // declared size against its buffer. cuMemAlloc pointers are 256-byte aligned. The stream
         // is live. A KV step's layer is one of the tape's (`validate`), so of the pool's (`new`
         // checked every KV tape has the pool's geometry), and every block a kernel touches is one
-        // `forward` checked is inside the pool.
+        // the batch's door checked is inside the pool.
         // Each segment's first step and its last's successor, in step order (`validate`).
         let mut next = (tape.mega.iter().zip(segments)).map(|(m, d)| {
             let first = m.steps[0].step as usize;
@@ -2606,7 +2342,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                             }
                         };
                         // SAFETY: as above, for `q` and `out` (`rows*q_heads*head_dim`), and the
-                        // block table and sequence uploaded above, which `forward` checked: every
+                        // block table and sequence uploaded above, which the batch's door checked: every
                         // block the keys `0 .. P + L` need is a table entry inside the pool, and
                         // `1 ≤ L ≤ rows`. The cache halves are layer `l`'s, of its class's layout.
                         unsafe {
@@ -2665,7 +2401,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                         };
                         // SAFETY: as the prefill attention's, for `q` and `out` (`q_heads*head_dim`,
                         // its rows are 1: `validate`), and the block table and sequence uploaded
-                        // above, which `forward` checked: every block the keys `0 .. P + L` need is a
+                        // above, which the batch's door checked: every block the keys `0 .. P + L` need is a
                         // table entry inside the pool, and `L ≥ 1`. The cache halves are layer `l`'s,
                         // of its class's layout. The partials are the tape's split scratch, at least
                         // this step's `attn_decode_scratch_bytes` (`CudaStep::gemv_scratch`, which
@@ -2718,25 +2454,20 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             gdn: gdn_upload,
         } = uploads;
         let slot = |offset| Self::slot_of(arena, offset);
+        let (input_ptr, input_bytes) = input_bytes(input);
         // SAFETY: the input span lies inside the tape's arena (`new` validated it), which is at
-        // most `arena_bytes`; `input` holds exactly its bytes (`forward` checked), and `input`
-        // stays borrowed until the caller's stream wait has returned.
+        // most `arena_bytes`; `input` holds exactly its bytes (the batch's door padded it to the
+        // span), and it stays borrowed until the caller's stream wait has returned.
         check(
-            unsafe {
-                stream.to_device(
-                    slot(tape.input.span().offset),
-                    input.ptr(),
-                    input.bytes() as usize,
-                )
-            },
+            unsafe { stream.to_device(slot(tape.input.span().offset), input_ptr, input_bytes) },
             "cuMemcpyHtoDAsync",
         )
         .map_err(ForwardError::Cuda)?;
         for (span, rows) in tables.into_iter().flatten() {
             debug_assert_eq!(std::mem::size_of_val(rows) as u64, span.bytes);
             // SAFETY: the rotary span lies inside the tape's arena (`new` validated it), which is
-            // at most `arena_bytes`; `rows` is `bucket_m · rot_dim` elements (`forward` checked
-            // `positions.len() == bucket_m`), exactly the span's bytes, and it is the worker's own
+            // at most `arena_bytes`; `rows` is `bucket_m · rot_dim` elements (the batch holds
+            // `bucket_m` positions), exactly the span's bytes, and it is the worker's own
             // buffer (`rotary_built`, which nothing writes after `new`, or `rotary_host`, which no
             // forward touches until the caller's stream wait has returned).
             check(
@@ -3009,7 +2740,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         // (`gdn_bundle`'s bytes, which `new` checked the buffer holds). The state buffers are
         // layer `g.layer`'s, which `validate` checked is one of the tape's GDN layers and `new`
         // allocated with this geometry; the uploaded slot is below the pool's `num_slots` and
-        // `q_len` in `1 ..= rows` (`forward` checked both), and the strides passed are the
+        // `q_len` in `1 ..= rows` (the batch's door checked both), and the strides passed are the
         // pool's own layout's.
         unsafe {
             kernels::gdn_conv1d(
@@ -3639,82 +3370,4 @@ struct KvUpload<'h> {
     block_table: &'h [u32],
     slot_mapping: &'h [u32],
     sequence: [u32; 2],
-}
-
-/// Check `seq` against `tape` and the pool, and fill the pool's host block table and slot
-/// mapping from it. Returns `[prefix_len, q_len]`. Nothing is copied: every refusal comes before
-/// the forward enqueues anything.
-fn fill_sequence(
-    tape: &CudaTape,
-    kv: &KvTape,
-    seq: &KvSequence<'_>,
-    positions: &[u32],
-    pool: &mut KvPool,
-) -> Result<[u32; 2], ForwardError> {
-    let KvSequence {
-        block_table,
-        prefix_len,
-        q_len,
-    } = *seq;
-    let bucket_m = tape.bucket_m;
-    if q_len == 0 || q_len > bucket_m {
-        return Err(ForwardError::KvQueryLength { q_len, bucket_m });
-    }
-    let tokens = u64::from(prefix_len) + u64::from(q_len);
-    let max = u64::from(kv.max_blocks_per_seq) * u64::from(kv.block_size);
-    if tokens > max {
-        return Err(ForwardError::KvTooLong { tokens, max });
-    }
-    let need = tokens.div_ceil(u64::from(kv.block_size)) as usize;
-    let max_entries = kv.max_blocks_per_seq as usize;
-    if block_table.len() < need || block_table.len() > max_entries {
-        return Err(ForwardError::KvBlockTable {
-            got: block_table.len(),
-            need,
-            max: max_entries,
-        });
-    }
-    let used = &block_table[..need];
-    // A slot is a u32 below `u32::MAX` (the padding sentinel), so a block past the last one whose
-    // slots fit is outside the pool too. A pool that large cannot be allocated on an H100.
-    let num_blocks = (pool.layout.num_blocks).min(NO_SLOT / kv.block_size);
-    for (entry, &block) in used.iter().enumerate() {
-        if block >= num_blocks {
-            return Err(ForwardError::KvBlockOutsidePool {
-                entry,
-                block,
-                num_blocks,
-            });
-        }
-        if let Some(first) = used[..entry].iter().position(|&b| b == block) {
-            return Err(ForwardError::KvBlockRepeated {
-                block,
-                first,
-                second: entry,
-            });
-        }
-    }
-    for (row, &got) in positions.iter().enumerate().take(q_len as usize) {
-        let want = u64::from(prefix_len) + row as u64;
-        if u64::from(got) != want {
-            return Err(ForwardError::PositionsDisagree { row, got, want });
-        }
-    }
-    let table = &mut pool.block_table_host;
-    table.fill(NO_SLOT);
-    table[..need].copy_from_slice(used);
-    let block_size = kv.block_size;
-    let slots = &mut pool.slot_mapping_host[..bucket_m as usize];
-    for (row, slot) in slots.iter_mut().enumerate() {
-        *slot = if row < q_len as usize {
-            // `pos < tokens`, so `pos / block_size < need`; the block is below `NO_SLOT /
-            // block_size`, so the slot is below `NO_SLOT`.
-            let pos = u64::from(prefix_len) + row as u64;
-            let block = used[(pos / u64::from(block_size)) as usize];
-            block * block_size + (pos % u64::from(block_size)) as u32
-        } else {
-            NO_SLOT
-        };
-    }
-    Ok([prefix_len, q_len])
 }

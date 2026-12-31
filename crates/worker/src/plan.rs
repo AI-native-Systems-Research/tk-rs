@@ -3,11 +3,12 @@
 //! before it plays a tape, as plain functions with no toolchain.
 //!
 //! The worker runs one sequence per step (`max_num_seqs` is 1). Each step it takes the one
-//! scheduled request ([`scheduled_request`]), picks the bucket — the compiled tape — that holds
-//! the step's tokens ([`choose_bucket`]), pads the token ids and positions to that bucket
-//! ([`fill_inputs`]), hands the kernels the scheduler's block table ([`block_table_u32`]), and
-//! when the step reaches the end of the request's history ([`emits_token`]) takes the greedy
-//! token of its last real row ([`greedy_token`]).
+//! scheduled request ([`scheduled_request`]), hands the kernels the scheduler's block table
+//! ([`block_table_u32`]), checks the GDN slot allocator's start against the step's
+//! ([`gdn_fresh`]), and when the step reaches the end of the request's history ([`emits_token`])
+//! takes the greedy token of its last real row ([`greedy_token`]). The bucket the step runs in, and
+//! its padded rows, positions and slots, are its batch's, built at the CUDA crate's one door
+//! (`scratchy_target_cuda::batch`).
 //!
 //! Sampling is greedy only in this build: the API refuses anything else at its door, from the
 //! factory's `served()`, so every request this plans for decodes greedily.
@@ -24,10 +25,6 @@ use scratchy_target_cuda::tape::KvTape;
 pub enum PlanError {
     /// More than one request runs tokens this step; the worker runs one.
     ManyRequests { req_ids: Vec<RequestId> },
-    /// No compiled bucket holds `tokens` rows; the largest is `largest`.
-    NoBucket { tokens: usize, largest: u32 },
-    /// A position past the bucket's rows does not fit a `u32`.
-    Positions { start: u32, bucket_m: u32 },
     /// Block-table entry `entry` is block `block`, which does not fit a `u32`.
     Block { entry: usize, block: usize },
     /// The result holds `elems` bf16 values, not `bucket_m` rows of logits with a row `row`.
@@ -59,15 +56,6 @@ impl fmt::Display for PlanError {
                     .map(RequestId::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
-            Self::NoBucket { tokens, largest } => write!(
-                f,
-                "the step runs {tokens} tokens; the largest compiled CUDA bucket holds {largest}"
-            ),
-            Self::Positions { start, bucket_m } => write!(
-                f,
-                "a step from position {start} in a bucket of {bucket_m} rows has positions past \
-                 u32"
             ),
             Self::Block { entry, block } => {
                 write!(f, "block-table entry {entry} is block {block}, past u32")
@@ -126,44 +114,6 @@ pub fn scheduled_request(
             Err(PlanError::ManyRequests { req_ids })
         }
     }
-}
-
-/// The bucket a step of `tokens` rows runs in: of the compiled tapes' `bucket_ms` (in whatever
-/// order the tapes are), the index and rows of the smallest that holds them. One token is the
-/// one-row decode tape; more is the smallest prefill tape at least that long.
-pub fn choose_bucket(bucket_ms: &[u32], tokens: usize) -> Result<(usize, u32), PlanError> {
-    (bucket_ms.iter().copied().enumerate())
-        .filter(|&(_, m)| m as usize >= tokens)
-        .min_by_key(|&(_, m)| m)
-        .ok_or(PlanError::NoBucket {
-            tokens,
-            largest: bucket_ms.iter().copied().max().unwrap_or(0),
-        })
-}
-
-/// The tape's inputs for a step of `chunk` (the real token ids) from position `start` in a bucket
-/// of `bucket_m` rows, into the worker's reusable buffers: the ids padded with 0 to `bucket_m`,
-/// and the positions `start .. start + bucket_m`, the padding rows' included.
-pub fn fill_inputs(
-    chunk: &[u32],
-    start: u32,
-    bucket_m: u32,
-    ids: &mut Vec<u32>,
-    positions: &mut Vec<u32>,
-) -> Result<(), PlanError> {
-    debug_assert!(
-        chunk.len() <= bucket_m as usize,
-        "the bucket holds the chunk"
-    );
-    let end = start
-        .checked_add(bucket_m)
-        .ok_or(PlanError::Positions { start, bucket_m })?;
-    ids.clear();
-    ids.extend_from_slice(chunk);
-    ids.resize(bucket_m as usize, 0);
-    positions.clear();
-    positions.extend(start..end);
-    Ok(())
 }
 
 /// The scheduler's block ids, as the `u32` entries the kernels read, into `out`.

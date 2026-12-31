@@ -50,14 +50,15 @@ use common::numerics::{
 };
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::subtile_ir::GainConvention;
+use scratchy_target_cuda::batch::{Batch, BatchError, HiddenRows, NewRows, NonEmpty, Sequence};
 use scratchy_target_cuda::kernels::{gemm_bf16_abt, rms_norm_bf16, rope_bf16};
 use scratchy_target_cuda::kernels::{
     layer_scale_bf16, rms_norm_unit_bf16, scale_bf16, soft_cap_bf16,
 };
 use scratchy_target_cuda::rotary::rotary_rows;
 use scratchy_target_cuda::runtime::{
-    CudaDevice, CudaWorker, DeviceBuffer, ForwardError, GdnPoolConfig, GdnSequence, Input, KvHalf,
-    KvPoolConfig, KvSequence, WorkerError,
+    CudaDevice, CudaWorker, DeviceBuffer, ForwardError, GdnPoolConfig, KvHalf, KvPoolConfig,
+    WorkerError,
 };
 use scratchy_target_cuda::step::MatmulKernel;
 use scratchy_target_cuda::step::{
@@ -139,6 +140,44 @@ fn verdict(pass: bool) -> &'static str {
     if pass { "PASS" } else { "FAIL" }
 }
 
+/// One sequence's batch on `worker`, in bucket `bucket` (by index: a fixture's twins share a
+/// `bucket_m`): `x` is the bucket's whole hidden input, its first `q_len` rows the sequence's at
+/// `prefix_len` and the rest its padding rows, kept as given; over the block table `table` and GDN
+/// slot `slot`, each read only when the tape has a KV cache or GDN layers.
+fn one_sequence(
+    worker: &CudaWorker<'_>,
+    bucket: usize,
+    x: &[u16],
+    (prefix_len, q_len): (u32, u32),
+    (table, slot): (&[u32], u32),
+) -> Result<Batch, BatchError> {
+    let m = worker.tapes()[bucket].bucket_m as usize;
+    let (real, padding) = x.split_at(x.len() / m * q_len as usize);
+    let sequence = Sequence {
+        prefix_len,
+        rows: NewRows::Hidden(HiddenRows {
+            rows: q_len.try_into().expect("a sequence has a row"),
+            bits: real,
+        }),
+        block_table: table,
+        gdn_slot: slot,
+    };
+    Batch::in_bucket(
+        worker.tapes(),
+        bucket,
+        worker.pools(),
+        NonEmpty::one(&sequence),
+    )?
+    .with_hidden_padding(padding)
+}
+
+/// [`one_sequence`] of every row of bucket `bucket`, at position 0, for a tape with no KV cache
+/// and no GDN layers.
+fn whole(worker: &CudaWorker<'_>, bucket: usize, x: &[u16]) -> Batch {
+    let m = worker.tapes()[bucket].bucket_m;
+    one_sequence(worker, bucket, x, (0, m), (&[], 0)).expect("the batch of the bucket's rows")
+}
+
 /// Check `gpu` (`[m, n]`) against `a · bᵀ`; print the line; return whether it passed.
 fn check_stage(
     what: &str,
@@ -174,7 +213,7 @@ fn a_two_gemm_chain_matches_the_cpu_reference_in_each_bucket() {
         let x = input(m);
         let mut y2 = vec![0u16; m * H];
         worker
-            .forward(bucket, Input::Hidden(&x), &[], None, None, &mut y2)
+            .forward(&whole(&worker, bucket, &x), &mut y2)
             .expect("forward");
         let y1 = read(&mut worker, colour(tape, 1));
         pass &= check_stage("y1 = x·W1ᵀ", &y1, &x, &w.w1, (m, WIDE, H));
@@ -214,14 +253,7 @@ fn the_worker_allocates_once_and_no_forward_allocates() {
         let m = TWO_GEMM_BUCKETS[bucket].bucket_m as usize;
         let mut y2 = vec![0u16; m * H];
         worker
-            .forward(
-                bucket,
-                Input::Hidden(&inputs[bucket]),
-                &[],
-                None,
-                None,
-                &mut y2,
-            )
+            .forward(&whole(&worker, bucket, &inputs[bucket]), &mut y2)
             .expect("forward");
         if i == 0 {
             free_after_first = Some(
@@ -281,7 +313,7 @@ fn a_worker_on_another_thread_gives_the_same_bits() {
     let play = |worker: &mut CudaWorker<'_>| {
         let mut y2 = vec![0u16; 256 * H];
         worker
-            .forward(1, Input::Hidden(&x), &[], None, None, &mut y2)
+            .forward(&whole(worker, 1, &x), &mut y2)
             .expect("forward");
         (y2, read(worker, colour(&TWO_GEMM_M256, 1)))
     };
@@ -335,7 +367,7 @@ fn the_three_gemm_chain_reuses_a_colour_and_stays_right() {
         CudaWorker::new(&device, two, &table[..3], None, None).expect("two-GEMM worker");
     let mut two_y2 = vec![0u16; 256 * H];
     worker
-        .forward(0, Input::Hidden(&x), &[], None, None, &mut two_y2)
+        .forward(&whole(&worker, 0, &x), &mut two_y2)
         .expect("two-GEMM forward");
     drop(worker);
 
@@ -344,7 +376,7 @@ fn the_three_gemm_chain_reuses_a_colour_and_stays_right() {
         CudaWorker::new(&device, three, &table, None, None).expect("three-GEMM worker");
     let mut y3 = vec![0u16; 256 * WIDE];
     worker
-        .forward(0, Input::Hidden(&x), &[], None, None, &mut y3)
+        .forward(&whole(&worker, 0, &x), &mut y3)
         .expect("three-GEMM forward");
     let y2 = read(&mut worker, colour(&THREE_GEMM_M256, 2));
     let pass = check_stage(
@@ -363,8 +395,9 @@ fn the_three_gemm_chain_reuses_a_colour_and_stays_right() {
     assert!(same, "y2 differs from the two-GEMM chain's result");
 }
 
-/// A short input, and an input of the wrong kind, are refused before anything is enqueued, and
-/// the worker still plays after them; a short weight is refused at construction.
+/// A short input, and an input of the wrong kind, are refused where the batch is built, so no
+/// forward runs on them, and the worker still plays after them; a short weight is refused at
+/// construction.
 #[test]
 fn short_inputs_and_short_weights_are_refused() {
     let device = h100();
@@ -378,26 +411,35 @@ fn short_inputs_and_short_weights_are_refused() {
         CudaWorker::new(&device, &TWO_GEMM_BUCKETS, &table, None, None).expect("worker");
     let x = input(256);
     let mut y2 = vec![0u16; 256 * H];
-    let got = worker.forward(
-        1,
-        Input::Hidden(&x[..x.len() - 1]),
-        &[],
-        None,
-        None,
-        &mut y2,
-    );
-    let want = Err(ForwardError::InputSize {
-        expected: 262144,
-        got: 262142,
+    let short = Sequence {
+        prefix_len: 0,
+        rows: NewRows::Hidden(HiddenRows {
+            rows: 256.try_into().expect("rows"),
+            bits: &x[..x.len() - 1],
+        }),
+        block_table: &[],
+        gdn_slot: 0,
+    };
+    let got = worker.batch(NonEmpty::one(&short)).map(|_| ());
+    let want = Err(BatchError::HiddenRows {
+        sequence: 0,
+        got: 131071,
+        want: 131072,
     });
     eprintln!("input one element short: {got:?} {}", verdict(got == want));
     assert_eq!(got, want);
-    // Token ids for a tape whose input is the embedded hidden: refused before any copy.
+    // Token ids for a tape whose input is the embedded hidden: refused at the door.
     let ids = vec![0u32; 256];
-    let got = worker.forward(1, Input::TokenIds(&ids), &[], None, None, &mut y2);
-    let want = Err(ForwardError::InputKind {
-        expected: "hidden rows",
-        got: "token ids",
+    let wrong = Sequence {
+        prefix_len: 0,
+        rows: NewRows::TokenIds(NonEmpty::new(&ids).expect("ids")),
+        block_table: &[],
+        gdn_slot: 0,
+    };
+    let got = worker.batch(NonEmpty::one(&wrong)).map(|_| ());
+    let want = Err(BatchError::InputKind {
+        sequence: 0,
+        takes: "hidden rows",
     });
     eprintln!(
         "token ids for a hidden tape: {got:?} {}",
@@ -405,7 +447,7 @@ fn short_inputs_and_short_weights_are_refused() {
     );
     assert_eq!(got, want);
     worker
-        .forward(1, Input::Hidden(&x), &[], None, None, &mut y2)
+        .forward(&whole(&worker, 1, &x), &mut y2)
         .expect("the next valid forward");
     let y1 = read(&mut worker, colour(&TWO_GEMM_M256, 1));
     let pass = check_stage(
@@ -537,7 +579,7 @@ fn the_mlp_block_matches_the_cpu_reference_in_each_bucket() {
         let x = mlp_input(m);
         let mut y = vec![0u16; m * MLP_H];
         worker
-            .forward(bucket, Input::Hidden(&x), &[], None, None, &mut y)
+            .forward(&whole(&worker, bucket, &x), &mut y)
             .expect("forward");
         let n = n_direct(&device, tape, &x, &w.g);
         let n_ref = rms_norm_reference(&x, &w.g, (m, MLP_H), f64::from(EPS), 1.0);
@@ -589,14 +631,7 @@ fn the_mlp_worker_allocates_once_and_no_forward_allocates() {
         let m = MLP_BUCKETS[bucket].bucket_m as usize;
         let mut y = vec![0u16; m * MLP_H];
         worker
-            .forward(
-                bucket,
-                Input::Hidden(&inputs[bucket]),
-                &[],
-                None,
-                None,
-                &mut y,
-            )
+            .forward(&whole(&worker, bucket, &inputs[bucket]), &mut y)
             .expect("forward");
         if i == 0 {
             free_after_first = Some(
@@ -731,6 +766,29 @@ fn attn_positions(m: usize) -> Vec<u32> {
         .collect()
 }
 
+/// The batch of bucket `bucket`'s `x` at [`attn_positions`]: one sequence a row, each at its own
+/// position, which the attention gate's tape (no KV cache, no GDN layers) holds one per row.
+fn attn_batch(worker: &CudaWorker<'_>, bucket: usize, x: &[u16]) -> Batch {
+    let m = worker.tapes()[bucket].bucket_m as usize;
+    let positions = attn_positions(m);
+    let rows: Vec<Sequence<'_>> = (x.chunks_exact(x.len() / m).zip(&positions))
+        .map(|(row, &prefix_len)| Sequence {
+            prefix_len,
+            rows: NewRows::Hidden(HiddenRows {
+                rows: 1.try_into().expect("one row"),
+                bits: row,
+            }),
+            block_table: &[],
+            gdn_slot: 0,
+        })
+        .collect();
+    let rows = NonEmpty::new(&rows).expect("a row");
+    let batch =
+        Batch::in_bucket(worker.tapes(), bucket, worker.pools(), rows).expect("one sequence a row");
+    assert_eq!(batch.layout().positions(), positions, "each row at its own");
+    batch
+}
+
 /// Both buckets of one worker, each stage against its own GPU input: `n_direct` against the norm
 /// reference; `qg` against the GEMM of `n_direct`; `q` and `gate` bit-exactly against the per-head
 /// split of `qg`; `qn` against the per-head norm of `q`; `qr` against the rope of `qn` under the
@@ -749,7 +807,7 @@ fn the_attention_gate_matches_the_cpu_reference_in_each_bucket() {
         let positions = attn_positions(m);
         let mut y = vec![0u16; m * AG_H];
         worker
-            .forward(bucket, Input::Hidden(&x), &positions, None, None, &mut y)
+            .forward(&attn_batch(&worker, bucket, &x), &mut y)
             .expect("forward");
         let n = n_direct(&device, tape, &x, &w.g_in);
         let n_ref = rms_norm_reference(&x, &w.g_in, (m, AG_H), f64::from(EPS), 1.0);
@@ -829,7 +887,10 @@ fn the_attention_gate_worker_allocates_once_and_no_forward_allocates() {
     assert_eq!(built, 5, "four weights and one arena");
 
     let inputs = [attn_input(128), attn_input(256)];
-    let positions = [attn_positions(128), attn_positions(256)];
+    let batches = [
+        attn_batch(&worker, 0, &inputs[0]),
+        attn_batch(&worker, 1, &inputs[1]),
+    ];
     let mut firsts: [Option<Vec<u16>>; 2] = [None, None];
     let at_forwards = device.allocations();
     let mut free_after_first = None;
@@ -837,16 +898,7 @@ fn the_attention_gate_worker_allocates_once_and_no_forward_allocates() {
     for (i, bucket) in [1usize, 0, 1, 0, 1].into_iter().enumerate() {
         let m = ATTN_BUCKETS[bucket].bucket_m as usize;
         let mut y = vec![0u16; m * AG_H];
-        worker
-            .forward(
-                bucket,
-                Input::Hidden(&inputs[bucket]),
-                &positions[bucket],
-                None,
-                None,
-                &mut y,
-            )
-            .expect("forward");
+        worker.forward(&batches[bucket], &mut y).expect("forward");
         if i == 0 {
             free_after_first = Some(
                 device
@@ -880,55 +932,36 @@ fn the_attention_gate_worker_allocates_once_and_no_forward_allocates() {
     assert!(identical, "a bucket's result changed between forwards");
 }
 
-/// A forward given the wrong number of positions is refused before anything is enqueued, and a
-/// tape with no rotary table takes none.
+/// A batch built against another worker's tapes or pools is refused before anything is
+/// enqueued, the result untouched, and the worker still plays after it. (A forward of the wrong
+/// number of positions, which this test refused before, cannot be built: the door makes one per
+/// row, `batch::tests::what_the_worker_refused_cannot_be_built`.)
 #[test]
-fn a_forward_with_the_wrong_positions_is_refused() {
+fn a_batch_of_another_worker_is_refused() {
     let device = h100();
     let w = attn_weights();
     let table = attn_table(&device, &w);
     let mut worker = CudaWorker::new(&device, &ATTN_BUCKETS, &table, None, None).expect("worker");
-    let x = attn_input(256);
+    let mw = mlp_weights();
+    let mt = mlp_table(&device, &mw);
+    let mlp_worker = CudaWorker::new(&device, &MLP_BUCKETS, &mt, None, None).expect("MLP worker");
+    let other = whole(&mlp_worker, 1, &mlp_input(256));
     let mut y = vec![0u16; 256 * AG_H];
-    let got = worker.forward(
-        1,
-        Input::Hidden(&x),
-        &attn_positions(255),
-        None,
-        None,
-        &mut y,
-    );
-    let want = Err(ForwardError::Positions {
-        expected: 256,
-        got: 255,
+    let got = worker.forward(&other, &mut y);
+    let want = Err(ForwardError::ForeignBatch {
+        batch: mlp_worker.pools(),
+        worker: worker.pools(),
     });
     let untouched = y.iter().all(|&b| b == 0);
     eprintln!(
-        "attention gate with 255 positions: {got:?} result_untouched={untouched} {}",
+        "attention gate given the MLP worker's batch: {got:?} result_untouched={untouched} {}",
         verdict(got == want && untouched)
     );
     assert_eq!(got, want);
     assert!(untouched, "a refused forward wrote its result");
-    drop(worker);
-
-    let w = mlp_weights();
-    let table = mlp_table(&device, &w);
-    let mut worker =
-        CudaWorker::new(&device, &MLP_BUCKETS, &table, None, None).expect("MLP worker");
-    let got = worker.forward(
-        1,
-        Input::Hidden(&mlp_input(256)),
-        &[7],
-        None,
-        None,
-        &mut vec![0u16; 256 * MLP_H],
-    );
-    let want = Err(ForwardError::Positions {
-        expected: 0,
-        got: 1,
-    });
-    eprintln!("MLP with one position: {got:?} {}", verdict(got == want));
-    assert_eq!(got, want);
+    worker
+        .forward(&attn_batch(&worker, 1, &attn_input(256)), &mut y)
+        .expect("the next valid forward");
 }
 
 /// [`ATTN_GATE_M256`] with its rotary table one row past the arena's end.
@@ -1125,22 +1158,11 @@ fn the_attention_layer_matches_the_cpu_reference_in_each_bucket() {
         let block_table = &[11u32, 3, 14, 0][..m / 64];
         let x = layer_input(m, 0x0A1E);
         let positions = seq_positions(m, 0);
-        let seq = KvSequence {
-            block_table,
-            prefix_len: 0,
-            q_len: m as u32,
-        };
+        let batch = one_sequence(&worker, bucket, &x, (0, m as u32), (block_table, 0));
+        let batch = batch.expect("the batch");
+        assert_eq!(batch.layout().positions(), positions);
         let mut y = vec![0u16; m * AL_H];
-        worker
-            .forward(
-                bucket,
-                Input::Hidden(&x),
-                &positions,
-                Some(&seq),
-                None,
-                &mut y,
-            )
-            .expect("forward");
+        worker.forward(&batch, &mut y).expect("forward");
         // `n` (colour 1) holds `o` by the forward's end: the norm kernel is run alone.
         let n = n_direct(&device, tape, &x, &w.g_in);
         let n_ref = rms_norm_reference(&x, &w.g_in, (m, AL_H), f64::from(EPS), 1.0);
@@ -1345,40 +1367,29 @@ fn a_second_chunk_reads_the_first_from_the_cache() {
     let tape = &ATTN_LAYER_M256;
     let block_table = [11u32, 3, 14, 0, 7, 9, 2, 5];
     let mut y = vec![0u16; 256 * AL_H];
-    let a = KvSequence {
-        block_table: &block_table[..4],
-        prefix_len: 0,
-        q_len: 256,
-    };
+    let a = one_sequence(
+        &worker,
+        1,
+        &layer_input(256, 0xC4A),
+        (0, 256),
+        (&block_table[..4], 0),
+    );
     worker
-        .forward(
-            1,
-            Input::Hidden(&layer_input(256, 0xC4A)),
-            &seq_positions(256, 0),
-            Some(&a),
-            None,
-            &mut y,
-        )
+        .forward(&a.expect("batch A"), &mut y)
         .expect("forward A");
     let (ka, va) = (
         read_pool(&mut worker, KvHalf::K),
         read_pool(&mut worker, KvHalf::V),
     );
-    let b = KvSequence {
-        block_table: &block_table,
-        prefix_len: 256,
-        q_len: 256,
-    };
-    let positions = seq_positions(256, 256);
+    let b = one_sequence(
+        &worker,
+        1,
+        &layer_input(256, 0xC4B),
+        (256, 256),
+        (&block_table, 0),
+    );
     worker
-        .forward(
-            1,
-            Input::Hidden(&layer_input(256, 0xC4B)),
-            &positions,
-            Some(&b),
-            None,
-            &mut y,
-        )
+        .forward(&b.expect("batch B"), &mut y)
         .expect("forward B");
     let (kb, vb) = (
         read_pool(&mut worker, KvHalf::K),
@@ -1431,38 +1442,28 @@ fn a_short_chunk_pads() {
     let block_table = [11u32, 3, 14];
     let mut y = vec![0u16; 128 * AL_H];
     let mut pass = true;
-    let f1 = KvSequence {
-        block_table: &block_table[..2],
-        prefix_len: 0,
-        q_len: 128,
-    };
+    let f1 = one_sequence(
+        &worker,
+        0,
+        &layer_input(128, 0x5401),
+        (0, 128),
+        (&block_table[..2], 0),
+    );
     worker
-        .forward(
-            0,
-            Input::Hidden(&layer_input(128, 0x5401)),
-            &seq_positions(128, 0),
-            Some(&f1),
-            None,
-            &mut y,
-        )
+        .forward(&f1.expect("batch 1"), &mut y)
         .expect("forward 1");
     let k1 = gather(&read_pool(&mut worker, KvHalf::K), &block_table, 192);
     let v1 = gather(&read_pool(&mut worker, KvHalf::V), &block_table, 192);
 
-    let f2 = KvSequence {
-        block_table: &block_table[..1],
-        prefix_len: 0,
-        q_len: 37,
-    };
+    let f2 = one_sequence(
+        &worker,
+        0,
+        &layer_input(128, 0x5402),
+        (0, 37),
+        (&block_table[..1], 0),
+    );
     worker
-        .forward(
-            0,
-            Input::Hidden(&layer_input(128, 0x5402)),
-            &seq_positions(128, 0),
-            Some(&f2),
-            None,
-            &mut y,
-        )
+        .forward(&f2.expect("batch 2"), &mut y)
         .expect("forward 2");
     let k2 = gather(&read_pool(&mut worker, KvHalf::K), &block_table, 192);
     let v2 = gather(&read_pool(&mut worker, KvHalf::V), &block_table, 192);
@@ -1475,21 +1476,15 @@ fn a_short_chunk_pads() {
     );
     pass &= kept == 0;
 
-    let f3 = KvSequence {
-        block_table: &block_table,
-        prefix_len: 37,
-        q_len: 100,
-    };
-    let positions = seq_positions(128, 37);
+    let f3 = one_sequence(
+        &worker,
+        0,
+        &layer_input(128, 0x5403),
+        (37, 100),
+        (&block_table, 0),
+    );
     worker
-        .forward(
-            0,
-            Input::Hidden(&layer_input(128, 0x5403)),
-            &positions,
-            Some(&f3),
-            None,
-            &mut y,
-        )
+        .forward(&f3.expect("batch 3"), &mut y)
         .expect("forward 3");
     let kb = read_pool(&mut worker, KvHalf::K);
     let vb = read_pool(&mut worker, KvHalf::V);
@@ -1562,21 +1557,16 @@ fn the_attention_layer_worker_allocates_once_and_no_forward_allocates() {
     let mut identical = true;
     for (i, bucket) in [1usize, 0, 1, 0, 1].into_iter().enumerate() {
         let m = LAYER_BUCKETS[bucket].bucket_m as usize;
-        let seq = KvSequence {
-            block_table: tables[bucket],
-            prefix_len: 0,
-            q_len: m as u32,
-        };
+        let batch = one_sequence(
+            &worker,
+            bucket,
+            &inputs[bucket],
+            (0, m as u32),
+            (tables[bucket], 0),
+        );
         let mut y = vec![0u16; m * AL_H];
         worker
-            .forward(
-                bucket,
-                Input::Hidden(&inputs[bucket]),
-                &seq_positions(m, 0),
-                Some(&seq),
-                None,
-                &mut y,
-            )
+            .forward(&batch.expect("the batch"), &mut y)
             .expect("forward");
         if i == 0 {
             free_after_first = Some(
@@ -1611,8 +1601,12 @@ fn the_attention_layer_worker_allocates_once_and_no_forward_allocates() {
     assert!(identical, "a bucket's result changed between forwards");
 }
 
-/// Each of the seven KV `ForwardError`s, before any copy (the result untouched), and a good
-/// forward after them still right; `KvUnexpected` on the attention-gate tape.
+/// Each KV refusal at the worker's batch door, against its pool, so no forward runs on it: too
+/// long, too many or too few entries, a block outside the pool, a block twice, more rows than the
+/// bucket, two sequences on a KV tape; then a good forward still the same as on a fresh worker;
+/// and the attention-gate tape, with no KV cache, reads no block table. (`KvQueryLength` at 0
+/// rows, `PositionsDisagree`, `KvMissing` and `KvUnexpected` cannot be built:
+/// `batch::tests::what_the_worker_refused_cannot_be_built`.)
 #[test]
 fn a_bad_sequence_is_refused_before_any_copy() {
     let device = h100();
@@ -1620,134 +1614,119 @@ fn a_bad_sequence_is_refused_before_any_copy() {
     let table = layer_table(&device, &w);
     let mut worker = CudaWorker::new(&device, &LAYER_BUCKETS, &table, POOL, None).expect("worker");
     let x = layer_input(128, 0xBAD);
-    let pos = seq_positions(128, 0);
     let good: &[u32] = &[11, 3];
-    let seq = |block_table, prefix_len, q_len| KvSequence {
-        block_table,
-        prefix_len,
-        q_len,
-    };
+    let seq =
+        |table, prefix_len, q_len| one_sequence(&worker, 0, &x, (prefix_len, q_len), (table, 0));
     let long: Vec<u32> = (0..129).collect();
-    let mut shifted = pos.clone();
-    shifted[5] = 99;
-    let cases: [(Option<KvSequence<'_>>, &[u32], ForwardError); 8] = [
-        (None, &pos, ForwardError::KvMissing),
+    let cases: [(Result<Batch, BatchError>, BatchError); 6] = [
         (
-            Some(seq(good, 0, 0)),
-            &pos,
-            ForwardError::KvQueryLength {
-                q_len: 0,
-                bucket_m: 128,
-            },
-        ),
-        (
-            Some(seq(good, 0, 129)),
-            &pos,
-            ForwardError::KvQueryLength {
-                q_len: 129,
-                bucket_m: 128,
-            },
-        ),
-        (
-            Some(seq(good, 8192, 1)),
-            &pos,
-            ForwardError::KvTooLong {
+            seq(good, 8192, 1),
+            BatchError::KvTooLong {
+                sequence: 0,
                 tokens: 8193,
                 max: 8192,
             },
         ),
         (
-            Some(seq(&long, 0, 128)),
-            &pos,
-            ForwardError::KvBlockTable {
+            seq(&long, 0, 128),
+            BatchError::KvBlockTable {
+                sequence: 0,
                 got: 129,
                 need: 2,
                 max: 128,
             },
         ),
         (
-            Some(seq(&[11, 16], 0, 128)),
-            &pos,
-            ForwardError::KvBlockOutsidePool {
+            seq(&[11], 0, 128),
+            BatchError::KvBlockTable {
+                sequence: 0,
+                got: 1,
+                need: 2,
+                max: 128,
+            },
+        ),
+        (
+            seq(&[11, 16], 0, 128),
+            BatchError::KvBlockOutsidePool {
+                sequence: 0,
                 entry: 1,
                 block: 16,
                 num_blocks: 16,
             },
         ),
         (
-            Some(seq(&[11, 11], 0, 128)),
-            &pos,
-            ForwardError::KvBlockRepeated {
+            seq(&[11, 11], 0, 128),
+            BatchError::KvBlockRepeated {
+                sequence: 0,
                 block: 11,
                 first: 0,
                 second: 1,
             },
         ),
         (
-            Some(seq(good, 0, 128)),
-            &shifted,
-            ForwardError::PositionsDisagree {
-                row: 5,
-                got: 99,
-                want: 5,
+            {
+                let rows = layer_input(256, 0xBAD);
+                let s = Sequence {
+                    prefix_len: 0,
+                    rows: NewRows::Hidden(HiddenRows {
+                        rows: 129.try_into().expect("rows"),
+                        bits: &rows[..129 * AL_H],
+                    }),
+                    block_table: &[11, 3, 14],
+                    gdn_slot: 0,
+                };
+                Batch::in_bucket(worker.tapes(), 0, worker.pools(), NonEmpty::one(&s))
+            },
+            BatchError::BucketTooSmall {
+                bucket: 0,
+                bucket_m: 128,
+                rows: 129,
             },
         ),
     ];
     let mut pass = true;
-    for (kv, positions, want) in &cases {
-        let mut y = vec![0u16; 128 * AL_H];
-        let got = worker.forward(0, Input::Hidden(&x), positions, kv.as_ref(), None, &mut y);
-        let untouched = y.iter().all(|&b| b == 0);
+    for (got, want) in cases {
+        let got = got.map(|_| ());
         eprintln!(
-            "refused {want:?}: got={got:?} result_untouched={untouched} {}",
-            verdict(got.as_ref() == Err(want) && untouched)
+            "refused {want:?}: got={got:?} {}",
+            verdict(got == Err(want.clone()))
         );
-        pass &= got.as_ref() == Err(want) && untouched;
+        pass &= got == Err(want);
     }
-    // Too few entries for the tokens.
-    let mut y = vec![0u16; 128 * AL_H];
-    let got = worker.forward(
-        0,
-        Input::Hidden(&x),
-        &pos,
-        Some(&seq(&[11], 0, 128)),
-        None,
-        &mut y,
-    );
-    let want = Err(ForwardError::KvBlockTable {
-        got: 1,
-        need: 2,
-        max: 128,
+    // Two sequences: the tape's KV regions describe one.
+    let (a, b) = (&x[..64 * AL_H], &x[64 * AL_H..]);
+    let two = |bits, table| Sequence {
+        prefix_len: 0,
+        rows: NewRows::Hidden(HiddenRows {
+            rows: 64.try_into().expect("rows"),
+            bits,
+        }),
+        block_table: table,
+        gdn_slot: 0,
+    };
+    let pair = [two(a, &[11]), two(b, &[3])];
+    let got = worker.batch(NonEmpty::new(&pair).expect("two")).map(|_| ());
+    let want = Err(BatchError::TooManySequences {
+        sequences: 2,
+        held: 1,
     });
     eprintln!(
-        "refused a short block table: {got:?} {}",
+        "refused two sequences on a KV tape: {got:?} {}",
         verdict(got == want)
     );
     pass &= got == want;
     // A good forward after them is the same as on a fresh worker.
     let mut after = vec![0u16; 128 * AL_H];
+    let batch = seq(good, 0, 128).expect("a good batch");
     worker
-        .forward(
-            0,
-            Input::Hidden(&x),
-            &pos,
-            Some(&seq(good, 0, 128)),
-            None,
-            &mut after,
-        )
+        .forward(&batch, &mut after)
         .expect("a good forward after the refusals");
     let mut fresh_worker =
         CudaWorker::new(&device, &LAYER_BUCKETS, &table, POOL, None).expect("a fresh worker");
     let mut fresh = vec![0u16; 128 * AL_H];
+    let fresh_batch = one_sequence(&fresh_worker, 0, &x, (0, 128), (good, 0));
     fresh_worker
-        .forward(
-            0,
-            Input::Hidden(&x),
-            &pos,
-            Some(&seq(good, 0, 128)),
-            None,
-            &mut fresh,
-        )
+        .forward(&fresh_batch.expect("the fresh batch"), &mut fresh)
         .expect("the fresh forward");
     let same = after == fresh;
     eprintln!(
@@ -1758,25 +1737,26 @@ fn a_bad_sequence_is_refused_before_any_copy() {
     drop(fresh_worker);
     drop(worker);
 
-    // `KvUnexpected` on the attention-gate tape, which has no KV cache.
+    // The attention-gate tape has no KV cache: a block table given is not read, and the batch
+    // writes no slot.
     let gw = attn_weights();
     let gt = attn_table(&device, &gw);
     let mut gate_worker =
         CudaWorker::new(&device, &ATTN_BUCKETS, &gt, None, None).expect("gate worker");
+    let gx = attn_input(256);
+    let with_table = one_sequence(&gate_worker, 1, &gx, (0, 256), (&[16, 16], 0));
+    let with_table = with_table.expect("no KV cache, no block table read");
+    let unread = with_table.layout().slots().is_none()
+        && (with_table.layout())
+            .blocks(with_table.region_sequence())
+            .is_empty();
     let mut y = vec![0u16; 256 * AG_H];
-    let got = gate_worker.forward(
-        1,
-        Input::Hidden(&attn_input(256)),
-        &attn_positions(256),
-        Some(&seq(good, 0, 128)),
-        None,
-        &mut y,
-    );
+    let played = gate_worker.forward(&with_table, &mut y);
     eprintln!(
-        "attention gate with a sequence: {got:?} {}",
-        verdict(got == Err(ForwardError::KvUnexpected))
+        "attention gate with a block table: {played:?} unread={unread} {}",
+        verdict(played.is_ok() && unread)
     );
-    pass &= got == Err(ForwardError::KvUnexpected);
+    pass &= played.is_ok() && unread;
     assert!(pass, "a bad sequence was not refused before any copy");
 }
 
@@ -2251,14 +2231,10 @@ fn the_gdn_layer_matches_the_cpu_reference_in_each_bucket() {
     for (bucket, tape) in GDN_BUCKETS.iter().enumerate() {
         let m = tape.bucket_m as usize;
         let x = gdn_input(m, 0x6D1);
-        let seq = GdnSequence {
-            slot: 1,
-            q_len: m as u32,
-            fresh: true,
-        };
+        let batch = one_sequence(&worker, bucket, &x, (0, m as u32), (&[], 1));
         let mut y = vec![0u16; m * GL_H];
         worker
-            .forward(bucket, Input::Hidden(&x), &[], None, Some(&seq), &mut y)
+            .forward(&batch.expect("the batch"), &mut y)
             .expect("forward");
         let start = ScanStart { state: None, t0: 0 };
         let (ok, _) = check_gdn_forward(
@@ -2289,14 +2265,8 @@ fn the_gdn_layer_carries_its_state_across_two_chunks() {
     let before = gdn_snapshot(&mut worker);
     let mut y = vec![0u16; 256 * GL_H];
     let x1 = gdn_input(256, 0xC41);
-    let s1 = GdnSequence {
-        slot: 2,
-        q_len: 200,
-        fresh: true,
-    };
-    worker
-        .forward(1, Input::Hidden(&x1), &[], None, Some(&s1), &mut y)
-        .expect("chunk 1");
+    let s1 = one_sequence(&worker, 1, &x1, (0, 200), (&[], 2)).expect("batch 1");
+    worker.forward(&s1, &mut y).expect("chunk 1");
     let fresh = ScanStart { state: None, t0: 0 };
     let (ok1, scan1) = check_gdn_forward(
         "gdn chunk 1",
@@ -2309,14 +2279,8 @@ fn the_gdn_layer_carries_its_state_across_two_chunks() {
     let chunk1_scratch = read_scratch(&mut worker, tape);
     let (ring1, state1) = read_gdn(&mut worker, 2);
     let x2 = gdn_input(256, 0xC42);
-    let s2 = GdnSequence {
-        slot: 2,
-        q_len: 150,
-        fresh: false,
-    };
-    worker
-        .forward(1, Input::Hidden(&x2), &[], None, Some(&s2), &mut y)
-        .expect("chunk 2");
+    let s2 = one_sequence(&worker, 1, &x2, (200, 150), (&[], 2)).expect("batch 2");
+    worker.forward(&s2, &mut y).expect("chunk 2");
     let (st1, sm1) = (to_f64(&state1), scan1.smax.clone());
     let cont = ScanStart {
         state: Some((&st1, &sm1)),
@@ -2396,23 +2360,24 @@ fn the_gdn_layer_does_not_leak_state_into_a_fresh_sequence() {
     let table = gdn_table(&device, &w);
     let mut worker =
         CudaWorker::new(&device, &GDN_BUCKETS, &table, None, GDN_POOL).expect("worker");
-    let run = |worker: &mut CudaWorker<'_>, x: &[u16], seq: GdnSequence| {
+    // `(slot, prefix_len, q_len)`: the sequence's first forward is the one at prefix 0.
+    let run = |worker: &mut CudaWorker<'_>, x: &[u16], (slot, prefix_len, q_len)| {
         let mut y = vec![0u16; 256 * GL_H];
+        let batch = one_sequence(worker, 1, x, (prefix_len, q_len), (&[], slot));
         worker
-            .forward(1, Input::Hidden(x), &[], None, Some(&seq), &mut y)
+            .forward(&batch.expect("the batch"), &mut y)
             .expect("forward");
         y
     };
-    let seq = |slot, q_len, fresh| GdnSequence { slot, q_len, fresh };
-    run(&mut worker, &gdn_input(256, 0xA01), seq(2, 256, true));
-    run(&mut worker, &gdn_input(256, 0xA02), seq(2, 100, false));
+    run(&mut worker, &gdn_input(256, 0xA01), (2, 0, 256));
+    run(&mut worker, &gdn_input(256, 0xA02), (2, 256, 100));
     let xb = gdn_input(256, 0xB01);
-    let in_2 = run(&mut worker, &xb, seq(2, 180, true));
+    let in_2 = run(&mut worker, &xb, (2, 0, 180));
     let state_2 = read_gdn(&mut worker, 2);
-    let in_0 = run(&mut worker, &xb, seq(0, 180, true));
+    let in_0 = run(&mut worker, &xb, (0, 0, 180));
     let state_0 = read_gdn(&mut worker, 0);
     let mut other = CudaWorker::new(&device, &GDN_BUCKETS, &table, None, GDN_POOL).expect("other");
-    let on_other = run(&mut other, &xb, seq(3, 180, true));
+    let on_other = run(&mut other, &xb, (3, 0, 180));
     let state_other = read_gdn(&mut other, 3);
     let bits = |a: &(Vec<f32>, Vec<f32>), b: &(Vec<f32>, Vec<f32>)| {
         (a.0.iter().chain(&a.1).zip(b.0.iter().chain(&b.1)))
@@ -2473,21 +2438,18 @@ fn the_gdn_layer_worker_allocates_once_and_no_forward_allocates() {
         .enumerate()
     {
         let m = GDN_BUCKETS[bucket].bucket_m;
-        let seq = GdnSequence {
-            slot: bucket as u32,
-            q_len: m,
-            fresh,
-        };
+        // A continued forward is one past the sequence's first, at a prefix of its rows.
+        let prefix_len = if fresh { 0 } else { m };
+        let batch = one_sequence(
+            &worker,
+            bucket,
+            &inputs[bucket],
+            (prefix_len, m),
+            (&[], bucket as u32),
+        );
         let mut y = vec![0u16; m as usize * GL_H];
         worker
-            .forward(
-                bucket,
-                Input::Hidden(&inputs[bucket]),
-                &[],
-                None,
-                Some(&seq),
-                &mut y,
-            )
+            .forward(&batch.expect("the batch"), &mut y)
             .expect("forward");
         if i == 0 {
             free_after_first = Some(
@@ -2527,8 +2489,11 @@ fn the_gdn_layer_worker_allocates_once_and_no_forward_allocates() {
     );
 }
 
-/// Each GDN `ForwardError`, before any copy: the result, the arena's GDN regions and every slot
-/// of the pool unchanged; `GdnUnexpected` on the MLP tape. A bad state read is refused too.
+/// Each GDN refusal at the worker's batch door, so no forward runs on it: a slot outside the
+/// pool, more rows than the bucket, two sequences on a GDN tape; the arena and every slot of the
+/// pool unchanged after them. The MLP tape, with no GDN layers, reads no slot. A bad state read
+/// is refused too. (`GdnQueryLength` at 0 rows, `GdnMissing` and `GdnUnexpected` cannot be built:
+/// `batch::tests::what_the_worker_refused_cannot_be_built`.)
 #[test]
 fn a_bad_gdn_sequence_is_refused_before_any_copy() {
     let device = h100();
@@ -2538,19 +2503,9 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
         CudaWorker::new(&device, &GDN_BUCKETS, &table, None, GDN_POOL).expect("worker");
     let x = gdn_input(128, 0xBAD);
     let mut y = vec![0u16; 128 * GL_H];
+    let first = one_sequence(&worker, 0, &x, (0, 128), (&[], 1)).expect("a good batch");
     worker
-        .forward(
-            0,
-            Input::Hidden(&x),
-            &[],
-            None,
-            Some(&GdnSequence {
-                slot: 1,
-                q_len: 128,
-                fresh: true,
-            }),
-            &mut y,
-        )
+        .forward(&first, &mut y)
         .expect("a good forward first");
     let arena_before = read(
         &mut worker,
@@ -2560,73 +2515,81 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
         },
     );
     let pool_before = gdn_snapshot(&mut worker);
-    let seq = |slot, q_len| GdnSequence {
-        slot,
-        q_len,
-        fresh: false,
+    let rows = |bits, n: u32, slot| Sequence {
+        prefix_len: 5,
+        rows: NewRows::Hidden(HiddenRows {
+            rows: n.try_into().expect("rows"),
+            bits,
+        }),
+        block_table: &[],
+        gdn_slot: slot,
     };
-    let cases: [(Option<GdnSequence>, ForwardError); 4] = [
-        (None, ForwardError::GdnMissing),
+    let x256 = gdn_input(256, 0xBAD);
+    let (one, more) = (rows(&x[..GL_H], 1, 1), rows(&x[GL_H..2 * GL_H], 1, 2));
+    let cases: [(Result<Batch, BatchError>, BatchError); 3] = [
         (
-            Some(seq(4, 128)),
-            ForwardError::GdnSlotOutsidePool {
+            one_sequence(&worker, 0, &x, (5, 128), (&[], 4)),
+            BatchError::GdnSlotOutsidePool {
+                sequence: 0,
                 slot: 4,
                 num_slots: 4,
             },
         ),
         (
-            Some(seq(1, 0)),
-            ForwardError::GdnQueryLength {
-                q_len: 0,
+            {
+                let s = rows(&x256[..129 * GL_H], 129, 1);
+                Batch::in_bucket(worker.tapes(), 0, worker.pools(), NonEmpty::one(&s))
+            },
+            BatchError::BucketTooSmall {
+                bucket: 0,
                 bucket_m: 128,
+                rows: 129,
             },
         ),
         (
-            Some(seq(1, 129)),
-            ForwardError::GdnQueryLength {
-                q_len: 129,
-                bucket_m: 128,
+            worker.batch(NonEmpty::new(&[one, more]).expect("two")),
+            BatchError::TooManySequences {
+                sequences: 2,
+                held: 1,
             },
         ),
     ];
     let mut pass = true;
-    for (gdn, want) in &cases {
-        let mut out = vec![0u16; 128 * GL_H];
-        let got = worker.forward(0, Input::Hidden(&x), &[], None, gdn.as_ref(), &mut out);
-        let untouched = out.iter().all(|&b| b == 0);
-        let arena_same = read(
-            &mut worker,
-            ArenaSpan {
-                offset: ArenaOffset(0),
-                bytes: GDN_LAYER_M128.arena.total_bytes,
-            },
-        ) == arena_before;
-        let pool_same = gdn_snapshot(&mut worker) == pool_before;
-        let ok = got.as_ref() == Err(want) && untouched && arena_same && pool_same;
+    for (got, want) in cases {
+        let got = got.map(|_| ());
         eprintln!(
-            "refused {want:?}: got={got:?} result_untouched={untouched} arena_unchanged=\
-             {arena_same} pool_unchanged={pool_same} {}",
-            verdict(ok)
+            "refused {want:?}: got={got:?} {}",
+            verdict(got == Err(want.clone()))
         );
-        pass &= ok;
+        pass &= got == Err(want);
     }
-    // A GDN sequence to a tape with no GDN layers.
+    let arena_same = read(
+        &mut worker,
+        ArenaSpan {
+            offset: ArenaOffset(0),
+            bytes: GDN_LAYER_M128.arena.total_bytes,
+        },
+    ) == arena_before;
+    let pool_same = gdn_snapshot(&mut worker) == pool_before;
+    eprintln!(
+        "after the refusals: arena_unchanged={arena_same} pool_unchanged={pool_same} {}",
+        verdict(arena_same && pool_same)
+    );
+    pass &= arena_same && pool_same;
+    // A tape with no GDN layers reads no slot: one past the pool is no refusal there.
     let mw = mlp_weights();
     let mt = mlp_table(&device, &mw);
     let mut mlp_worker = CudaWorker::new(&device, &MLP_BUCKETS, &mt, None, None).expect("mlp");
-    let got = mlp_worker.forward(
-        1,
-        Input::Hidden(&mlp_input(256)),
-        &[],
-        None,
-        Some(&seq(0, 256)),
-        &mut vec![0u16; 256 * MLP_H],
-    );
+    let mlp_x = mlp_input(256);
+    let unread = one_sequence(&mlp_worker, 1, &mlp_x, (0, 256), (&[], GDN_SLOTS));
+    let unread = unread.expect("no GDN layers, no slot read");
+    let no_start = unread.region_sequence().gdn.is_none();
+    let played = mlp_worker.forward(&unread, &mut vec![0u16; 256 * MLP_H]);
     eprintln!(
-        "refused GdnUnexpected: {got:?} {}",
-        verdict(got == Err(ForwardError::GdnUnexpected))
+        "the MLP tape with a GDN slot: {played:?} no_start={no_start} {}",
+        verdict(played.is_ok() && no_start)
     );
-    pass &= got == Err(ForwardError::GdnUnexpected);
+    pass &= played.is_ok() && no_start;
     // A state read of a slot, a layer or a size the pool does not have.
     let l = GdnStateLayout::new(GDN_SLOTS, 16, 16, 128, 128, 4);
     let (ce, se) = (l.conv_elems_per_slot(), l.ssm_elems_per_slot());
@@ -2749,21 +2712,10 @@ fn a_greedy_decode_copies_back_the_argmax_of_its_row() {
     let block_table = [11u32, 3, 14];
     let p0 = 100u32;
     let mut y = vec![0u16; 128 * AL_H];
-    let prefill = KvSequence {
-        block_table: &block_table[..2],
-        prefix_len: 0,
-        q_len: p0,
-    };
-    worker
-        .forward(
-            1,
-            Input::Hidden(&layer_input(128, 0xDEC0)),
-            &seq_positions(128, 0),
-            Some(&prefill),
-            None,
-            &mut y,
-        )
-        .expect("the prefill");
+    let x0 = layer_input(128, 0xDEC0);
+    let prefill = one_sequence(&worker, 1, &x0, (0, p0), (&block_table[..2], 0));
+    let prefill = prefill.expect("the prefill's batch");
+    worker.forward(&prefill, &mut y).expect("the prefill");
     // The host's greedy rule over a bf16 row, as the device code states it.
     let host = |row: &[u16]| -> i32 {
         let mut best: Option<(usize, f32)> = None;
@@ -2781,18 +2733,12 @@ fn a_greedy_decode_copies_back_the_argmax_of_its_row() {
     let mut pass = true;
     for step in 0..8u32 {
         let p = p0 + step;
-        let seq = KvSequence {
-            block_table: &block_table[..(p as usize + 1).div_ceil(64)],
-            prefix_len: p,
-            q_len: 1,
-        };
         let x = layer_input(1, 0xDEC1 + u64::from(step));
+        let blocks = &block_table[..(p as usize + 1).div_ceil(64)];
+        let seq = one_sequence(&worker, 0, &x, (p, 1), (blocks, 0)).expect("a decode's batch");
         let mut y1 = vec![0u16; AL_H];
-        worker
-            .forward(0, Input::Hidden(&x), &[p], Some(&seq), None, &mut y1)
-            .expect("a decode");
-        let token = (worker.forward_greedy(0, Input::Hidden(&x), &[p], Some(&seq), None))
-            .expect("a greedy decode");
+        worker.forward(&seq, &mut y1).expect("a decode");
+        let token = worker.forward_greedy(&seq).expect("a greedy decode");
         let want = host(&y1);
         eprintln!(
             "W7 greedy decode at {p}: device {token} host {want} {}",
@@ -2800,13 +2746,7 @@ fn a_greedy_decode_copies_back_the_argmax_of_its_row() {
         );
         pass &= token == want;
     }
-    let refused = worker.forward_greedy(
-        1,
-        Input::Hidden(&y),
-        &seq_positions(128, 0),
-        Some(&prefill),
-        None,
-    );
+    let refused = worker.forward_greedy(&prefill);
     let refused_ok = matches!(refused, Err(ForwardError::NoGreedy { bucket_m: 128, .. }));
     eprintln!(
         "W7 greedy refused at 128 rows: {refused:?} {}",
@@ -2849,20 +2789,10 @@ fn a_decode_step_attends_over_the_prefilled_cache() {
     let block_table = [11u32, 3, 14];
     let p0 = 100u32;
     let mut y = vec![0u16; 128 * AL_H];
-    let prefill = KvSequence {
-        block_table: &block_table[..2],
-        prefix_len: 0,
-        q_len: p0,
-    };
+    let x0 = layer_input(128, 0xDEC0);
+    let prefill = one_sequence(&worker, 1, &x0, (0, p0), (&block_table[..2], 0));
     worker
-        .forward(
-            1,
-            Input::Hidden(&layer_input(128, 0xDEC0)),
-            &seq_positions(128, 0),
-            Some(&prefill),
-            None,
-            &mut y,
-        )
+        .forward(&prefill.expect("the prefill's batch"), &mut y)
         .expect("the prefill");
     let mut pass = true;
     for step in 0..8u32 {
@@ -2871,22 +2801,11 @@ fn a_decode_step_attends_over_the_prefilled_cache() {
             read_pool(&mut worker, KvHalf::K),
             read_pool(&mut worker, KvHalf::V),
         );
-        let seq = KvSequence {
-            block_table: &block_table[..(p as usize + 1).div_ceil(64)],
-            prefix_len: p,
-            q_len: 1,
-        };
+        let x = layer_input(1, 0xDEC1 + u64::from(step));
+        let blocks = &block_table[..(p as usize + 1).div_ceil(64)];
+        let seq = one_sequence(&worker, 0, &x, (p, 1), (blocks, 0)).expect("a decode's batch");
         let mut y1 = vec![0u16; AL_H];
-        worker
-            .forward(
-                0,
-                Input::Hidden(&layer_input(1, 0xDEC1 + u64::from(step))),
-                &[p],
-                Some(&seq),
-                None,
-                &mut y1,
-            )
-            .expect("a decode");
+        worker.forward(&seq, &mut y1).expect("a decode");
         let (kb, vb) = (
             read_pool(&mut worker, KvHalf::K),
             read_pool(&mut worker, KvHalf::V),
@@ -2987,7 +2906,7 @@ fn moe_table(device: &CudaDevice, w: &MoeWeights) -> [DeviceBuffer; 7] {
 /// One forward of bucket `b`; its result.
 fn moe_forward(worker: &mut CudaWorker<'_>, b: usize, x: &[u16]) -> Vec<u16> {
     let mut y = vec![0u16; x.len()];
-    (worker.forward(b, Input::Hidden(x), &[], None, None, &mut y)).expect("the MoE forward");
+    (worker.forward(&whole(worker, b, x), &mut y)).expect("the MoE forward");
     y
 }
 
@@ -3128,7 +3047,7 @@ fn moe_buckets_and_fill() -> &'static [CudaTape] {
 fn fill_arena(worker: &mut CudaWorker<'_>, fill: usize, bytes: u64, v: u16) {
     let mut one = [0u16; 1];
     let input = vec![v; bytes as usize / 2];
-    (worker.forward(fill, Input::Hidden(&input), &[], None, None, &mut one)).expect("the fill");
+    (worker.forward(&whole(worker, fill, &input), &mut one)).expect("the fill");
 }
 
 /// The MoE block's invariants at m = 1 and 512 (random routing): a forward after the whole arena,
@@ -3594,7 +3513,7 @@ fn gemma_row_chain_plays_each_step_as_its_kernel() {
         let x = bf16_inputs(m * h, 0x6E1D_3000 ^ m as u64);
         let forward = |worker: &mut CudaWorker<'_>| {
             let mut y = vec![0u16; m * h];
-            (worker.forward(b, Input::Hidden(&x), &[], None, None, &mut y)).expect("forward");
+            (worker.forward(&whole(worker, b, &x), &mut y)).expect("forward");
             y
         };
         fill_arena(&mut worker, fill, bytes, 0);
@@ -3635,7 +3554,7 @@ fn gemma_row_chain_plays_each_step_as_its_kernel() {
     let x = bf16_inputs(512 * h, 0x6E1D_3005);
     for _ in 0..5 {
         let mut y = vec![0u16; 512 * h];
-        (worker.forward(1, Input::Hidden(&x), &[], None, None, &mut y)).expect("forward");
+        (worker.forward(&whole(&worker, 1, &x), &mut y)).expect("forward");
     }
     let during = device.allocations() - at_forwards;
     eprintln!(
@@ -3753,7 +3672,7 @@ fn gemma_dense_mlp_decode_block() {
     let mut worker = CudaWorker::new(&device, tapes, table, None, None).expect("worker");
     let x = bf16_inputs(h, 0x6E1D_4000);
     let mut y = vec![0u16; h];
-    (worker.forward(0, Input::Hidden(&x), &[], None, None, &mut y)).expect("forward");
+    (worker.forward(&whole(&worker, 0, &x), &mut y)).expect("forward");
     let gpu = widen(&y);
     let w = (&g[..], &wg[..], &wu[..], &wd[..]);
     let reference = gemma_mlp_row(&x, w, gelu_tanh, |v| v);
@@ -3856,7 +3775,7 @@ fn a_qwen_routing_at_128_experts_is_refused_before_anything_is_enqueued() {
     let mut y = vec![0xBEEFu16; tape.result.bytes as usize / 2];
     let before = read(&mut worker, result);
     let e = worker
-        .forward(0, Input::Hidden(&x), &[], None, None, &mut y)
+        .forward(&whole(&worker, 0, &x), &mut y)
         .expect_err("a Qwen routing at 128 experts is not launched");
     eprintln!("qwen route at 128, step {route}: {e}");
     assert!(
@@ -4153,21 +4072,11 @@ fn ga_forward(
         };
         input[i * GA_H..][..GA_H].copy_from_slice(&row);
     }
-    let seq = KvSequence {
-        block_table: &table[..(p + len).div_ceil(64)],
-        prefix_len: p as u32,
-        q_len: len as u32,
-    };
+    let blocks = &table[..(p + len).div_ceil(64)];
+    let seq = one_sequence(worker, b, &input, (p as u32, len as u32), (blocks, 0));
     let mut y = vec![0u16; m * GA_H];
-    (worker.forward(
-        b,
-        Input::Hidden(&input),
-        &seq_positions(m, p as u32),
-        Some(&seq),
-        None,
-        &mut y,
-    ))
-    .expect("a Gemma sliding layer forward");
+    (worker.forward(&seq.expect("a Gemma sliding layer batch"), &mut y))
+        .expect("a Gemma sliding layer forward");
     y.truncate(len * GA_H);
     y
 }
@@ -4574,21 +4483,11 @@ fn gg_forward(
     for i in 0..len {
         x[i * GA_H..][..GA_H].copy_from_slice(&input(p + i));
     }
-    let seq = KvSequence {
-        block_table: &table[..(p + len).div_ceil(64)],
-        prefix_len: p as u32,
-        q_len: len as u32,
-    };
+    let blocks = &table[..(p + len).div_ceil(64)];
+    let seq = one_sequence(worker, b, &x, (p as u32, len as u32), (blocks, 0));
     let mut y = vec![0u16; m * GA_H];
-    (worker.forward(
-        b,
-        Input::Hidden(&x),
-        &seq_positions(m, p as u32),
-        Some(&seq),
-        None,
-        &mut y,
-    ))
-    .expect("a Gemma global layer forward");
+    (worker.forward(&seq.expect("a Gemma global layer batch"), &mut y))
+        .expect("a Gemma global layer forward");
     y.truncate(len * GA_H);
     y
 }
@@ -4856,16 +4755,24 @@ fn gemma_attn_two_classes_share_the_pool() {
 /// state pool's slots when the worker has them, as bits.
 type Leaves = (Vec<u16>, Vec<Vec<u16>>, Vec<Vec<u32>>);
 
-/// One forward to play two ways: a worker's tapes, weights and pools, the bucket, and its input.
+/// One forward to play two ways: a worker's tapes, weights and pools, the bucket, and its input,
+/// one sequence at `at` (its `prefix_len` and `q_len`) over `regions` (its block table and GDN
+/// slot), as [`one_sequence`] takes them.
 struct Case<'a> {
     tapes: &'static [CudaTape],
     table: &'a [DeviceBuffer],
     pools: (Option<KvPoolConfig>, Option<GdnPoolConfig>),
     bucket: usize,
     x: Vec<u16>,
-    positions: Vec<u32>,
-    kv: Option<KvSequence<'a>>,
-    gdn: Option<GdnSequence>,
+    at: (u32, u32),
+    regions: (&'a [u32], u32),
+}
+
+impl Case<'_> {
+    /// The case's batch on `worker`.
+    fn batch(&self, worker: &CudaWorker<'_>) -> Batch {
+        one_sequence(worker, self.bucket, &self.x, self.at, self.regions).expect("the case's batch")
+    }
 }
 
 /// The case's forward on a fresh worker, as the bucket's graph (`launched` false) or as its
@@ -4874,16 +4781,11 @@ fn played(device: &CudaDevice, c: &Case<'_>, launched: bool) -> Leaves {
     let (kv_pool, gdn_pool) = c.pools;
     let mut worker = CudaWorker::new(device, c.tapes, c.table, kv_pool, gdn_pool).expect("worker");
     let mut y = vec![0u16; c.tapes[c.bucket].result.bytes as usize / 2];
-    let (x, pos, kv, gdn) = (
-        Input::Hidden(&c.x),
-        &c.positions,
-        c.kv.as_ref(),
-        c.gdn.as_ref(),
-    );
+    let batch = c.batch(&worker);
     let before = device.allocations();
     let run = match launched {
-        true => worker.forward_launched(c.bucket, x, pos, kv, gdn, &mut y),
-        false => worker.forward(c.bucket, x, pos, kv, gdn, &mut y),
+        true => worker.forward_launched(&batch, &mut y),
+        false => worker.forward(&batch, &mut y),
     };
     run.expect("the forward");
     assert_eq!(device.allocations(), before, "a forward allocates nothing");
@@ -4926,9 +4828,8 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
                 pools: (None, None),
                 bucket: 1,
                 x: mlp_input(256),
-                positions: Vec::new(),
-                kv: None,
-                gdn: None,
+                at: (0, 256),
+                regions: (&[], 0),
             },
         ),
         (
@@ -4939,13 +4840,8 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
                 pools: (POOL, None),
                 bucket: 1,
                 x: layer_input(m_layer, 0x1048),
-                positions: seq_positions(m_layer, 0),
-                kv: Some(KvSequence {
-                    block_table: &block_table[..m_layer / 64],
-                    prefix_len: 0,
-                    q_len: m_layer as u32,
-                }),
-                gdn: None,
+                at: (0, m_layer as u32),
+                regions: (&block_table[..m_layer / 64], 0),
             },
         ),
         (
@@ -4956,13 +4852,8 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
                 pools: (None, GDN_POOL),
                 bucket: 1,
                 x: gdn_input(m_gdn, 0x1048),
-                positions: Vec::new(),
-                kv: None,
-                gdn: Some(GdnSequence {
-                    slot: 1,
-                    q_len: m_gdn as u32,
-                    fresh: true,
-                }),
+                at: (0, m_gdn as u32),
+                regions: (&[], 1),
             },
         ),
         (
@@ -4973,9 +4864,8 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
                 pools: (None, None),
                 bucket: 1,
                 x: moe_x(Routing::Random, moe_tapes[1].bucket_m as usize, 0x1048),
-                positions: Vec::new(),
-                kv: None,
-                gdn: None,
+                at: (0, moe_tapes[1].bucket_m),
+                regions: (&[], 0),
             },
         ),
         (
@@ -4986,9 +4876,8 @@ fn a_graph_replay_is_the_per_launch_forward_bit_for_bit() {
                 pools: (None, None),
                 bucket: 0,
                 x: moe_x(Routing::Random, 1, 0x1049),
-                positions: Vec::new(),
-                kv: None,
-                gdn: None,
+                at: (0, 1),
+                regions: (&[], 0),
             },
         ),
     ];
@@ -5086,21 +4975,23 @@ fn w4_tapes(
     ]
 }
 
-/// Play bucket 0 and bucket 1 of a worker over `[on, off]` on `x` (KV and GDN as `kv`, `gdn`, the
-/// positions `positions`); `mismatched_bits` of the two results, and how many steps each has.
+/// Play bucket 0 and bucket 1 of a worker over `[on, off]` on `x`, one row at position 0 of a
+/// fresh sequence over `regions` (its block table and GDN slot); `mismatched_bits` of the two
+/// results, and how many steps each has.
 fn w4_play(
     device: &CudaDevice,
     tapes: &'static [CudaTape; 2],
     table: &[DeviceBuffer],
     (pool, gdn_pool): (Option<KvPoolConfig>, Option<GdnPoolConfig>),
     x: &[u16],
-    (positions, kv, gdn): (&[u32], Option<&KvSequence<'_>>, Option<&GdnSequence>),
+    regions: (&[u32], u32),
 ) -> (usize, [usize; 2]) {
     let result = |t: &CudaTape| t.result.bytes as usize / 2;
     let mut worker = CudaWorker::new(device, tapes, table, pool, gdn_pool).expect("worker");
     let mut ys = [vec![0u16; result(&tapes[0])], vec![0u16; result(&tapes[1])]];
     for (b, y) in ys.iter_mut().enumerate() {
-        (worker.forward(b, Input::Hidden(x), positions, kv, gdn, y)).expect("forward");
+        let batch = one_sequence(&worker, b, x, (0, 1), regions).expect("the batch");
+        (worker.forward(&batch, y)).expect("forward");
     }
     (
         mismatched_bits(&ys[0], &ys[1]),
@@ -5142,7 +5033,7 @@ fn the_one_row_folds_play_bit_for_bit() {
             &table,
             (None, None),
             &mlp_input(1),
-            (&[], None, None),
+            (&[], 0),
         ),
         [3, 4],
     );
@@ -5152,11 +5043,6 @@ fn the_one_row_folds_play_bit_for_bit() {
     let w = layer_weights();
     let table = layer_table(&device, &w);
     let block_table = [3u32];
-    let seq = KvSequence {
-        block_table: &block_table,
-        prefix_len: 0,
-        q_len: 1,
-    };
     check(
         "attn_layer",
         w4_play(
@@ -5165,7 +5051,7 @@ fn the_one_row_folds_play_bit_for_bit() {
             &table,
             (POOL, None),
             &layer_input(1, 0x4A70),
-            (&[0], Some(&seq), None),
+            (&block_table, 0),
         ),
         [9, 10],
     );
@@ -5174,11 +5060,6 @@ fn the_one_row_folds_play_bit_for_bit() {
         Box::leak(Box::new(w4_tapes(&gdn_layer(1), QWEN3_5_GDN_FACTS)));
     let w = gdn_weights();
     let table = gdn_table(&device, &w);
-    let gseq = GdnSequence {
-        slot: 1,
-        q_len: 1,
-        fresh: true,
-    };
     check(
         "gdn_layer",
         w4_play(
@@ -5187,7 +5068,7 @@ fn the_one_row_folds_play_bit_for_bit() {
             &table,
             (None, GDN_POOL),
             &gdn_input(1, 0x4A71),
-            (&[], None, Some(&gseq)),
+            (&[], 1),
         ),
         [5, 6],
     );
@@ -5203,7 +5084,7 @@ fn the_one_row_folds_play_bit_for_bit() {
             &table,
             (None, None),
             &moe_x(Routing::Random, 1, 0x4A72),
-            (&[], None, None),
+            (&[], 0),
         ),
         [11, 11],
     );
@@ -5221,15 +5102,8 @@ fn played_row(device: &CudaDevice, c: &Case<'_>, row: u32) -> Vec<u16> {
     let mut worker = CudaWorker::new(device, c.tapes, c.table, kv_pool, gdn_pool).expect("worker");
     let tape = &c.tapes[c.bucket];
     let mut y = vec![0u16; (tape.result.bytes / u64::from(tape.bucket_m)) as usize / 2];
-    (worker.forward_row(
-        c.bucket,
-        Input::Hidden(&c.x),
-        &c.positions,
-        c.kv.as_ref(),
-        c.gdn.as_ref(),
-        (row, &mut y),
-    ))
-    .expect("the row forward");
+    let batch = c.batch(&worker);
+    (worker.forward_row(&batch, (row, &mut y))).expect("the row forward");
     y
 }
 
@@ -5255,9 +5129,8 @@ fn a_row_forward_is_that_row_of_the_whole_forward_bit_for_bit() {
                 pools: (None, None),
                 bucket: 1,
                 x: mlp_input(256),
-                positions: Vec::new(),
-                kv: None,
-                gdn: None,
+                at: (0, 256),
+                regions: (&[], 0),
             },
         ),
         (
@@ -5268,13 +5141,8 @@ fn a_row_forward_is_that_row_of_the_whole_forward_bit_for_bit() {
                 pools: (POOL, None),
                 bucket: 1,
                 x: layer_input(m_layer, 0xF1),
-                positions: seq_positions(m_layer, 0),
-                kv: Some(KvSequence {
-                    block_table: &block_table[..m_layer / 64],
-                    prefix_len: 0,
-                    q_len: m_layer as u32,
-                }),
-                gdn: None,
+                at: (0, m_layer as u32),
+                regions: (&block_table[..m_layer / 64], 0),
             },
         ),
         (
@@ -5285,13 +5153,8 @@ fn a_row_forward_is_that_row_of_the_whole_forward_bit_for_bit() {
                 pools: (None, GDN_POOL),
                 bucket: 1,
                 x: gdn_input(m_gdn, 0xF1),
-                positions: Vec::new(),
-                kv: None,
-                gdn: Some(GdnSequence {
-                    slot: 1,
-                    q_len: m_gdn as u32,
-                    fresh: true,
-                }),
+                at: (0, m_gdn as u32),
+                regions: (&[], 1),
             },
         ),
     ];
@@ -5319,23 +5182,10 @@ fn a_row_forward_is_that_row_of_the_whole_forward_bit_for_bit() {
     let width = (tape.result.bytes / u64::from(tape.bucket_m)) as usize / 2;
     let mut worker = CudaWorker::new(&device, case.tapes, case.table, None, None).expect("worker");
     let mut y = vec![0u16; width];
-    let past = worker.forward_row(
-        case.bucket,
-        Input::Hidden(&case.x),
-        &[],
-        None,
-        None,
-        (tape.bucket_m, &mut y),
-    );
+    let batch = case.batch(&worker);
+    let past = worker.forward_row(&batch, (tape.bucket_m, &mut y));
     let mut short = vec![0u16; width - 1];
-    let size = worker.forward_row(
-        case.bucket,
-        Input::Hidden(&case.x),
-        &[],
-        None,
-        None,
-        (0, &mut short),
-    );
+    let size = worker.forward_row(&batch, (0, &mut short));
     eprintln!("row forward refusals: past the bucket {past:?}; a short row {size:?}");
     pass &= matches!(past, Err(ForwardError::ResultRow { .. }))
         && matches!(size, Err(ForwardError::ResultSize { .. }));
@@ -5397,30 +5247,15 @@ fn the_sampled_row_is_the_every_row_forwards_last_row_bit_for_bit() {
         let x = layer_input(m as usize, 0x0F20);
         let block_table = [11u32, 3, 14, 0, 5];
         for (prefix_len, q_len) in [(0u32, 1u32), (0, 100), (0, m), (64, 128)] {
-            let blocks = (prefix_len + q_len).div_ceil(64) as usize;
-            let seq = KvSequence {
-                block_table: &block_table[..blocks],
-                prefix_len,
-                q_len,
-            };
-            let positions = seq_positions(m as usize, prefix_len);
+            let blocks = &block_table[..(prefix_len + q_len).div_ceil(64) as usize];
+            let batch = |b| one_sequence(&worker, b, &x, (prefix_len, q_len), (blocks, 0));
+            let (every_batch, sampled_batch) = (batch(0), batch(1));
             let mut every = vec![0u16; tapes[0].result.bytes as usize / 2];
-            (worker.forward(
-                0,
-                Input::Hidden(&x),
-                &positions,
-                Some(&seq),
-                None,
-                &mut every,
-            ))
-            .expect("the every-row forward");
+            (worker.forward(&every_batch.expect("the every-row batch"), &mut every))
+                .expect("the every-row forward");
             let mut sampled = vec![0u16; width];
             (worker.forward_row(
-                1,
-                Input::Hidden(&x),
-                &positions,
-                Some(&seq),
-                None,
+                &sampled_batch.expect("the sampled batch"),
                 (0, &mut sampled),
             ))
             .expect("the sampled forward");
