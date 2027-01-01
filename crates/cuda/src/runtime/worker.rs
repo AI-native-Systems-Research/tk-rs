@@ -60,7 +60,7 @@ use crate::step::{
 };
 use crate::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, CudaTape, GdnTape, GreedyArgmax,
-    KV_ELEM_BYTES, KvTape, RotaryTable, TapeError, WeightIx,
+    KV_ELEM_BYTES, KvTape, RotaryTable, SequenceRegion, TapeError, WeightIx,
 };
 
 /// The host pointer and the bytes of a batch's padded input, as the forward's input copy reads
@@ -428,10 +428,14 @@ struct KvPool {
     per_layer: Vec<(PagedKvLayout, usize)>,
     /// The KV layers, as the tapes' [`KvTape::layers`].
     layers: usize,
-    /// The host side of the block table, sized once: `max_blocks_per_seq` entries.
+    /// The host side of the block table, sized once for the largest KV tape's region
+    /// ([`SequenceRegion::kv_block_table`]): a row of `max_blocks_per_seq` entries a sequence.
     block_table_host: Vec<u32>,
     /// The host side of the slot mapping, sized once for the largest bucket.
     slot_mapping_host: Vec<u32>,
+    /// The host side of the KV sequence region, sized once for the largest KV tape's
+    /// ([`SequenceRegion::kv_sequence`]): `[prefix_len, q_len]` a sequence.
+    sequence_host: Vec<u32>,
 }
 
 impl KvPool {
@@ -468,8 +472,9 @@ struct GdnPool {
     /// Per layer, in `layers` order: the byte offsets of its conv buffer and its ssm buffer in
     /// `buffer`, each a multiple of [`CUDA_ARENA_ALIGN`].
     offsets: Vec<(u64, u64)>,
-    /// The host side of the sequence region, `[slot, q_len, start, 0]`, sized once.
-    sequence_host: [u32; 4],
+    /// The host side of the sequence region, sized once for the largest GDN tape's
+    /// ([`SequenceRegion::gdn_sequence`]): `[slot, q_len, start, 0]` a sequence.
+    sequence_host: Vec<u32>,
 }
 
 impl GdnPool {
@@ -812,16 +817,21 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             Some((kv, layout, per_layer, bytes)) => {
                 let buffer =
                     DeviceBuffer::alloc(device, &bound, bytes).map_err(WorkerError::Cuda)?;
-                let slots = (tapes.iter())
-                    .filter(|t| t.kv.is_some())
-                    .map(|t| t.bucket_m);
+                let kv_tapes = || tapes.iter().filter(|t| t.kv.is_some());
+                let largest = |f: fn(u32, u32) -> SequenceRegion| {
+                    (kv_tapes().map(|t| f(t.bucket_m, kv.max_blocks_per_seq).len()))
+                        .max()
+                        .unwrap_or(0)
+                };
+                let slots = kv_tapes().map(|t| t.bucket_m);
                 Some(KvPool {
                     buffer,
                     layout,
                     per_layer,
                     layers: kv.layers.len(),
-                    block_table_host: vec![NO_SLOT; kv.max_blocks_per_seq as usize],
+                    block_table_host: vec![NO_SLOT; largest(SequenceRegion::kv_block_table)],
                     slot_mapping_host: vec![NO_SLOT; slots.max().unwrap_or(0) as usize],
+                    sequence_host: vec![0; largest(|m, _| SequenceRegion::kv_sequence(m))],
                 })
             }
             None => None,
@@ -832,7 +842,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 layout,
                 layers,
                 offsets,
-                sequence_host: [0; 4],
+                sequence_host: vec![
+                    0;
+                    (tapes.iter().filter(|t| t.gdn.is_some()))
+                        .map(|t| SequenceRegion::gdn_sequence(t.bucket_m).len())
+                        .max()
+                        .unwrap_or(0)
+                ],
             }),
             None => None,
         };
@@ -995,10 +1011,13 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
     ///
     /// Every sequence fact was checked where the batch was built ([`Batch::build`]), against this
     /// worker's tapes and pools ([`ForwardError::ForeignBatch`] for a batch built against others).
-    /// When the tape has a KV cache, the batch's sequence's used block-table entries (the rest
-    /// `u32::MAX`), each row's slot (`u32::MAX` for a padding row) and `[prefix_len, q_len]` are
-    /// uploaded with the input. When it has GDN layers, `[slot, q_len, fresh, 0]` is uploaded into
-    /// its GDN sequence region, `fresh` exactly at the sequence's first forward (`prefix_len` 0).
+    /// When the tape has a KV cache, every row of its block table (a sequence's used entries, the
+    /// rest `u32::MAX`; [`Batch::block_table_rows`]), each row's slot (`u32::MAX` for a padding
+    /// row) and every `[prefix_len, q_len]` row ([`Batch::kv_sequence_rows`]) are uploaded with the
+    /// input. When it has GDN layers, every `[slot, q_len, fresh, 0]` row
+    /// ([`Batch::gdn_sequence_rows`]) is uploaded into its GDN sequence region, `fresh` exactly at
+    /// the sequence's first forward (`prefix_len` 0). A bucket of one sequence uploads one row of
+    /// each.
     pub fn forward(&mut self, batch: &Batch, result: &mut [u16]) -> Result<(), ForwardError> {
         self.forward_as(None, batch, Out::Result(result))
     }
@@ -1109,25 +1128,27 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             }
         }
         let positions = layout.positions();
-        let sequence = batch.region_sequence();
+        // Every row of the per-sequence regions, from the batch: each host mirror holds the
+        // largest tape's region, so it holds this one's.
         let kv_upload = match (tape.kv, self.kv.as_mut()) {
             (Some(kv_tape), Some(pool)) => {
-                let table = &mut pool.block_table_host;
-                table.fill(NO_SLOT);
-                let blocks = layout.blocks(sequence);
-                table[..blocks.len()].copy_from_slice(blocks);
+                let table = (batch.block_table_rows(&mut pool.block_table_host))
+                    .expect("a KV tape's batch has its block table");
                 let slots = layout
                     .slots()
                     .expect("a KV tape's batch has its rows' slots");
                 pool.slot_mapping_host[..slots.len()].copy_from_slice(slots);
-                Some((kv_tape, [sequence.prefix_len, sequence.q_len.get()]))
+                let sequence = (batch.kv_sequence_rows(&mut pool.sequence_host))
+                    .expect("a KV tape's batch has its sequence rows");
+                Some((kv_tape, table, sequence))
             }
             _ => None,
         };
-        let gdn_sequence = match (tape.gdn, self.gdn.as_mut(), sequence.gdn) {
-            (Some(gdn_tape), Some(pool), Some(start)) => {
-                pool.sequence_host = [start.slot, sequence.q_len.get(), u32::from(start.fresh), 0];
-                Some(gdn_tape.sequence)
+        let gdn_sequence = match (tape.gdn, self.gdn.as_mut()) {
+            (Some(gdn_tape), Some(pool)) => {
+                let rows = (batch.gdn_sequence_rows(&mut pool.sequence_host))
+                    .expect("a GDN tape's batch has its sequence rows");
+                Some((gdn_tape.sequence, rows))
             }
             _ => None,
         };
@@ -1144,16 +1165,16 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             fill_table(tape.rotary_local, positions, built, local_host),
         ];
         let kv_upload = match (kv_upload, &self.kv) {
-            (Some((kv_tape, sequence)), Some(pool)) => Some(KvUpload {
+            (Some((kv_tape, table, sequence)), Some(pool)) => Some(KvUpload {
                 tape: kv_tape,
-                block_table: &pool.block_table_host,
+                block_table: &pool.block_table_host[..table],
                 slot_mapping: &pool.slot_mapping_host[..tape.bucket_m as usize],
-                sequence,
+                sequence: &pool.sequence_host[..sequence],
             }),
             _ => None,
         };
         let gdn_upload = match (gdn_sequence, &self.gdn) {
-            (Some(span), Some(pool)) => Some((span, &pool.sequence_host)),
+            (Some((span, rows)), Some(pool)) => Some((span, &pool.sequence_host[..rows])),
             _ => None,
         };
         let stream = self.stream.bind().map_err(ForwardError::Cuda)?;
@@ -2419,18 +2440,14 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     up.slot_mapping,
                     "cuMemcpyHtoDAsync(slot mapping)",
                 ),
-                (
-                    up.tape.sequence,
-                    &up.sequence[..],
-                    "cuMemcpyHtoDAsync(sequence)",
-                ),
+                (up.tape.sequence, up.sequence, "cuMemcpyHtoDAsync(sequence)"),
             ] {
                 debug_assert_eq!(std::mem::size_of_val(data) as u64, span.bytes);
                 // SAFETY: each region lies inside the tape's arena (`new` validated it), which is
-                // at most `arena_bytes`; `data` holds exactly its bytes (`max_blocks_per_seq`,
-                // `bucket_m` and 2 u32, which `validate` checked), and it is the worker's own
-                // buffer or `kv_upload`'s, which no forward touches until the caller's stream
-                // wait has returned.
+                // at most `arena_bytes`; `data` holds exactly its bytes (the batch wrote each
+                // region's `SequenceRegion` u32 and `bucket_m` slots, the sizes `validate`
+                // checked), and it is the worker's own buffer, which no forward touches until the
+                // caller's stream wait has returned.
                 check(
                     unsafe {
                         stream.to_device(
@@ -2447,9 +2464,9 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
         if let Some((span, data)) = gdn_upload {
             debug_assert_eq!(std::mem::size_of_val(data) as u64, span.bytes);
             // SAFETY: the GDN sequence region lies inside the tape's arena (`new` validated it),
-            // which is at most `arena_bytes`; `data` is its 16 bytes (`validate` checked the
-            // region's size), the worker's own buffer, which no forward touches until the
-            // caller's stream wait has returned.
+            // which is at most `arena_bytes`; `data` is its bytes (the batch wrote the region's
+            // `SequenceRegion` u32, the size `validate` checked), the worker's own buffer, which
+            // no forward touches until the caller's stream wait has returned.
             check(
                 unsafe {
                     stream.to_device(
@@ -3266,7 +3283,7 @@ struct Uploads<'h> {
     /// The global rotary table's rows, then the local one's.
     tables: [Option<(ArenaSpan, &'h [u16])>; 2],
     kv: Option<KvUpload<'h>>,
-    gdn: Option<(ArenaSpan, &'h [u32; 4])>,
+    gdn: Option<(ArenaSpan, &'h [u32])>,
 }
 
 /// A rotary table's `(rot_dim, freq_dim, theta)` and its rows for positions `0, 1, …`, built once.
@@ -3294,5 +3311,5 @@ struct KvUpload<'h> {
     tape: KvTape,
     block_table: &'h [u32],
     slot_mapping: &'h [u32],
-    sequence: [u32; 2],
+    sequence: &'h [u32],
 }

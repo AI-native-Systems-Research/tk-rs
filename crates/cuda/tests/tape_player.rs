@@ -1748,7 +1748,7 @@ fn a_bad_sequence_is_refused_before_any_copy() {
     let with_table = with_table.expect("no KV cache, no block table read");
     let unread = with_table.layout().slots().is_none()
         && (with_table.layout())
-            .blocks(with_table.region_sequence())
+            .blocks(&with_table.layout().sequences()[0])
             .is_empty();
     let mut y = vec![0u16; 256 * AG_H];
     let played = gate_worker.forward(&with_table, &mut y);
@@ -2583,7 +2583,7 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
     let mlp_x = mlp_input(256);
     let unread = one_sequence(&mlp_worker, 1, &mlp_x, (0, 256), (&[], GDN_SLOTS));
     let unread = unread.expect("no GDN layers, no slot read");
-    let no_start = unread.region_sequence().gdn.is_none();
+    let no_start = unread.layout().sequences()[0].gdn.is_none();
     let played = mlp_worker.forward(&unread, &mut vec![0u16; 256 * MLP_H]);
     eprintln!(
         "the MLP tape with a GDN slot: {played:?} no_start={no_start} {}",
