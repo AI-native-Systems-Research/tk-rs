@@ -65,7 +65,7 @@ use scratchy_target_cuda_facts::executor::{
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
     ACT_QUANT, B8, B8_BF16, B8_BF16_WIDE, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS,
-    GemvElem, GemvTcShape, NARROW_ROWS, SMEM_ALIGN, named_barrier,
+    GemvElem, GemvRows, GemvTcShape, NARROW_ROWS, SMEM_ALIGN, named_barrier,
 };
 use scratchy_target_cuda_tiles::convert::{e4m3x2_from_f32x2, e4m3x4_from_f32x4};
 use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, Fp8e4m3};
@@ -91,10 +91,6 @@ trait Elem: Dtype {
     const ELEM: GemvElem;
     /// Whether the epilogue applies the weight's and the activation's f32 scales.
     const SCALED: bool = Self::ELEM.scaled();
-    /// Whether a member's `n` may end inside a tile, so its stores are masked to its rows: the
-    /// bf16 GEMV takes any `n`, the fp8 templates only multiples of a tile's rows
-    /// (`step::gemv_tc_takes`), whose every row is stored.
-    const ANY_N: bool;
 
     /// `warpgroup::mma_ABt(d, a, b)` over one `C`-wide K step of this element.
     unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
@@ -106,7 +102,6 @@ trait Elem: Dtype {
 
 impl Elem for Fp8e4m3 {
     const ELEM: GemvElem = GemvElem::E4m3;
-    const ANY_N: bool = false;
     #[inline(always)]
     unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
         d: &mut RtFl<1, ACC>,
@@ -119,7 +114,6 @@ impl Elem for Fp8e4m3 {
 
 impl Elem for Bf16 {
     const ELEM: GemvElem = GemvElem::Bf16;
-    const ANY_N: bool = true;
     #[inline(always)]
     unsafe fn mma_abt<const N: u32, const C: u32, const ACC: usize>(
         d: &mut RtFl<1, ACC>,
@@ -595,9 +589,10 @@ fn gelu_tanh_mul(g: f32, u: f32) -> f32 {
 /// A ring template's consumer for the same tiles: the lane's consumer warpgroup. The K loop is
 /// B8's; then each value the thread holds (`rt_fl<16, N>`'s row `g + 8·(k % 2)`, column
 /// `16·j + 8·(k / 2) + 2·(lane % 4) + e`) is one output: weight row by activation row, the
-/// activation rows past `m` unstored, and with [`Elem::ANY_N`] the weight rows past the member's
-/// `n`. `NARROW` (`template::narrow_epilogue`) holds only the values of the first [`NARROW_ROWS`]
-/// activation rows past the K loop, the others dropped at compile time. An unscaled element's
+/// activation rows past `m` unstored, and in a masked template (`template::GemvRows`, every
+/// GEMV's) the weight rows past the member's `n`, their scales unloaded. `NARROW`
+/// (`template::narrow_epilogue`) holds only the values of the first [`NARROW_ROWS`] activation
+/// rows past the K loop, the others dropped at compile time. An unscaled element's
 /// values are the sums themselves. The near-miss skips its ring release for a tile whose first
 /// weight scale is 0 (an unscaled weight's: whose first row's first element is `+0`).
 #[inline(always)]
@@ -656,14 +651,26 @@ unsafe fn ring_consume<
         let held = |j: u32, k: u32| !NARROW || 16 * j + 8 * (k / 2) < NARROW_ROWS;
         let mut w_s = [0f32; 2];
         let mut a_s = [[[0f32; 2]; 2]; ACC];
+        // Whether weight row `wrow(k)` is one of the member's `n` (`template::GemvRows`): a
+        // constant true for a template whose every tile's rows are (the pair's).
+        let masked = GemvRows::of_ring(PAIR).masked();
+        let in_n = |n: u32, k: u32| !masked || wrow(k) < n;
         if T::SCALED {
             let s = if PAIR && w >= 2 {
                 unsafe { (*args).w_scale[1] as *const f32 }
             } else {
                 s0
             };
+            // A row past `n` has no scale: its value is never stored.
+            let n = if masked {
+                unsafe { member(&raw const (*args).n, m) }
+            } else {
+                0
+            };
             unroll!(2, |k| {
-                w_s[k as usize] = unsafe { *s.add(wrow(k) as usize) };
+                if in_n(n, k) {
+                    w_s[k as usize] = unsafe { *s.add(wrow(k) as usize) };
+                }
             });
             unroll!(ACC, |j| {
                 unroll!(2, |kk| {
@@ -679,9 +686,6 @@ unsafe fn ring_consume<
                 });
             });
         }
-        // Whether weight row `wrow(k)` is one of the member's `n`: a constant true for a template
-        // whose every tile's rows are.
-        let in_n = |n: u32, k: u32| !T::ANY_N || wrow(k) < n;
         let mut r = [[[0f32; 2]; 4]; ACC];
         if !PAIR && unsafe { (*args).add } != 0 {
             let (residual, n) = unsafe {

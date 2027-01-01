@@ -174,6 +174,42 @@ const _: () = assert!(
     "the wide box's stages are B8's, each inside B8's weight box of its stage"
 );
 
+/// How a tensor-core GEMV form's tiles cover a member's `n` output rows, either element: the one
+/// rule the lowering picks the tensor cores by (`step::gemv_tc_takes`, `step::gemv_bf16_takes`) and
+/// the executor masks a tile's rows by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemvRows {
+    /// Any non-zero `n`: a last tile's weight rows past `n` are TMA's zero fill, their scales
+    /// never loaded and their outputs never stored. The GEMV and the GEMV group (#83 3.3, 3.4).
+    Masked,
+    /// `n` a non-zero multiple of [`B8`]'s rows, so every row of every tile is the member's: the
+    /// gate/up pair (a tile the gate's and the up's same [`GATE_UP_ROWS`] rows) and the expert
+    /// forms (the legacy B8 launch's, `gemv_fp8_tc.cu`'s `N_MULTIPLE`).
+    Whole,
+}
+
+impl GemvRows {
+    /// The rows a ring template's tiles take: a gate/up pair's whole, a GEMV's masked.
+    pub const fn of_ring(pair: bool) -> Self {
+        if pair { Self::Whole } else { Self::Masked }
+    }
+
+    /// Whether a tile's rows past the member's `n` are masked (a constant of the template).
+    pub const fn masked(self) -> bool {
+        matches!(self, Self::Masked)
+    }
+
+    /// Whether a member of `n` rows is one this form takes (at most `i32::MAX`, as a map's rows).
+    pub const fn takes(self, n: u32) -> bool {
+        n != 0
+            && n <= i32::MAX as u32
+            && match self {
+                Self::Masked => true,
+                Self::Whole => n.is_multiple_of(B8.rows),
+            }
+    }
+}
+
 /// The gate/up pair's output columns a tile: its weight tile's first half the gate's rows (its
 /// consumer warps 0 and 1), its second half the same rows of the up (warps 2 and 3).
 pub const GATE_UP_ROWS: u32 = B8.rows / 2;
@@ -410,6 +446,24 @@ mod tests {
         assert_eq!(B8.tiles(65), 2);
         assert_eq!(B8.k_steps(5120), 20);
         assert_eq!(B8.k_steps(2112), 9);
+    }
+
+    #[test]
+    fn a_gemvs_tiles_are_masked_and_a_pairs_whole() {
+        assert_eq!(GemvRows::of_ring(false), GemvRows::Masked);
+        assert_eq!(GemvRows::of_ring(true), GemvRows::Whole);
+        // Masked: any non-zero `n`, the 27B's GDN a + b's 48 among them.
+        for n in [1, 40, 48, 64, 100, 5120] {
+            assert!(GemvRows::Masked.takes(n), "{n}");
+        }
+        // Whole: a tile's every row, so only multiples of B8's 64 (the near-misses 48 and 100).
+        assert_eq!(
+            [64, 128, 17_408, 48, 100].map(|n| GemvRows::Whole.takes(n)),
+            [true, true, true, false, false]
+        );
+        for rows in [GemvRows::Masked, GemvRows::Whole] {
+            assert!(!rows.takes(0) && !rows.takes(1 << 31), "{rows:?}");
+        }
     }
 
     #[test]

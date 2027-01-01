@@ -266,7 +266,8 @@ kernel_consts! {
     NORM_ROW_FORM_NORM: u32 = 0;
     NORM_ROW_FORM_ADD_NORM: u32 = 1;
     NORM_ROW_FORM_NORM_ADD: u32 = 2;
-    /// B8's row tile (`template::B8`'s `rows`): every `n` and `k` a multiple of it.
+    /// B8's row tile (`template::B8`'s `rows`): every `k` a multiple of it, and every `n` of the
+    /// legacy launch and of a form whose tiles are whole (`template::GemvRows::Whole`).
     GEMV_TC_N_MULTIPLE: u32 = ::scratchy_target_cuda_facts::template::B8.rows;
     /// B8's grid's pairs axis: CUDA's grid-z limit.
     GEMV_TC_MAX_PAIRS: u32 = 65535;

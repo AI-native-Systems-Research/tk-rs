@@ -7,8 +7,9 @@
 //! 16 attention q/k/v), 48 fp8 narrow groups (GDN a + b, 48 + 48 columns), 128 fp8 GEMMs (48 GDN
 //! out, 16 attention o, 64 MLP downs) and 64 fp8 MLP gate/up pairs, each after its own quant write
 //! but the 48 GDN a/b groups, which read their qkvz group's (256). The decode tape has the same
-//! projections as fp8 GEMVs, and the decode tape's fp8 GEMVs the shape rule takes run on the tensor
-//! cores, each after a one-row quant write (or reading one a step before it wrote).
+//! projections as fp8 GEMVs, every one on the tensor cores (the GDN a + b group's 48 + 48 rows in
+//! masked tiles, #83 3.4), each after a one-row quant write or reading one a step before it wrote
+//! (the a + b group its qkvz group's).
 //!
 //! The 27B builds as `qwen3.8-27b-text-only`, as the 9b does (`cuda_tapes_9b.rs`).
 
@@ -27,7 +28,7 @@ const ARCH: &str = "qwen3-5";
 /// The decode tape's greedy argmax width (W7): the model's vocab, its whole logits row.
 const GREEDY_WIDTH: u32 = 248_320;
 
-const DECODE_STEPS: [(&str, usize); 15] = [
+const DECODE_STEPS: [(&str, usize); 14] = [
     ("AttnDecode", 16),
     ("Embed", 1),
     ("GateApply", 16),
@@ -35,8 +36,7 @@ const DECODE_STEPS: [(&str, usize); 15] = [
     ("GateUpTcFp8", 64),
     ("GdnDecode", 48),
     ("Gemv", 1),
-    ("GemvGroupFp8", 48),
-    ("GemvGroupTcFp8", 64),
+    ("GemvGroupTcFp8", 112),
     ("GemvQuantTcFp8", 64),
     ("GemvTcFp8", 64),
     ("QuantRowsFp8", 64),
@@ -44,9 +44,10 @@ const DECODE_STEPS: [(&str, usize); 15] = [
     ("RmsNormQuantFp8", 128),
     ("RopeAppend", 16),
 ];
-/// The decode tape's quant writes and their readers (FP8 S8 T2).
+/// The decode tape's quant writes and their readers (FP8 S8 T2): the 48 GDN a/b groups read their
+/// qkvz group's norm's write (#83 3.4).
 const DECODE_QUANTS: usize = 64;
-const DECODE_QUANT_READERS: usize = 192;
+const DECODE_QUANT_READERS: usize = 240;
 const PREFILL_STEPS: [(&str, usize); 16] = [
     ("AddRmsNorm", 128),
     ("AttnPrefill", 16),

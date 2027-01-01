@@ -52,11 +52,10 @@ use crate::step::{
     ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16, ExpertGemvBf16,
     ExpertGemvSplitBf16, ExpertProjection, ExpertSortBf16, GateApplyBf16, GateScaleBf16,
     GateSplitBf16, GateUpKernel, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16, GdnScan,
-    GemmBf16, GemvBf16, GemvGroupBf16, GemvSplit, GroupMember, LayerScaleBf16, MOE_ROUTE_EXPERTS,
-    MatmulKernel, MoeRouteBf16, MoeWeight, NormAddBf16, NormKernel, PairRows, QuantRowsFp8,
-    RmsNormBf16, RmsNormUnitBf16, RopeAppendBf16, RopeBf16, RouteProgram, RouterLogitsBf16,
-    ScaleBf16, SiluMulBf16, SoftCapBf16, attn_decode_split_scratch_bytes, fp8_moe_layout,
-    fp8_weight,
+    GemmBf16, GemvSplit, LayerScaleBf16, MOE_ROUTE_EXPERTS, MatmulKernel, MoeRouteBf16, MoeWeight,
+    NormAddBf16, NormKernel, PairRows, QuantRowsFp8, RmsNormBf16, RmsNormUnitBf16, RopeAppendBf16,
+    RopeBf16, RouteProgram, RouterLogitsBf16, ScaleBf16, SiluMulBf16, SoftCapBf16,
+    attn_decode_split_scratch_bytes, fp8_moe_layout, fp8_weight,
 };
 use crate::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, CudaTape, GdnTape, GreedyArgmax,
@@ -1427,65 +1426,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             }
             let launched = 'launch: {
                 match *s {
-                    CudaStep::GemvFp8(GemvBf16 {
-                        gemm:
-                            GemmBf16 {
-                                a,
-                                b,
-                                c,
-                                n,
-                                k,
-                                residual,
-                                ..
-                            },
-                        split,
-                    }) => {
-                        let b = Self::fp8_weight(weights, b, n, k);
-                        // SAFETY: as the `Gemv` arm's, for `a` (`k` bf16, which the kernel quantizes
-                        // in its prologue), the fp8 weight (`n*k` bytes then `n` f32,
-                        // `step::fp8_weight`) and `c` (`n`).
-                        unsafe {
-                            // FP8 S8 W4a: the residual epilogue (the one-row bucket's o / out / down);
-                            // with none, the same kernel and bits.
-                            kernels::gemv_fp8_residual(
-                                (slot(a).cast_const(), b, slot(c)),
-                                partials,
-                                (n, k, split.splits),
-                                residual.map_or(std::ptr::null(), |r| slot(r).cast_const()),
-                                stream.0,
-                            )
-                        }
-                    }
-                    CudaStep::GemvGroupFp8(gw @ GemvGroupBf16 { group: g, .. }) => {
-                        let present: Vec<(usize, GroupMember)> = (g.members().iter().enumerate())
-                            .filter_map(|(i, m)| m.map(|m| (i, m)))
-                            .collect();
-                        let members: Vec<(kernels::Fp8Operand, *mut c_void, u32)> = (present
-                            .iter())
-                        .map(|(_, m)| (Self::fp8_weight(weights, m.b, m.n, g.k), slot(m.c), m.n))
-                        .collect();
-                        let splits = Self::member_splits(&gw, &present);
-                        // Member `i`'s partials follow the members' before it, as the bf16 group's.
-                        let parts: Vec<*mut c_void> = (present.iter().zip(&splits))
-                            .map(|(&(i, _), &sp)| {
-                                (gw.gemv_scratch_before(i))
-                                    .filter(|_| sp > 1 && !partials.is_null())
-                                    .map_or(std::ptr::null_mut(), |before| {
-                                        partials.cast::<u8>().wrapping_add(before as usize).cast()
-                                    })
-                            })
-                            .collect();
-                        // SAFETY: as the `GemvGroup` arm's, each member's weight an fp8 buffer.
-                        unsafe {
-                            kernels::gemv_group_fp8_abt(
-                                slot(g.a),
-                                &members,
-                                &parts,
-                                (g.k, &splits),
-                                stream.0,
-                            )
-                        }
-                    }
                     CudaStep::QuantRowsFp8(QuantRowsFp8 { x, q, rows, cols }) => {
                         let (q, scale) = Self::fp8_rows(slot, q, rows, cols);
                         // SAFETY: as above, for `x` (`rows*cols` bf16) and the quant scratch, which
@@ -1519,6 +1459,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     | CudaStep::ActQuantFp8(_)
                     | CudaStep::GemvQuantTcFp8(_) => {
                         unreachable!("`validate`: step {step} is its megakernel segment's")
+                    }
+                    // `validate` (`CudaCoreGemv`): every fp8 GEMV is a tensor-core one (#83 3.4).
+                    CudaStep::GemvFp8(_) | CudaStep::GemvGroupFp8(_) => {
+                        unreachable!("`validate`: step {step} is no CUDA-core fp8 GEMV")
                     }
                     CudaStep::ExpertGemvTcFp8(g) => Self::expert_gemv_tc(&g, slot, weights, stream),
                     CudaStep::ExpertGateUpTcFp8(t) => {
@@ -2633,13 +2577,6 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                 stream.0,
             )
         }
-    }
-
-    /// The stored K split of each of a GEMV group's present members (`present`, in member order).
-    fn member_splits(g: &GemvGroupBf16, present: &[(usize, GroupMember)]) -> Vec<u32> {
-        (present.iter())
-            .map(|&(i, _)| g.splits()[i].map_or(1, |s| s.splits))
-            .collect()
     }
 
     fn gated_delta_net(

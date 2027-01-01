@@ -27,13 +27,17 @@ use scratchy_subtile::subtile_tape::{ComputeInput, ComputeInputs, Instr};
 use scratchy_subtile::tape_colouring::{ColourFacts, ColourRule, colour_tape};
 use scratchy_subtile::tape_folding::FusedShape;
 use scratchy_target_cuda::op_abi::{CUDA_COLOUR_FACTS, CudaFusion, cuda_colour_rule};
-use scratchy_target_cuda::step::{CudaStep, EmbedBf16, GemmBf16, RopeLanes};
+use scratchy_target_cuda::step::{
+    CudaStep, EmbedBf16, GateUpActBf16, GateUpKernel, GatedOp, GemmBf16, GemmGroupBf16, GemvBf16,
+    GemvGroupBf16, GemvSplit, GroupMember, RopeLanes, gemv_tc_takes,
+};
 use scratchy_target_cuda::tape::{ArenaOffset, ArenaSpan, TapeInput, WeightIx};
+use scratchy_target_cuda::template::GemvRows;
 use scratchy_target_cuda::weights::CudaWeight;
 use scratchy_target_cuda_compiler::canonical::AttnShapeRule;
 use scratchy_target_cuda_compiler::canonical::{
     ArenaRefusal, CanonicalAt, CanonicalRefusal, CudaPlan, EmbedShapeRule, GateShapeRule,
-    GemmShapeRule, LoweringFacts, OperandRefusal, RopeShapeRule, SharedExpertOwner,
+    GemmShapeRule, LoweringFacts, OperandRefusal, RopeShapeRule, SharedExpertOwner, gemv_tc,
     lower_canonical, lower_plan, plan_canonical,
 };
 use scratchy_target_cuda_compiler::emit::{ModelRefusal, lower_model, static_tape};
@@ -1435,4 +1439,95 @@ fn a_bundle_tensor_with_no_name_is_refused() {
     let e = lower_model(&bundle_gain_model(false)).expect_err("refused");
     assert!(e.to_string().contains("RouterScale"), "{e}");
     assert!(matches!(e, ModelRefusal::NoPrefix { ix: 1, .. }), "{e:?}");
+}
+
+// ── The decode fp8 GEMVs on the tensor cores (`gemv_tc`) ─────────────────────────────────────
+
+/// A one-row fp8 GEMV group of members `ns` over `k`, as the lowering emits it (CUDA-core, at
+/// each member's split).
+fn fp8_group(m: u32, k: u32, ns: &[u32]) -> CudaStep {
+    let member = |i: usize| GroupMember {
+        b: WeightIx(1 + i as u32),
+        c: ArenaOffset(4096 * (1 + i as u64)),
+        n: ns[i],
+    };
+    CudaStep::GemvGroupFp8(GemvGroupBf16::of(GemmGroupBf16 {
+        a: ArenaOffset(0),
+        m,
+        k,
+        first: member(0),
+        second: member(1),
+        third: (ns.len() > 2).then(|| member(2)),
+    }))
+}
+
+/// One fp8 projection of `n` × `k` at `m` rows.
+fn fp8_proj(m: u32, n: u32, k: u32) -> GemmBf16 {
+    GemmBf16 {
+        a: ArenaOffset(0),
+        b: WeightIx(1),
+        c: ArenaOffset(4096),
+        m,
+        n,
+        k,
+        residual: None,
+    }
+}
+
+/// The GEMV and the GEMV group go to the tensor cores at any non-zero `n` (their tiles masked,
+/// `GemvRows::Masked`): the match is the 27B's GDN a + b, {48, 48} × 5120, and a tails group
+/// {40, 100}; the near-misses stay on the CUDA cores: an `n` of 0, a `k` off B8's 64 (5,000), two
+/// rows. A gate/up pair keeps its whole-tile rule (`GemvRows::Whole`): 48 columns stay on the
+/// CUDA-core gate/up, 64 go to the tensor cores.
+#[test]
+fn a_decode_fp8_gemv_takes_the_tensor_cores_at_any_n_and_a_pair_at_whole_tiles() {
+    let tc = |s: CudaStep| match gemv_tc(s) {
+        CudaStep::GemvGroupTcFp8(g) => {
+            let CudaStep::GemvGroupFp8(w) = s else {
+                unreachable!("a group")
+            };
+            assert_eq!(g, w.group, "the group's operands, unsplit");
+            true
+        }
+        CudaStep::GemvTcFp8(g) => {
+            let CudaStep::GemvFp8(w) = s else {
+                unreachable!("a GEMV")
+            };
+            assert_eq!(g, w.gemm, "the GEMV's operands, unsplit");
+            true
+        }
+        CudaStep::GateUpTcFp8(_) => true,
+        t => {
+            assert_eq!(t, s, "a step the tensor cores do not take is as it was");
+            false
+        }
+    };
+    assert!(tc(fp8_group(1, 5120, &[48, 48])), "the GDN a + b");
+    assert!(tc(fp8_group(1, 512, &[40, 100])), "a tails group");
+    assert!(tc(fp8_group(1, 5120, &[10_240, 6144])), "the GDN qkvz");
+    assert!(tc(CudaStep::GemvFp8(GemvBf16::of(fp8_proj(1, 40, 5120)))));
+    assert!(!tc(fp8_group(1, 5120, &[0, 48])), "an n of 0");
+    assert!(!tc(fp8_group(1, 5000, &[48, 48])), "a k off B8's 64");
+    assert!(!tc(fp8_group(2, 5120, &[48, 48])), "two rows");
+    assert!(!tc(CudaStep::GemvFp8(GemvBf16::of(fp8_proj(1, 0, 5120)))));
+    let pair = |n: u32| {
+        CudaStep::GateUpAct(GateUpActBf16 {
+            gate: fp8_proj(1, n, 5120),
+            up: GemmBf16 {
+                b: WeightIx(2),
+                ..fp8_proj(1, n, 5120)
+            },
+            out: ArenaOffset(8192),
+            kernel: GateUpKernel::GemvFp8(GemvSplit::of(n, 5120, 1)),
+            act: GatedOp::Silu,
+        })
+    };
+    assert!(tc(pair(64)), "a pair of whole tiles");
+    assert!(!tc(pair(48)), "a pair off its whole tiles");
+    // The rule itself, by form: the same shapes, masked and whole.
+    assert!(gemv_tc_takes(GemvRows::Masked, [48, 48, 0], 5120, 1));
+    assert!(!gemv_tc_takes(GemvRows::Whole, [48, 48, 0], 5120, 1));
+    assert!(gemv_tc_takes(GemvRows::Whole, [64, 64, 0], 5120, 1));
+    assert!(!gemv_tc_takes(GemvRows::Masked, [0, 0, 0], 5120, 1));
+    assert!(!gemv_tc_takes(GemvRows::Masked, [48, 48, 0], 5120, 0));
 }

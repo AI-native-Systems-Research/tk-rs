@@ -19,12 +19,13 @@ use crate::step::{
     AddRmsNormQuantFp8, AttnDecodeBf16, AttnPrefillBf16, CUDA_KV_BLOCK_SIZE, CudaStep, EmbedBf16,
     ExpertCombineBf16, ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection,
     ExpertSortBf16, GDN_CONV_KERNEL_RANGE, GDN_HEAD_K, GDN_HEAD_V_MAX, GDN_HEAD_V_MULTIPLE,
-    GDN_SEQUENCE_BYTES, GEMV_BF16_MULTIPLE, GatedDeltaNetBf16, GatherLastRowBf16, GdnPrefillBf16,
-    GemmBf16, GemvBf16, MoeRouteBf16, MoeWeight, QuantChainError, RmsNormBf16, RmsNormQuantFp8,
-    RopeAppendBf16, RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch,
-    gemv_bf16_takes, quant_chain, sort_index_regions,
+    GDN_SEQUENCE_BYTES, GEMV_BF16_MULTIPLE, GEMV_TC_N_MULTIPLE, GatedDeltaNetBf16,
+    GatherLastRowBf16, GdnPrefillBf16, GemmBf16, GemvBf16, MoeRouteBf16, MoeWeight,
+    QuantChainError, RmsNormBf16, RmsNormQuantFp8, RopeAppendBf16, RopeBf16, RouterLogitsBf16,
+    SiluMulBf16, gdn_conv_dim, gdn_scratch, gemv_bf16_takes, gemv_tc_takes, quant_chain,
+    sort_index_regions,
 };
-use crate::template::B8_WIDE;
+use crate::template::{B8_WIDE, GemvRows};
 
 /// Bytes per activation element: CUDA's activations are bf16.
 pub const CUDA_ACT_BYTES: u64 = 2;
@@ -788,9 +789,14 @@ pub enum TapeError {
     /// The `step`-th step is a one-row kernel's (a GEMV or the decode attention) and its rows are
     /// `rows`, not 1, or the tape's bucket is not one row.
     OneRowStep { step: usize, rows: u32 },
-    /// The `step`-th step is a bf16 GEMV (or a member of a group of them) of an `n` × `k` weight
-    /// its template does not take (`step::gemv_bf16_takes`): its maps would not encode at load.
+    /// The `step`-th step is a bf16 or a tensor-core fp8 GEMV (or a member of a group of them) of
+    /// an `n` × `k` weight its template does not take (`step::gemv_bf16_takes`,
+    /// `step::gemv_tc_takes` at `GemvRows::Masked`): its maps would not encode at load.
     GemvShape { step: usize, n: u32, k: u32 },
+    /// The `step`-th step is a CUDA-core fp8 GEMV or GEMV group, which no tape plays: the
+    /// lowering puts every one the tensor cores take on them (`step::gemv_tc_takes`, any `n`,
+    /// #83 3.4), and the CUDA-core launcher takes no shape they do not.
+    CudaCoreGemv { step: usize },
     /// The GEMV scratch is missing, present with no split step, of other bytes than the largest
     /// split step writes (`want`), misaligned, past the arena, or over a region.
     GemvScratch {
@@ -1143,8 +1149,14 @@ impl std::fmt::Display for TapeError {
             ),
             Self::GemvShape { step, n, k } => write!(
                 f,
-                "step {step} is a bf16 GEMV of n={n} k={k}: its template takes a non-zero n and \
-                 a non-zero k that is a multiple of {GEMV_BF16_MULTIPLE}"
+                "step {step} is a GEMV of n={n} k={k}: its template takes a non-zero n and a \
+                 non-zero k that is a multiple of {GEMV_BF16_MULTIPLE} (bf16) or \
+                 {GEMV_TC_N_MULTIPLE} (fp8)"
+            ),
+            Self::CudaCoreGemv { step } => write!(
+                f,
+                "step {step} is a CUDA-core fp8 GEMV: every fp8 GEMV a tape plays is on the \
+                 tensor cores"
             ),
             Self::RotaryMismatch { step, table, tape } => match tape {
                 Some(t) => write!(
@@ -1391,6 +1403,9 @@ impl CudaTape {
         let gemv = self.gemv_region(total, &regions, moe)?;
         let quant = self.quant_region(total, &regions, [moe, gemv])?;
         for (step, whole) in self.steps.iter().enumerate() {
+            if matches!(whole, CudaStep::GemvFp8(_) | CudaStep::GemvGroupFp8(_)) {
+                return Err(TapeError::CudaCoreGemv { step });
+            }
             self.check_group(step, whole)?;
             for s in whole.parts().iter().flatten() {
                 self.check_step(step, s, (total, &regions), (scratch, moe, gemv))?;
@@ -1972,6 +1987,12 @@ impl CudaTape {
                 true => self.one_row(step, s),
                 false => Err(TapeError::GemvShape { step, n, k }),
             },
+            // A group's members are checked as this step each ([`CudaStep::parts`]).
+            CudaStep::GemvTcFp8(GemmBf16 { n, k, .. })
+                if !gemv_tc_takes(GemvRows::Masked, [n, 0, 0], k, 1) =>
+            {
+                Err(TapeError::GemvShape { step, n, k })
+            }
             CudaStep::GemvFp8(_)
             | CudaStep::GemvTcFp8(_)
             | CudaStep::GemvQuantTcFp8(_)
@@ -4396,6 +4417,7 @@ mod tests {
                 n: 8,
                 k: 4,
             },
+            TapeError::CudaCoreGemv { step: 1 },
         ];
         for e in &all {
             match e {
@@ -4429,6 +4451,7 @@ mod tests {
                 | TapeError::KvClasses
                 | TapeError::OneRowStep { .. }
                 | TapeError::GemvShape { .. }
+                | TapeError::CudaCoreGemv { .. }
                 | TapeError::RotaryMismatch { .. }
                 | TapeError::WriteOverRegion { .. }
                 | TapeError::GdnRegionOutside { .. }
@@ -4714,6 +4737,79 @@ mod tests {
             })
         );
         assert_eq!(t(8).validate(), Ok(()));
+    }
+
+    /// A tensor-core fp8 GEMV of any non-zero `n` (the 27B's GDN a + b member, 48) passes its
+    /// shape rule (`step::gemv_tc_takes` at `GemvRows::Masked`); one whose `k` is off B8's 64 (100)
+    /// or whose `n` is 0 is refused by `validate` as `GemvShape`, before any map is encoded.
+    #[test]
+    fn a_tensor_core_gemv_off_its_shape_is_refused_by_validate() {
+        use crate::program::{MegaStep, Template};
+        use crate::step::QuantRowsFp8;
+        use crate::template::B8;
+        // The row at colour 0, quantized into the scratch at 16,384 (step 0), which the GEMV
+        // reads (step 1, its megakernel segment's) into colour 1.
+        let t = |n: u32, k: u32| {
+            let q = ArenaOffset(16_384);
+            let steps = [
+                CudaStep::QuantRowsFp8(QuantRowsFp8 {
+                    x: ArenaOffset(0),
+                    q,
+                    rows: 1,
+                    cols: k,
+                }),
+                CudaStep::GemvTcFp8(GemmBf16 {
+                    a: q,
+                    b: WeightIx(0),
+                    c: ArenaOffset(8192),
+                    m: 1,
+                    n,
+                    k,
+                    residual: None,
+                }),
+            ];
+            CudaTape {
+                bucket_m: 1,
+                arena: ArenaLayout {
+                    colour_bytes: &[8192, 8192],
+                    colour_offsets: &[0, 8192],
+                    total_bytes: 20_480,
+                },
+                input: TapeInput::Hidden(span(0, 2 * u64::from(k))),
+                result: span(8192, 2 * u64::from(n.max(1))),
+                weight_bytes: &[1 << 20],
+                steps: Box::leak(Box::new(steps)),
+                rotary: None,
+                kv: None,
+                gdn: None,
+                moe: None,
+                rotary_local: None,
+                gemv_scratch: None,
+                greedy: None,
+                mega: Box::leak(Box::new([MegaSegment {
+                    steps: Box::leak(Box::new([MegaStep {
+                        step: 1,
+                        template: Template::GemvTcNarrow,
+                        tiles: B8.tiles(n),
+                        stages: B8.k_steps(k),
+                        level: 0,
+                        arrives: None,
+                        waits: &[],
+                    }])),
+                    counters: &[],
+                    streams: &[],
+                    lanes: &[],
+                }])),
+            }
+        };
+        for (n, k) in [(48, 100), (0, 512)] {
+            assert_eq!(
+                t(n, k).validate(),
+                Err(TapeError::GemvShape { step: 1, n, k }),
+                "n={n} k={k}"
+            );
+        }
+        assert_eq!(t(48, 512).validate(), Ok(()), "n = 48");
     }
 
     /// A one-row GEMV tape validates, its GEMV in its megakernel segment; one off a segment, of

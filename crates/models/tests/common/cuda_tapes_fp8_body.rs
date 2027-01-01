@@ -19,7 +19,7 @@ use scratchy_subtile::handoff::TargetModelInput;
 use scratchy_target_cuda::step::{
     CudaStep, ExpertGateUpActBf16, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
     ExpertGemvBf16, ExpertGemvSplitBf16, GateUpActBf16, GateUpKernel, GateUpTcFp8, GemvBf16,
-    GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8, gemv_tc_takes, quant_chain,
+    GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8, quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, CudaTape, TapeError, overlap,
@@ -355,9 +355,9 @@ fn the_quant_scratch_liveness_check_holds_and_bites() {
     }
 }
 
-/// The decode tape's fp8 GEMVs on the tensor cores (FP8 S8 T2): every
-/// CUDA-core fp8 GEMV left is one `gemv_tc_takes` refuses; every quant write quantizes the one
-/// token row; every tensor-core gate/up's down, the step right after it, reads its act + quantize's
+/// The decode tape's fp8 GEMVs on the tensor cores (FP8 S8 T2): no CUDA-core fp8 GEMV is left
+/// (the GEMV and the GEMV group take any `n`, #83 3.4); every quant write quantizes the one token
+/// row; every tensor-core gate/up's down, the step right after it, reads its act + quantize's
 /// write; and the quant scratch's liveness check holds.
 #[test]
 fn the_decode_tape_runs_its_fp8_gemvs_on_the_tensor_cores() {
@@ -367,11 +367,10 @@ fn the_decode_tape_runs_its_fp8_gemvs_on_the_tensor_cores() {
         match *s {
             CudaStep::QuantRowsFp8(q) => assert_eq!(q.rows, 1, "m=1 step {i}: one row"),
             CudaStep::GemvFp8(GemvBf16 { gemm: g, .. }) => {
-                assert!(!gemv_tc_takes([g.n, 0, 0], g.k, 1), "m=1 step {i}: {g:?}")
+                panic!("m=1 step {i}: a CUDA-core fp8 GEMV {g:?}")
             }
             CudaStep::GemvGroupFp8(GemvGroupBf16 { group: g, .. }) => {
-                let ns = [g.first.n, g.second.n, g.third.map_or(0, |t| t.n)];
-                assert!(!gemv_tc_takes(ns, g.k, 1), "m=1 step {i}: {ns:?}");
+                panic!("m=1 step {i}: a CUDA-core fp8 GEMV group {g:?}")
             }
             CudaStep::GateUpAct(g) => panic!("m=1 step {i}: a CUDA-core gate/up {:?}", g.kernel),
             CudaStep::ExpertGateUpAct(_) | CudaStep::ExpertGemv(_) => {

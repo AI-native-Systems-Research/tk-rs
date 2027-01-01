@@ -30,6 +30,12 @@
 //!   of reduction order (WGMMA's f32 over 16-element K chunks for the legacy kernel's per-lane
 //!   sums over 256-element chunks and a shuffle tree), held to the legacy error, not its bits;
 //!   each timed in three cache modes; and the template ABI's near-miss over a bf16 weight.
+//! - The fp8 GEMV groups at any `n` (#83 3.4): the 27B's GDN a + b ({48, 48} × 5,120, masked
+//!   tiles) and a near-miss of both tails ({40, 100} × 576), at m = 1, 8, 16, 32 and 64, off the
+//!   quantized rows the norm writes, against an f64 reference of the dequantized e4m3 inputs
+//!   beside the legacy `gemv_group_fp8_abt` (one launch a row, its prologue quantizing the same
+//!   bytes): a named change of reduction order, held to the legacy error; each timed in three
+//!   cache modes.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -41,7 +47,7 @@ pub mod common {
 
 use std::time::Instant;
 
-use common::fp8::quantize_rows;
+use common::fp8::{e4m3_value, quantize_rows};
 use common::numerics::bf16_inputs;
 use scratchy_target_cuda::kernels::{self, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
@@ -1522,4 +1528,346 @@ fn the_template_near_miss_catches_a_skipped_arrive_in_the_bf16_gemv() {
         "the same bits on a second play"
     );
     println!("EXEC_BF16 near-miss OBSERVED, executor deterministic");
+}
+
+// ── The fp8 GEMV groups at any n (#83 3.4) ─────────────────────────────────────────────────────
+
+/// One fp8 GEMV group the decode tapes play on the CUDA cores before #83 3.4: its members' rows and
+/// its `k`.
+struct Fp8Case {
+    name: &'static str,
+    ns: &'static [u32],
+    k: u32,
+}
+
+const FP8_CASES: [Fp8Case; 2] = [
+    // The 27B's GDN a + b: two 48-row members, each one tile masked to 48 of its 64 rows.
+    Fp8Case {
+        name: "27b-gdn-a/b",
+        ns: &[48, 48],
+        k: 5120,
+    },
+    // The near-miss of both tails no tape shape has: members of 40 rows (one tile) and 100 (a
+    // whole tile, then 36), over a K tail of 64 columns (576 = 2·256 + 64, half an atom zeroed).
+    Fp8Case {
+        name: "tails-40+100x576",
+        ns: &[40, 100],
+        k: 576,
+    },
+];
+
+/// The arena's slots: the bf16 input rows, their quantization, each member's output, the legacy
+/// partials.
+const FP8_X: u64 = 0;
+const FP8_Q: u64 = 1;
+const FP8_OUT: u64 = 2;
+const FP8_PARTIALS: u64 = 4;
+const FP8_SLOTS: u64 = 5;
+
+impl Fp8Case {
+    fn group(&self, m: u32, slot: u64, a: u64) -> GemmGroupBf16 {
+        let member = |i: usize| GroupMember {
+            b: WeightIx(i as u32),
+            c: ArenaOffset((FP8_OUT + i as u64) * slot),
+            n: self.ns[i],
+        };
+        GemmGroupBf16 {
+            a: ArenaOffset(a * slot),
+            m,
+            k: self.k,
+            first: member(0),
+            second: member(1),
+            third: None,
+        }
+    }
+
+    /// The step the decode tape lowers it to at `m` rows: the tensor-core group off the quantized
+    /// rows.
+    fn step(&self, m: u32, slot: u64) -> CudaStep {
+        CudaStep::GemvGroupTcFp8(self.group(m, slot, FP8_Q))
+    }
+
+    /// The CUDA-core group it was (`GemvGroupFp8`, at each member's split), off the bf16 rows.
+    fn legacy(&self, m: u32, slot: u64) -> GemvGroupBf16 {
+        GemvGroupBf16::of(self.group(m, slot, FP8_X))
+    }
+
+    /// A slot's bytes at `m` rows: the widest operand, an output's guard, 1 MiB-aligned.
+    fn slot(&self, m: u32) -> u64 {
+        let (m, k) = (u64::from(m), u64::from(self.k));
+        let n = u64::from(*self.ns.iter().max().unwrap());
+        let partials = self.legacy(1, 0).gemv_scratch_before(3).unwrap();
+        [
+            m * k * 2,
+            m * k + 4 * m + 512,
+            m * n * 2 + BF16_GUARD,
+            partials,
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+        .next_multiple_of(1 << 20)
+    }
+
+    /// Every member's fp8 weight buffer (`step::fp8_weight`).
+    fn weights(&self) -> Vec<Vec<u8>> {
+        (self.ns.iter().enumerate())
+            .map(|(i, &n)| weight(n, self.k, 0xF8 ^ ((i as u64) << 8), &[]))
+            .collect()
+    }
+
+    fn weight_bytes(&self) -> u64 {
+        (self.ns.iter())
+            .map(|&n| fp8_weight(n, self.k).unwrap().bytes)
+            .sum()
+    }
+}
+
+/// An fp8 case's arena at `m` rows, poisoned (0xA5): its bf16 input rows and their
+/// quantization (`quant_rows_fp8`'s bytes and scales, which the norm before the group writes);
+/// and those quantized bytes and scales.
+fn fp8_arena(
+    device: &CudaDevice,
+    case: &Fp8Case,
+    m: u32,
+    seed: u64,
+) -> (DeviceBuffer, Vec<u8>, Vec<f32>) {
+    let slot = case.slot(m);
+    let mut host = vec![0xA5u8; (FP8_SLOTS * slot) as usize];
+    let x = bf16_inputs((m * case.k) as usize, seed);
+    for (i, w) in x.iter().enumerate() {
+        host[(FP8_X * slot) as usize + 2 * i..][..2].copy_from_slice(&w.to_le_bytes());
+    }
+    let q = quant_rows_bytes(&x, m, case.k);
+    host[(FP8_Q * slot) as usize..][..q.len()].copy_from_slice(&q);
+    let (bytes, scales) = quantize_rows(&x, m as usize, case.k as usize);
+    let arena = DeviceBuffer::upload_bytes(device, &host).unwrap();
+    (arena, bytes, scales)
+}
+
+/// The legacy launches of `g` (the worker's `GemvGroupFp8` arm before #83 3.4, at the splits
+/// `GemvGroupBf16::of` picks, its prologue quantizing the bf16 row), one a row, on the legacy
+/// default stream, not waited for.
+fn fp8_legacy_async(arena: &DeviceBuffer, weights: &[DeviceBuffer], g: &GemvGroupBf16, slot: u64) {
+    let at = |a: ArenaOffset, bytes: u64| arena.ptr().wrapping_byte_add((a.0 + bytes) as usize);
+    let group = g.group;
+    let present: Vec<(usize, GroupMember)> = (group.members().iter().enumerate())
+        .filter_map(|(i, m)| m.map(|m| (i, m)))
+        .collect();
+    let splits: Vec<u32> = g.splits().iter().flatten().map(|s| s.splits).collect();
+    let partials = ArenaOffset(FP8_PARTIALS * slot);
+    let parts: Vec<*mut std::ffi::c_void> = (present.iter().zip(&splits))
+        .map(|(&(i, _), &sp)| match sp {
+            1 => std::ptr::null_mut(),
+            _ => at(partials, g.gemv_scratch_before(i).unwrap()),
+        })
+        .collect();
+    for row in 0..u64::from(group.m) {
+        let members: Vec<_> = (present.iter())
+            .map(|(_, mm)| {
+                let p = weights[mm.b.0 as usize].ptr();
+                let s = fp8_weight(mm.n, group.k).unwrap().scale as usize;
+                let b = (p.cast_const(), p.wrapping_byte_add(s).cast_const());
+                (b, at(mm.c, 2 * row * u64::from(mm.n)), mm.n)
+            })
+            .collect();
+        let a = at(group.a, 2 * row * u64::from(group.k)).cast_const();
+        // SAFETY: every pointer is the arena's or a weight's, each slot wider than its operand,
+        // each member's partials after the ones before it; the worker's legacy launch.
+        unsafe {
+            kernels::gemv_group_fp8_abt(
+                a,
+                &members,
+                &parts,
+                (group.k, &splits),
+                std::ptr::null_mut(),
+            )
+        }
+        .expect("the legacy fp8 GEMV group");
+    }
+}
+
+/// `(Σ q[c, :] · w[j, :]) · w_scale[j] · a_scale[c]` in f64 over the dequantized e4m3 rows `q` and
+/// weight `w` (its scales after its bytes, `step::fp8_weight`), for each weight row `j` and each of
+/// the `m` activation rows `c`: `[n, m]`.
+fn fp8_reference(
+    q: &[u8],
+    a_scale: &[f32],
+    w: &[u8],
+    (m, n, k): (usize, usize, usize),
+) -> Vec<f64> {
+    let lut: Vec<f64> = (0..=255u8).map(e4m3_value).collect();
+    let at = fp8_weight(n as u32, k as u32).unwrap().scale as usize;
+    let w_scale =
+        |j: usize| f64::from(f32::from_le_bytes(w[at + 4 * j..][..4].try_into().unwrap()));
+    let mut out = vec![0f64; n * m];
+    for j in 0..n {
+        let wr = &w[j * k..][..k];
+        for c in 0..m {
+            let dot: f64 = (q[c * k..][..k].iter().zip(wr))
+                .map(|(&a, &b)| lut[a as usize] * lut[b as usize])
+                .sum();
+            out[j * m + c] = dot * w_scale(j) * f64::from(a_scale[c]);
+        }
+    }
+    out
+}
+
+/// The correctness rule of the fp8 GEMV group on the tensor cores (a named change of reduction
+/// order, #15): both sides multiply the same e4m3 bytes (the norm's quantization and the legacy
+/// prologue's are `quant_rows_fp8`'s, bit for bit: `tests/row_ops.rs`, `tests/gemv_fp8.rs`), so the
+/// reference is f64 over the dequantized inputs and the difference is the sum's order alone:
+/// WGMMA's fp8 accumulation over 32-element K chunks for the legacy kernel's f32 sums over its
+/// K split of 256-element chunks, a shuffle tree and the splits' reduce. The executor's max abs
+/// error at most the legacy launches' plus one bf16 ulp of the outputs' magnitude, its RMS error at
+/// most 1.25× theirs; every output written, and no store past a member's `n` rows (its guard still
+/// poisoned).
+#[test]
+fn the_fp8_gemv_groups_play_within_the_legacy_gemvs_error() {
+    let device = h100();
+    let mut failed = 0;
+    for case in &FP8_CASES {
+        let hosts = case.weights();
+        let weights: Vec<DeviceBuffer> = (hosts.iter())
+            .map(|w| DeviceBuffer::upload_bytes(&device, w).unwrap())
+            .collect();
+        for m in BF16_MS {
+            let slot = case.slot(m);
+            let step = case.step(m, slot);
+            let seed = 91 + u64::from(m);
+            let (theirs, q, a_scale) = fp8_arena(&device, case, m, seed);
+            {
+                let _bound = device.bind().unwrap();
+                fp8_legacy_async(&theirs, &weights, &case.legacy(m, slot), slot);
+                sync(&device);
+            }
+            let (ours, _, _) = fp8_arena(&device, case, m, seed);
+            let seg = segment(&[step]);
+            let operands = Operands {
+                arena: ours.ptr(),
+                weights: &weights,
+            };
+            let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
+            play(&device, &dev, Entry::Executor);
+            let (ours, theirs) = (ours.download().unwrap(), theirs.download().unwrap());
+            let (mut e_ours, mut e_theirs) = (Errs::default(), Errs::default());
+            let (mm, k) = (m as usize, case.k as usize);
+            let mut ok = true;
+            for (i, &n) in case.ns.iter().enumerate() {
+                let n = n as usize;
+                let out = ((FP8_OUT + i as u64) * slot / 2) as usize;
+                let ours_out = &ours[out..][..mm * n];
+                let unwritten = ours_out.iter().filter(|&&w| w == 0xA5A5).count();
+                let guard = &ours[out + mm * n..][..(BF16_GUARD / 2) as usize];
+                let past = guard.iter().filter(|&&w| w != 0xA5A5).count();
+                ok &= unwritten == 0 && past == 0;
+                if unwritten + past > 0 {
+                    println!(
+                        "EXEC_FP8 {} m={m} member {i}: {unwritten} outputs unwritten, {past} \
+                         words past n written",
+                        case.name
+                    );
+                }
+                let want = fp8_reference(&q, &a_scale, &hosts[i], (mm, n, k));
+                for j in 0..n {
+                    for c in 0..mm {
+                        let v = want[j * mm + c];
+                        e_ours.add(ours[out + c * n + j], v);
+                        let t = theirs[out + c * n + j];
+                        assert_ne!(t, 0xA5A5, "{} m={m}: the legacy launch wrote", case.name);
+                        e_theirs.add(t, v);
+                    }
+                }
+            }
+            let ulp = bf16_ulp(e_ours.mag.max(e_theirs.mag));
+            let max_ok = e_ours.max <= e_theirs.max + ulp;
+            let rms_ok = e_ours.rms() <= 1.25 * e_theirs.rms();
+            ok &= max_ok && rms_ok;
+            println!(
+                "EXEC_FP8 {} m={m} checked {} ours max {:.4e} rms {:.4e} legacy max {:.4e} rms \
+                 {:.4e} ulp {ulp:.4e} rms_ratio {:.3}: {}",
+                case.name,
+                e_ours.count,
+                e_ours.max,
+                e_ours.rms(),
+                e_theirs.max,
+                e_theirs.rms(),
+                e_ours.rms() / e_theirs.rms(),
+                if ok { "PASS" } else { "FAIL" }
+            );
+            failed += u32::from(!ok);
+        }
+    }
+    assert_eq!(
+        failed, 0,
+        "every fp8 GEMV group within the legacy GEMV's error"
+    );
+}
+
+/// Every fp8 case at every m, timed by CUDA events in each cache mode (warm, L2 flushed, decode's;
+/// as [`every_decode_bf16_gemv_is_timed_against_its_legacy_launches`]), the executor's one launch
+/// off the quantized rows against the legacy launches (one a row, each quantizing its row in its
+/// prologue), with each one's weight read rate.
+#[test]
+fn every_decode_fp8_gemv_group_is_timed_against_its_legacy_launches() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: an out-pointer to a local; never freed (the test process exits).
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
+    for case in &FP8_CASES {
+        let weights: Vec<DeviceBuffer> = (case.weights().iter())
+            .map(|w| DeviceBuffer::upload_bytes(&device, w).unwrap())
+            .collect();
+        let gb = case.weight_bytes() as f64 / 1e9;
+        for m in BF16_MS {
+            let slot = case.slot(m);
+            let step = case.step(m, slot);
+            let legacy = case.legacy(m, slot);
+            let (arena, _, _) = fp8_arena(&device, case, m, 101);
+            let seg = segment(&[step]);
+            let operands = Operands {
+                arena: arena.ptr(),
+                weights: &weights,
+            };
+            let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
+            let bound = device.bind().unwrap();
+            let launch = |entry| unsafe {
+                device
+                    .executor()
+                    .launch(&bound, entry, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            };
+            for mode in ["warm", "flushed", "decode"] {
+                let before = || match mode {
+                    "warm" => {}
+                    "flushed" => legacy_async(&flush, &flush_step),
+                    _ => {
+                        // SAFETY: `big` is `BIG` bytes of this device, on the default stream.
+                        let r = unsafe { cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()) };
+                        assert_eq!(r, 0, "memset");
+                        launch(Entry::NearMiss);
+                    }
+                };
+                let ours = timed(before, || launch(Entry::Executor));
+                let theirs = timed(before, || fp8_legacy_async(&arena, &weights, &legacy, slot));
+                println!(
+                    "EXEC_FP8_TIME {} m={m} {mode} executor_us {ours:.2} legacy_us {theirs:.2} \
+                     ratio {:.3} executor_GBps {:.0} legacy_GBps {:.0}",
+                    case.name,
+                    ours / theirs,
+                    gb / (ours * 1e-6),
+                    gb / (theirs * 1e-6)
+                );
+            }
+        }
+    }
 }
