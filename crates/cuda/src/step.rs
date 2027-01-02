@@ -30,6 +30,7 @@ pub use crate::kernel_consts::{
     SILU_MUL_BF16_COLS, SOFT_CAP_BF16_COLS,
 };
 use crate::tape::{ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, WeightIx};
+use crate::template::GemvRows;
 
 /// One launch-emitting step of a lowered tape, its operands already resolved: one kernel launch,
 /// or two stream-ordered launches (a `RopeAppend` rotates K, then writes the cache).
@@ -219,10 +220,11 @@ pub enum CudaStep {
     GemmNarrowGroupFp8(GemmGroupBf16),
     /// [`Self::GemvGroup`] over fp8 weights, as [`Self::GemvFp8`] each.
     GemvGroupFp8(GemvGroupBf16),
-    /// [`Self::GemvFp8`] on the tensor cores (FP8 S8 T2, `kernels/gemv_fp8_tc.cu`'s B8), the
-    /// shapes [`gemv_tc_takes`] takes: `a` is the quant scratch, the one e4m3 row the step before
-    /// wrote and its scale after it, as [`Self::GemmFp8`]'s; `c = bf16((a·Bᵀ) · w_scale · a_scale)`
-    /// (with the residual's `with_residual` when it has one), WGMMA's fp8 accumulation.
+    /// [`Self::GemvFp8`] on the tensor cores (FP8 S8 T2), a megakernel step
+    /// (`program::Template::GemvTc`), the shapes [`gemv_tc_takes`] takes at [`GemvRows::Masked`]
+    /// (any `n`): `a` is the quant scratch, the one e4m3 row the step before wrote and its scale
+    /// after it, as [`Self::GemmFp8`]'s; `c = bf16((a·Bᵀ) · w_scale · a_scale)` (with the
+    /// residual's `with_residual` when it has one), WGMMA's fp8 accumulation.
     GemvTcFp8(GemmBf16),
     /// [`Self::GemvGroupFp8`] on the tensor cores, each member as [`Self::GemvTcFp8`].
     GemvGroupTcFp8(GemmGroupBf16),
@@ -371,15 +373,15 @@ pub const fn gemv_tc_f32_bytes(rows: u32, n: u32) -> Option<u64> {
 }
 
 /// Whether the bf16 GEMV ([`CudaStep::Gemv`], a member of [`CudaStep::GemvGroup`]) takes an
-/// `n` × `k` weight: `n` non-zero (any: its stores are masked to `n`), `k` a non-zero multiple of
-/// [`GEMV_BF16_MULTIPLE`] (every row stride of its weight and activation maps a multiple of 16
-/// bytes, as a TMA map needs), both at most `i32::MAX`. `validate` holds every such step to it, so
-/// a map the runtime encodes at load is one the driver takes.
+/// `n` × `k` weight: `n` any its masked tiles take ([`GemvRows::Masked`]: non-zero, its stores
+/// masked to `n`), `k` a non-zero multiple of [`GEMV_BF16_MULTIPLE`] (every row stride of its
+/// weight and activation maps a multiple of 16 bytes, as a TMA map needs), at most `i32::MAX`.
+/// `validate` holds every such step to it, so a map the runtime encodes at load is one the driver
+/// takes.
 pub const fn gemv_bf16_takes(n: u32, k: u32) -> bool {
-    n != 0
+    GemvRows::Masked.takes(n)
         && k != 0
         && k.is_multiple_of(GEMV_BF16_MULTIPLE)
-        && n <= i32::MAX as u32
         && k <= i32::MAX as u32
 }
 
@@ -389,28 +391,33 @@ pub const fn gemv_bf16_takes(n: u32, k: u32) -> bool {
 pub const GEMV_TC_MIN_BYTES: u64 = 1;
 
 /// Whether a decode fp8 GEMV of members `ns` (0 for an absent one) over `k`, at `pairs` pairs,
-/// runs on the tensor cores (FP8 S8): every member's `n` and `k` a non-zero
-/// multiple of [`GEMV_TC_N_MULTIPLE`], at most [`GEMV_TC_MAX_PAIRS`] pairs, and its weight bytes
-/// per launch (`pairs · Σ n · k`) at least [`GEMV_TC_MIN_BYTES`]. A function of the shape alone,
-/// beside [`gemv_splits`]: the lowering picks the kernel with it at expansion.
-pub const fn gemv_tc_takes(ns: [u32; 3], k: u32, pairs: u32) -> bool {
+/// runs on the tensor cores (FP8 S8) in a form whose tiles cover a member's rows as `rows` says
+/// ([`GemvRows`]: [`GemvRows::Masked`] for the GEMV and the GEMV group, [`GemvRows::Whole`] for the
+/// gate/up pair and the expert forms): a first member, every present member's `n` one `rows`
+/// takes, `k` a non-zero multiple of [`GEMV_TC_N_MULTIPLE`], at most [`GEMV_TC_MAX_PAIRS`] pairs,
+/// and its weight bytes per launch (`pairs · Σ n · k`) at least [`GEMV_TC_MIN_BYTES`]. A function
+/// of the shape alone, beside [`gemv_splits`]: the lowering picks the kernel with it at expansion.
+pub const fn gemv_tc_takes(rows: GemvRows, ns: [u32; 3], k: u32, pairs: u32) -> bool {
     if k == 0 || !k.is_multiple_of(GEMV_TC_N_MULTIPLE) || pairs == 0 || pairs > GEMV_TC_MAX_PAIRS {
         return false;
     }
-    let mut rows = 0u64;
+    let mut total = 0u64;
     let mut i = 0;
     while i < ns.len() {
-        if i == 0 && ns[i] == 0 {
+        if (i == 0 || ns[i] != 0) && !rows.takes(ns[i]) {
             return false;
         }
-        if !ns[i].is_multiple_of(GEMV_TC_N_MULTIPLE) {
-            return false;
-        }
-        rows += ns[i] as u64;
+        total += ns[i] as u64;
         i += 1;
     }
-    rows * k as u64 * pairs as u64 >= GEMV_TC_MIN_BYTES
+    total * k as u64 * pairs as u64 >= GEMV_TC_MIN_BYTES
 }
+
+const _: () = assert!(
+    GEMM_FP8_K_MULTIPLE.is_multiple_of(GEMV_TC_N_MULTIPLE) && GEMV_TC_MIN_BYTES <= 1,
+    "every one-row fp8 GEMV the lowering emits (its `k` a multiple of GEMM_FP8_K_MULTIPLE, any \
+     non-zero `n`) is one `gemv_tc_takes` takes masked: no tape plays a CUDA-core fp8 GEMV"
+);
 
 /// One fp8 weight's device buffer ([`crate::weights::CudaWeight::Fp8`]): the checkpoint's e4m3
 /// `[n, k]` bytes verbatim, then its per-channel scale as `[n]` f32 at the next

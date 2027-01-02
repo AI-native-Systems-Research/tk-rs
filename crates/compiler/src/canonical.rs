@@ -50,6 +50,7 @@ use scratchy_target_cuda::tape::{
     MoeTape, RotaryTable, SequenceRegion, TapeInput, WeightIx, moe_region_bytes_at, moe_tiles_at,
     overlap,
 };
+use scratchy_target_cuda::template::GemvRows;
 use scratchy_tensors::RopeTheta;
 
 use crate::steps_from_tape::{StepCx, TapeStep, embed, gdn_bundle_layer, lower_driver, lower_step};
@@ -1757,21 +1758,23 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
 }
 
 /// The decode fp8 GEMV `s` on the tensor cores when [`gemv_tc_takes`] takes its shape at one
-/// token row (FP8 S8 T2): a GEMV, a GEMV group, a gate/up of one row (its
-/// activation at most [`ACT_QUANT_MAX_COLS`] columns), an expert GEMV or expert gate/up over an
-/// fp8 bank. Every other step is as it was; a gate/up's quantization (its [`CudaStep::ActQuantFp8`],
-/// an expert gate/up's `q_act`) is [`quantize_fp8_inputs`]'s to place.
-fn gemv_tc(s: CudaStep) -> CudaStep {
+/// token row (FP8 S8 T2): a GEMV or a GEMV group at any `n` (their tiles masked to it,
+/// [`GemvRows::Masked`]: #83 3.4's GDN a + b), a gate/up of one row (its activation at most
+/// [`ACT_QUANT_MAX_COLS`] columns), an expert GEMV or expert gate/up over an fp8 bank (each
+/// [`GemvRows::Whole`]). Every other step is as it was; a gate/up's quantization (its
+/// [`CudaStep::ActQuantFp8`], an expert gate/up's `q_act`) is [`quantize_fp8_inputs`]'s to place.
+pub fn gemv_tc(s: CudaStep) -> CudaStep {
     let fp8 = |w: MoeWeight| matches!(w, MoeWeight::Fp8Bundle | MoeWeight::Fp8Own);
+    let (masked, whole) = (GemvRows::Masked, GemvRows::Whole);
     match s {
         CudaStep::GemvFp8(GemvBf16 { gemm: g, .. })
-            if g.m == 1 && gemv_tc_takes([g.n, 0, 0], g.k, 1) =>
+            if g.m == 1 && gemv_tc_takes(masked, [g.n, 0, 0], g.k, 1) =>
         {
             CudaStep::GemvTcFp8(g)
         }
         CudaStep::GemvGroupFp8(GemvGroupBf16 { group: g, .. }) => {
             let third = g.third.map_or(0, |t| t.n);
-            match g.m == 1 && gemv_tc_takes([g.first.n, g.second.n, third], g.k, 1) {
+            match g.m == 1 && gemv_tc_takes(masked, [g.first.n, g.second.n, third], g.k, 1) {
                 true => CudaStep::GemvGroupTcFp8(g),
                 false => s,
             }
@@ -1780,13 +1783,13 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
             if matches!(fold.kernel, GateUpKernel::GemvFp8(_))
                 && fold.gate.m == 1
                 && fold.gate.n <= ACT_QUANT_MAX_COLS
-                && gemv_tc_takes([fold.gate.n, fold.up.n, 0], fold.gate.k, 1) =>
+                && gemv_tc_takes(whole, [fold.gate.n, fold.up.n, 0], fold.gate.k, 1) =>
         {
             CudaStep::GateUpTcFp8(GateUpTcFp8 { fold })
         }
         CudaStep::ExpertGemv(ExpertGemvSplitBf16 { gemv: g, .. }) if g.m == 1 && fp8(g.weight) => {
             let (n, k) = g.n_k();
-            match gemv_tc_takes([n, 0, 0], k, g.top_k) {
+            match gemv_tc_takes(whole, [n, 0, 0], k, g.top_k) {
                 true => CudaStep::ExpertGemvTcFp8(g),
                 false => s,
             }
@@ -1795,7 +1798,7 @@ fn gemv_tc(s: CudaStep) -> CudaStep {
             if fold.gate.m == 1 && fp8(fold.gate.weight) =>
         {
             let (n, k) = fold.gate.n_k();
-            match n <= ACT_QUANT_MAX_COLS && gemv_tc_takes([n, n, 0], k, fold.gate.top_k) {
+            match n <= ACT_QUANT_MAX_COLS && gemv_tc_takes(whole, [n, n, 0], k, fold.gate.top_k) {
                 true => CudaStep::ExpertGateUpTcFp8(ExpertGateUpTcFp8 {
                     fold,
                     q_act: fold.out,
