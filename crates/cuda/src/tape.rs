@@ -24,6 +24,7 @@ use crate::step::{
     RopeAppendBf16, RopeBf16, RouterLogitsBf16, SiluMulBf16, gdn_conv_dim, gdn_scratch,
     gemv_bf16_takes, quant_chain, sort_index_regions,
 };
+use crate::template::B8_WIDE;
 
 /// Bytes per activation element: CUDA's activations are bf16.
 pub const CUDA_ACT_BYTES: u64 = 2;
@@ -97,11 +98,14 @@ pub struct KvTape {
     pub block_size: u32,
     /// Block-table entries per sequence: `crate::step::CUDA_MAX_BLOCKS_PER_SEQ`.
     pub max_blocks_per_seq: u32,
-    /// `max_blocks_per_seq` u32, the unused entries `u32::MAX`.
+    /// `[S, max_blocks_per_seq]` u32 row-major, `S` the bucket's [`sequences`]: row `s` sequence
+    /// `s`'s blocks, the unused entries `u32::MAX`, a padding sequence's row all `u32::MAX`
+    /// ([`SequenceRegion::kv_block_table`]).
     pub block_table: ArenaSpan,
     /// `bucket_m` u32, a padding row's `u32::MAX`.
     pub slot_mapping: ArenaSpan,
-    /// `[prefix_len, q_len]` u32: 8 bytes at an aligned offset of its own.
+    /// `[S, 2]` u32, row `s` sequence `s`'s `[prefix_len, q_len]`, a padding sequence's `[0, 0]`,
+    /// at an aligned offset of its own ([`SequenceRegion::kv_sequence`]).
     pub sequence: ArenaSpan,
     /// The attention classes of the layers: one for a uniform model (every Qwen tape: its
     /// `kv_heads`, `head_dim`, no window), two for Gemma 4 (sliding, then global). Class 0 is
@@ -207,7 +211,9 @@ pub struct GdnTape {
     pub head_k: u32,
     pub head_v: u32,
     pub conv_kernel: u32,
-    /// `[slot, q_len, start, 0]` u32: exactly 16 bytes at an aligned offset of its own.
+    /// `[S, 4]` u32, `S` the bucket's [`sequences`]: row `s` sequence `s`'s `[slot, q_len, start,
+    /// 0]`, a padding sequence's `[u32::MAX, 0, 0, 0]`, at an aligned offset of its own
+    /// ([`SequenceRegion::gdn_sequence`]).
     pub sequence: ArenaSpan,
     /// The f32 scratch every GDN step passes its intermediates through:
     /// `crate::step::gdn_scratch(bucket_m, …)`'s bytes.
@@ -522,6 +528,84 @@ pub struct CudaTape {
     pub mega: &'static [MegaSegment],
 }
 
+/// The most rows a decode bucket has: one activation box of the widest decode GEMV
+/// (`template::B8_WIDE`'s `act_rows`), so each of its rows is one WGMMA column. A bucket of at most
+/// this many rows is a decode bucket, each row its own sequence's one new token; a larger one is a
+/// prefill bucket, whose rows are one sequence's.
+pub const DECODE_MAX_ROWS: u32 = B8_WIDE.act_rows;
+
+/// The sequences bucket `bucket_m`'s per-sequence regions hold (the KV block table and sequence,
+/// the GDN sequence), each a row: `bucket_m` for a decode bucket (at most [`DECODE_MAX_ROWS`]
+/// rows, one a sequence, sequence `s` at row `s`), 1 for a prefill bucket. The one place `S` is
+/// computed; a tape does not store it. Every bucket lowered today (m1 and m512 up) has `S = 1`.
+pub const fn sequences(bucket_m: u32) -> u32 {
+    match bucket_m <= DECODE_MAX_ROWS {
+        true => bucket_m,
+        false => 1,
+    }
+}
+
+/// One of the regions the forward fills per sequence: the KV block table, the KV sequence or the
+/// GDN sequence. It is `rows` rows, one a sequence (the bucket's [`sequences`]), of `entries` u32,
+/// row-major; a row past the batch's sequences is a padding sequence's. What sizes the region in
+/// the compiler, in `CudaTape::validate`, in the batch's door and in the worker's host mirrors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SequenceRegion {
+    /// The sequences the region holds: [`sequences`] of the bucket.
+    pub rows: u32,
+    /// The u32 of one sequence's row.
+    pub entries: u32,
+}
+
+impl SequenceRegion {
+    /// The KV block table at bucket `bucket_m`: a row of `max_blocks_per_seq` block ids a
+    /// sequence, its unused entries and a padding sequence's row `NO_SLOT`.
+    pub const fn kv_block_table(bucket_m: u32, max_blocks_per_seq: u32) -> Self {
+        Self {
+            rows: sequences(bucket_m),
+            entries: max_blocks_per_seq,
+        }
+    }
+
+    /// The KV sequence at bucket `bucket_m`: `[prefix_len, q_len]` a sequence, a padding
+    /// sequence's `[0, 0]`.
+    pub const fn kv_sequence(bucket_m: u32) -> Self {
+        Self {
+            rows: sequences(bucket_m),
+            entries: 2,
+        }
+    }
+
+    /// The GDN sequence at bucket `bucket_m`: `[slot, q_len, start, 0]` a sequence
+    /// ([`GDN_SEQUENCE_BYTES`]), a padding sequence's `[NO_SLOT, 0, 0, 0]`.
+    pub const fn gdn_sequence(bucket_m: u32) -> Self {
+        Self {
+            rows: sequences(bucket_m),
+            entries: (GDN_SEQUENCE_BYTES / KV_ENTRY_BYTES) as u32,
+        }
+    }
+
+    /// Its u32: `rows · entries`.
+    pub const fn len(self) -> usize {
+        self.rows as usize * self.entries as usize
+    }
+
+    /// Whether it holds no u32.
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Its bytes: `rows · entries · 4`.
+    pub const fn bytes(self) -> u64 {
+        self.rows as u64 * self.entries as u64 * KV_ENTRY_BYTES
+    }
+}
+
+const _: () = assert!(
+    SequenceRegion::gdn_sequence(1).bytes() == GDN_SEQUENCE_BYTES,
+    "one sequence's GDN row is the bytes every GDN launch reads"
+);
+
 /// Which of the tape's reserved regions a [`TapeError`] names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
@@ -669,8 +753,9 @@ pub enum TapeError {
         span: ArenaSpan,
         total: u64,
     },
-    /// A KV region is not the bytes the forward fills: the block table `max_blocks_per_seq · 4`,
-    /// the slot mapping `bucket_m · 4`, the sequence exactly 8.
+    /// A KV region is not the bytes the forward fills: with `S` the bucket's [`sequences`], the
+    /// block table `S · max_blocks_per_seq · 4` ([`SequenceRegion::kv_block_table`]), the slot
+    /// mapping `bucket_m · 4`, the sequence `S · 8` ([`SequenceRegion::kv_sequence`]).
     KvRegionShape {
         region: Region,
         span: ArenaSpan,
@@ -744,8 +829,8 @@ pub enum TapeError {
         span: ArenaSpan,
         total: u64,
     },
-    /// A GDN region is not the bytes its users take: the sequence exactly 16, the scratch
-    /// `gdn_scratch(bucket_m, …)`'s.
+    /// A GDN region is not the bytes its users take: the sequence `S · 16` for the bucket's `S`
+    /// [`sequences`] ([`SequenceRegion::gdn_sequence`]), the scratch `gdn_scratch(bucket_m, …)`'s.
     GdnRegionShape {
         region: Region,
         span: ArenaSpan,
@@ -812,6 +897,16 @@ pub enum TapeError {
     /// The `step`-th step is not a MoE step (nor the `SiluMul` over the MoE gate and up rows) and
     /// reads or writes the MoE scratch.
     MoeScratchTouched { step: usize, span: ArenaSpan },
+    /// The `step`-th step is a legacy launch (no megakernel template, `program::template_of`)
+    /// reading `region`, a per-sequence region, in a bucket whose regions hold `sequences` (more
+    /// than one) sequences: its kernel reads row 0 only, one sequence's, so the legacy chain gets
+    /// no bucket of many sequences (#15). `region` is the KV block table or sequence, or the GDN
+    /// sequence, which every step addressing a GDN state layer reads its slot from.
+    LegacySequenceReader {
+        step: usize,
+        region: Region,
+        sequences: u32,
+    },
 }
 
 impl std::fmt::Display for TapeError {
@@ -1187,6 +1282,16 @@ impl std::fmt::Display for TapeError {
                      MoE scratch"
                 )
             }
+            Self::LegacySequenceReader {
+                step,
+                region,
+                sequences,
+            } => write!(
+                f,
+                "step {step} is a legacy launch reading {region}, which holds {sequences} \
+                 sequences; a legacy kernel reads one sequence's row, so only a megakernel step \
+                 may read it"
+            ),
         }
     }
 }
@@ -1205,9 +1310,11 @@ impl CudaTape {
     /// sequence), and each weight it reads is one the tape declares, declared at least as large as
     /// the step reads. A rope reads the tape's rotary table, a KV step the tape's regions, at a KV
     /// layer the tape has, with the tape's KV geometry; a GDN step the tape's GDN regions, at a GDN
-    /// layer the tape has, with its GDN geometry, and no other step touches the GDN scratch. All
-    /// arithmetic is checked. The worker runs this on every tape before it allocates anything; its
-    /// own weight and pool checks then close the chain from each step to the buffer it reads.
+    /// layer the tape has, with its GDN geometry, and no other step touches the GDN scratch. In a
+    /// bucket of more than one sequence ([`sequences`]) no legacy step reads a per-sequence region
+    /// ([`TapeError::LegacySequenceReader`]). All arithmetic is checked. The worker runs this on
+    /// every tape before it allocates anything; its own weight and pool checks then close the
+    /// chain from each step to the buffer it reads.
     pub fn validate(&self) -> Result<(), TapeError> {
         let total = self.arena.total_bytes;
         let (bytes, offsets) = (self.arena.colour_bytes, self.arena.colour_offsets);
@@ -1277,6 +1384,9 @@ impl CudaTape {
             regions.push((Region::TokenIds, span));
         }
         let scratch = self.gdn_regions(total, &mut regions)?;
+        for (step, whole) in self.steps.iter().enumerate() {
+            self.check_sequence_reader(step, whole)?;
+        }
         let moe = self.moe_regions(total, &regions)?;
         let gemv = self.gemv_region(total, &regions, moe)?;
         let quant = self.quant_region(total, &regions, [moe, gemv])?;
@@ -1295,6 +1405,40 @@ impl CudaTape {
                 got: self.greedy,
                 want,
             });
+        }
+        Ok(())
+    }
+
+    /// A bucket of more than one sequence ([`sequences`]) has no legacy step (one with no
+    /// template, [`template_of`]) reading a per-sequence region: a read span over the KV block
+    /// table, the KV sequence or the GDN sequence, or a GDN state layer (every GDN launch reads its
+    /// slot from the GDN sequence), in any of the step's parts. A legacy kernel reads row 0, one
+    /// sequence's. A step whose extents overflow is left to `check_step`, which names it.
+    fn check_sequence_reader(&self, step: usize, whole: &CudaStep) -> Result<(), TapeError> {
+        let sequences = sequences(self.bucket_m);
+        if sequences == 1 || template_of(whole).is_some() {
+            return Ok(());
+        }
+        let kv = self.kv.map(|k| {
+            [
+                (Region::BlockTable, k.block_table),
+                (Region::Sequence, k.sequence),
+            ]
+        });
+        let gdn = self.gdn.map(|g| (Region::GdnSequence, g.sequence));
+        let regions: Vec<(Region, ArenaSpan)> = kv.into_iter().flatten().chain(gdn).collect();
+        for e in whole.parts().iter().flatten().filter_map(CudaStep::extents) {
+            let reads = |r: ArenaSpan| e.reads.iter().flatten().any(|&s| overlap(s, r));
+            let region = (regions.iter().find(|&&(_, r)| reads(r)))
+                .map(|&(region, _)| region)
+                .or(e.gdn.map(|_| Region::GdnSequence));
+            if let Some(region) = region {
+                return Err(TapeError::LegacySequenceReader {
+                    step,
+                    region,
+                    sequences,
+                });
+            }
         }
         Ok(())
     }
@@ -1587,14 +1731,18 @@ impl CudaTape {
             (
                 Region::BlockTable,
                 kv.block_table,
-                u64::from(kv.max_blocks_per_seq) * KV_ENTRY_BYTES,
+                SequenceRegion::kv_block_table(self.bucket_m, kv.max_blocks_per_seq).bytes(),
             ),
             (
                 Region::SlotMapping,
                 kv.slot_mapping,
                 u64::from(self.bucket_m) * KV_ENTRY_BYTES,
             ),
-            (Region::Sequence, kv.sequence, 2 * KV_ENTRY_BYTES),
+            (
+                Region::Sequence,
+                kv.sequence,
+                SequenceRegion::kv_sequence(self.bucket_m).bytes(),
+            ),
         ] {
             if !(span.offset.0.is_multiple_of(CUDA_ARENA_ALIGN) && inside(span, total)) {
                 return Err(TapeError::KvRegionOutside {
@@ -1653,7 +1801,11 @@ impl CudaTape {
         // non-empty scratch's bytes, and an empty scratch is refused as shape below.
         let scratch_want = gdn.scratch_bytes(self.bucket_m).unwrap_or(0);
         for (region, span, want) in [
-            (Region::GdnSequence, gdn.sequence, GDN_SEQUENCE_BYTES),
+            (
+                Region::GdnSequence,
+                gdn.sequence,
+                SequenceRegion::gdn_sequence(self.bucket_m).bytes(),
+            ),
             (Region::GdnScratch, gdn.scratch, scratch_want),
         ] {
             if !(span.offset.0.is_multiple_of(CUDA_ARENA_ALIGN) && inside(span, total)) {
@@ -3489,12 +3641,13 @@ mod tests {
 
     // ── The GDN state's regions ────────────────────────────────────
 
-    /// A 64-row GDN tape of one key head and one value head of 32: `qkv [64, 288]` at 0, `z [64,
-    /// 32]` at 36864, `a` and `b [64, 1]` at 40960 and 41216, `out [64, 32]` at 41472; the GDN
-    /// sequence at 45568 and the scratch (82432 bytes) at 45824. Weight 1 is the bundle.
-    const GDN_SEQ: u64 = 45568;
-    const GDN_SCRATCH: u64 = 45824;
-    const GDN_SCRATCH_BYTES: u64 = 82432;
+    /// A 128-row GDN tape (a prefill bucket: one sequence, `sequences(128)`) of one key head and
+    /// one value head of 32: `qkv [128, 288]` at 0, `z [128, 32]` at 73728, `a` and `b [128, 1]`
+    /// at 81920 and 82176, `out [128, 32]` at 82432; the GDN sequence at 90624 and the scratch
+    /// (164864 bytes) at 90880. Weight 1 is the bundle.
+    const GDN_SEQ: u64 = 90624;
+    const GDN_SCRATCH: u64 = 90880;
+    const GDN_SCRATCH_BYTES: u64 = 164864;
     const GDN_TOTAL: u64 = GDN_SCRATCH + GDN_SCRATCH_BYTES;
     const GDN_BUNDLE_BYTES: u64 = 5376;
 
@@ -3512,15 +3665,15 @@ mod tests {
     fn gdn_step(layer: u32, sequence: u64, scratch: u64) -> GatedDeltaNetBf16 {
         GatedDeltaNetBf16 {
             qkv: ArenaOffset(0),
-            z: ArenaOffset(36864),
-            a: ArenaOffset(40960),
-            b: ArenaOffset(41216),
+            z: ArenaOffset(73728),
+            a: ArenaOffset(81920),
+            b: ArenaOffset(82176),
             bundle: WeightIx(1),
-            out: ArenaOffset(41472),
+            out: ArenaOffset(82432),
             scratch: ArenaOffset(scratch),
             sequence: ArenaOffset(sequence),
             layer,
-            rows: 64,
+            rows: 128,
             num_k_heads: 1,
             num_v_heads: 1,
             head_k: 128,
@@ -3537,14 +3690,14 @@ mod tests {
     /// The GDN tape of `gdn` and `steps`.
     fn gdn_tape(gdn: Option<GdnTape>, steps: &[CudaStep]) -> CudaTape {
         CudaTape {
-            bucket_m: 64,
+            bucket_m: 128,
             arena: ArenaLayout {
-                colour_bytes: &[36864, 4096, 128, 128, 4096],
-                colour_offsets: &[0, 36864, 40960, 41216, 41472],
+                colour_bytes: &[73728, 8192, 256, 256, 8192],
+                colour_offsets: &[0, 73728, 81920, 82176, 82432],
                 total_bytes: GDN_TOTAL,
             },
-            input: TapeInput::Hidden(span(0, 36864)),
-            result: span(41472, 4096),
+            input: TapeInput::Hidden(span(0, 73728)),
+            result: span(82432, 8192),
             weight_bytes: &[0, GDN_BUNDLE_BYTES],
             steps: Box::leak(steps.to_vec().into_boxed_slice()),
             rotary: None,
@@ -3577,10 +3730,10 @@ mod tests {
         assert_eq!(
             e.reads,
             [
-                Some(span(0, 36864)),
-                Some(span(36864, 4096)),
-                Some(span(40960, 128)),
-                Some(span(41216, 128)),
+                Some(span(0, 73728)),
+                Some(span(73728, 8192)),
+                Some(span(81920, 256)),
+                Some(span(82176, 256)),
             ]
         );
     }
@@ -3672,8 +3825,8 @@ mod tests {
             CudaStep::GatedDeltaNet(GdnPrefillBf16::of(gdn_step(0, GDN_SEQ - 256, GDN_SCRATCH)));
         let t = CudaTape {
             arena: ArenaLayout {
-                colour_bytes: &[36864, 4096, 128, 128, 4096, 0],
-                colour_offsets: &[0, 36864, 40960, 41216, 41472, 45312],
+                colour_bytes: &[73728, 8192, 256, 256, 8192, 0],
+                colour_offsets: &[0, 73728, 81920, 82176, 82432, 90368],
                 total_bytes: GDN_TOTAL,
             },
             ..gdn_tape(Some(GDN), &[step])
@@ -3810,7 +3963,7 @@ mod tests {
         );
         let over_scratch = CudaStep::Add(AddBf16 {
             a: ArenaOffset(0),
-            b: ArenaOffset(36864),
+            b: ArenaOffset(73728),
             out: ArenaOffset(GDN_SCRATCH),
             rows: 8,
             cols: 256,
@@ -3825,7 +3978,7 @@ mod tests {
         );
         let reads_scratch = CudaStep::Add(AddBf16 {
             a: ArenaOffset(GDN_SCRATCH),
-            b: ArenaOffset(36864),
+            b: ArenaOffset(73728),
             out: ArenaOffset(0),
             rows: 8,
             cols: 256,
@@ -3858,6 +4011,197 @@ mod tests {
                 declared: GDN_BUNDLE_BYTES - 256
             })
         );
+    }
+
+    // ── The per-sequence regions ───────────────────────────────────
+
+    /// A decode bucket holds one sequence a row, to the widest decode box's rows; a prefill
+    /// bucket one.
+    #[test]
+    fn a_bucket_holds_a_sequence_a_row_to_the_decode_rows() {
+        assert_eq!(DECODE_MAX_ROWS, 64);
+        for (m, want) in [
+            (1, 1),
+            (2, 2),
+            (8, 8),
+            (64, 64),
+            (65, 1),
+            (128, 1),
+            (512, 1),
+        ] {
+            assert_eq!(sequences(m), want, "m={m}");
+        }
+        let one = |r: SequenceRegion| (r.rows, r.entries, r.bytes());
+        assert_eq!(one(SequenceRegion::kv_block_table(1, 128)), (1, 128, 512));
+        assert_eq!(one(SequenceRegion::kv_sequence(512)), (1, 2, 8));
+        assert_eq!(one(SequenceRegion::gdn_sequence(4096)), (1, 4, 16));
+        assert_eq!(one(SequenceRegion::kv_block_table(8, 128)), (8, 128, 4096));
+        assert_eq!(one(SequenceRegion::kv_sequence(8)), (8, 2, 64));
+        assert_eq!(one(SequenceRegion::gdn_sequence(8)), (8, 4, 128));
+        assert_eq!(SequenceRegion::gdn_sequence(8).len(), 32);
+    }
+
+    /// An 8-row decode bucket (`S = 8`) with a KV cache and GDN layers: `x [8, 256]` at 0 and `y
+    /// [8, 256]` at 4096; the block table (`8 · 128` u32) at 8192, the slot mapping (8 u32) at
+    /// 12288, the KV sequence (`8 · 2` u32) at 12544, the GDN sequence (`8 · 4` u32) at 12800 and
+    /// the GDN scratch at 13056; `steps` over them.
+    const S8_TABLE: u64 = 8192;
+    const S8_SEQ: u64 = 12544;
+    const S8_GDN_SEQ: u64 = 12800;
+    const S8_GDN_SCRATCH: u64 = 13056;
+
+    fn s8_tape(regions: (KvTape, GdnTape), steps: &[CudaStep]) -> CudaTape {
+        let scratch = regions.1.scratch;
+        CudaTape {
+            bucket_m: 8,
+            arena: ArenaLayout {
+                colour_bytes: &[4096, 4096],
+                colour_offsets: &[0, 4096],
+                total_bytes: scratch.offset.0 + scratch.bytes,
+            },
+            input: TapeInput::Hidden(span(0, 4096)),
+            result: span(4096, 4096),
+            weight_bytes: &[0, GDN_BUNDLE_BYTES],
+            steps: Box::leak(steps.to_vec().into_boxed_slice()),
+            rotary: None,
+            kv: Some(regions.0),
+            gdn: Some(regions.1),
+            moe: None,
+            rotary_local: None,
+            gemv_scratch: None,
+            greedy: None,
+            mega: &[],
+        }
+    }
+
+    /// [`s8_tape`]'s regions, each `S = 8` rows.
+    fn s8_regions() -> (KvTape, GdnTape) {
+        let scratch = gdn_scratch(8, 288, 1, 32).expect("the scratch fits").bytes;
+        let kv = KvTape {
+            block_table: span(S8_TABLE, SequenceRegion::kv_block_table(8, 128).bytes()),
+            slot_mapping: span(12288, 32),
+            sequence: span(S8_SEQ, SequenceRegion::kv_sequence(8).bytes()),
+            ..KV
+        };
+        let gdn = GdnTape {
+            sequence: span(S8_GDN_SEQ, SequenceRegion::gdn_sequence(8).bytes()),
+            scratch: span(S8_GDN_SCRATCH, scratch),
+            ..GDN
+        };
+        (kv, gdn)
+    }
+
+    /// `x + x` into `y`: a legacy step reading no per-sequence region.
+    const S8_ADD: CudaStep = CudaStep::Add(AddBf16 {
+        a: ArenaOffset(0),
+        b: ArenaOffset(0),
+        out: ArenaOffset(4096),
+        rows: 8,
+        cols: 256,
+    });
+
+    /// At `S = 8` each region is eight of today's: a tape sized for one sequence is refused, and
+    /// one sized for eight validates with no step reading them.
+    #[test]
+    fn an_s8_tapes_regions_are_eight_sequences() {
+        let (kv, gdn) = s8_regions();
+        assert_eq!(
+            (kv.block_table.bytes, kv.sequence.bytes, gdn.sequence.bytes),
+            (4096, 64, 128)
+        );
+        assert_eq!(s8_tape((kv, gdn), &[S8_ADD]).validate(), Ok(()));
+        let one_table = KvTape {
+            block_table: span(S8_TABLE, 512),
+            ..kv
+        };
+        assert_eq!(
+            s8_tape((one_table, gdn), &[S8_ADD]).validate(),
+            Err(TapeError::KvRegionShape {
+                region: Region::BlockTable,
+                span: span(S8_TABLE, 512),
+                want: 4096,
+            })
+        );
+        let one_seq = KvTape {
+            sequence: span(S8_SEQ, 8),
+            ..kv
+        };
+        assert_eq!(
+            s8_tape((one_seq, gdn), &[S8_ADD]).validate(),
+            Err(TapeError::KvRegionShape {
+                region: Region::Sequence,
+                span: span(S8_SEQ, 8),
+                want: 64,
+            })
+        );
+        let one_gdn = GdnTape {
+            sequence: span(S8_GDN_SEQ, 16),
+            ..gdn
+        };
+        assert_eq!(
+            s8_tape((kv, one_gdn), &[S8_ADD]).validate(),
+            Err(TapeError::GdnRegionShape {
+                region: Region::GdnSequence,
+                span: span(S8_GDN_SEQ, 16),
+                want: 128,
+            })
+        );
+    }
+
+    /// A legacy step reading a per-sequence region in a bucket of eight sequences: the decode
+    /// attention (the block table, first of its region reads), the last-row gather (the KV
+    /// sequence) and the GDN decode (its state layer's slot, the GDN sequence). Each is refused
+    /// wherever it stands; the tape without it validates.
+    #[test]
+    fn a_legacy_sequence_reader_is_refused_in_a_bucket_of_many_sequences() {
+        let regions = s8_regions();
+        let attn = AttnDecodeBf16::of(AttnPrefillBf16 {
+            q: ArenaOffset(0),
+            block_table: ArenaOffset(S8_TABLE),
+            sequence: ArenaOffset(S8_SEQ),
+            out: ArenaOffset(4096),
+            layer: 0,
+            rows: 8,
+            q_heads: 2,
+            kv_heads: 2,
+            head_dim: 256,
+            scale_bits: 0.0625f32.to_bits(),
+            window: None,
+        })
+        .expect("a head dim with a decode kernel");
+        let gather = CudaStep::GatherLastRow(GatherLastRowBf16 {
+            x: ArenaOffset(4096),
+            sequence: ArenaOffset(S8_SEQ),
+            rows: 8,
+            cols: 256,
+        });
+        let gdn = CudaStep::GdnDecode(GatedDeltaNetBf16 {
+            z: ArenaOffset(4096),
+            a: ArenaOffset(4608),
+            b: ArenaOffset(4864),
+            out: ArenaOffset(5120),
+            rows: 8,
+            ..gdn_step(0, S8_GDN_SEQ, S8_GDN_SCRATCH)
+        });
+        for (reader, region) in [
+            (CudaStep::AttnDecode(attn), Region::BlockTable),
+            (gather, Region::Sequence),
+            (gdn, Region::GdnSequence),
+        ] {
+            assert!(template_of(&reader).is_none(), "{region}: a legacy step");
+            for (steps, step) in [(vec![reader], 0), (vec![S8_ADD, reader, S8_ADD], 1)] {
+                assert_eq!(
+                    s8_tape(regions, &steps).validate(),
+                    Err(TapeError::LegacySequenceReader {
+                        step,
+                        region,
+                        sequences: 8,
+                    }),
+                    "{region} at step {step}"
+                );
+            }
+        }
+        assert_eq!(s8_tape(regions, &[S8_ADD, S8_ADD]).validate(), Ok(()));
     }
 
     // ── Display, and the checks #830 added ─────────────────────────
@@ -4042,6 +4386,11 @@ mod tests {
                 error: QuantChainError::Overwritten { step: 1 },
             },
             TapeError::Mega { step: 1 },
+            TapeError::LegacySequenceReader {
+                step: 1,
+                region: Region::BlockTable,
+                sequences: 8,
+            },
             TapeError::GemvShape {
                 step: 1,
                 n: 8,
@@ -4097,7 +4446,8 @@ mod tests {
                 | TapeError::GemvScratch { .. }
                 | TapeError::QuantScratch { .. }
                 | TapeError::QuantChain { .. }
-                | TapeError::Mega { .. } => {}
+                | TapeError::Mega { .. }
+                | TapeError::LegacySequenceReader { .. } => {}
             }
         }
         all

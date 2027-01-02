@@ -40,14 +40,15 @@ use scratchy_target_cuda::step::{
     ACT_QUANT_MAX_COLS, AddRmsNormQuantFp8, CUDA_KV_BLOCK_SIZE, CUDA_MAX_BLOCKS_PER_SEQ, CudaStep,
     EXPERT_GATE_UP_FP8_INTER_MULTIPLE, EXPERT_GATE_UP_FP8_K_MULTIPLE, ExpertActQuantFp8,
     ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
-    ExpertGemvSplitBf16, ExpertProjection, GDN_SEQUENCE_BYTES, GateUpKernel, GateUpTcFp8, GatedOp,
-    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8,
-    RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes,
-    norm_row_takes, quant_chain,
+    ExpertGemvSplitBf16, ExpertProjection, GateUpKernel, GateUpTcFp8, GatedOp, GdnPrefillBf16,
+    GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8, RmsNormBf16,
+    RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes, norm_row_takes,
+    quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, GreedyArgmax, KvClass, MoeSortTape,
-    MoeTape, RotaryTable, TapeInput, WeightIx, moe_region_bytes_at, moe_tiles_at, overlap,
+    MoeTape, RotaryTable, SequenceRegion, TapeInput, WeightIx, moe_region_bytes_at, moe_tiles_at,
+    overlap,
 };
 use scratchy_tensors::RopeTheta;
 
@@ -2342,11 +2343,11 @@ struct Arena {
 /// Where the forward's KV sequence data lives in the arena, after the rotary table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRegions {
-    /// `CUDA_MAX_BLOCKS_PER_SEQ` u32.
+    /// A row of `CUDA_MAX_BLOCKS_PER_SEQ` u32 a sequence ([`SequenceRegion::kv_block_table`]).
     pub block_table: ArenaSpan,
     /// `bucket_m` u32.
     pub slot_mapping: ArenaSpan,
-    /// `[prefix_len, q_len]` u32.
+    /// `[prefix_len, q_len]` u32 a sequence ([`SequenceRegion::kv_sequence`]).
     pub sequence: ArenaSpan,
 }
 
@@ -2359,7 +2360,7 @@ const TOKEN_ID_BYTES: u64 = 4;
 /// KV regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnRegions {
-    /// `[slot, q_len, start, 0]` u32.
+    /// `[slot, q_len, start, 0]` u32 a sequence ([`SequenceRegion::gdn_sequence`]).
     pub sequence: ArenaSpan,
     /// `gdn_scratch(bucket_m, …)`.
     pub scratch: ArenaSpan,
@@ -2590,12 +2591,13 @@ fn embedded_hidden_source(plan: &CudaPlan) -> Result<(usize, TensorShape), Arena
 /// `cos`, the rotary table (`[bucket_m, rot_dim]` bf16, its class's `rot_dim`) follows the
 /// colours, aligned the same way, and a two-class model's local table after it when it binds the
 /// local `cos`;
-/// when it binds a `PrefixK`, the block table (`CUDA_MAX_BLOCKS_PER_SEQ` u32), the slot mapping
-/// (`bucket_m` u32) and the sequence (2 u32) follow, in that order, each aligned the same way;
-/// when a step is a `GatedDeltaNet`, the GDN sequence (4 u32) and the GDN scratch
-/// (`gdn_scratch(bucket_m, …)`) follow, aligned the same way; when it has a MoE block, the MoE
-/// scratch ([`MoeTape`]'s regions) follows, aligned the same way; when the model has an embedding
-/// table, the token ids (`bucket_m` u32) come last, aligned the same way.
+/// when it binds a `PrefixK`, the block table (`CUDA_MAX_BLOCKS_PER_SEQ` u32 a sequence), the slot
+/// mapping (`bucket_m` u32) and the sequence (2 u32 a sequence) follow, in that order, each aligned
+/// the same way, a region of the bucket's sequences (`tape::sequences`) as [`SequenceRegion`]
+/// sizes it; when a step is a `GatedDeltaNet`, the GDN sequence (4 u32 a sequence) and the GDN
+/// scratch (`gdn_scratch(bucket_m, …)`) follow, aligned the same way; when it has a MoE block,
+/// the MoE scratch ([`MoeTape`]'s regions) follows, aligned the same way; when the model has an
+/// embedding table, the token ids (`bucket_m` u32) come last, aligned the same way.
 fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
     let hidden = embedded_hidden(plan)?;
     // Every colour the tape's steps were given, by index: a slot's colour, and a two-output
@@ -2652,29 +2654,32 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
     let rotary_local = table(true)?;
     let binds_prefix =
         (plan.lowered.bindings().iter()).any(|b| matches!(b, SourceBinding::PrefixK { .. }));
+    let bucket_m = hidden.rows.len();
     let kv = binds_prefix
         .then(|| {
-            let mut region = |entries: u64| -> Result<ArenaSpan, ArenaRefusal> {
-                let bytes = entries * KV_ENTRY_BYTES;
+            let mut region = |bytes: u64| -> Result<ArenaSpan, ArenaRefusal> {
                 Ok(ArenaSpan {
                     offset: ArenaOffset(place(bytes)?),
                     bytes,
                 })
             };
             Ok(KvRegions {
-                block_table: region(u64::from(CUDA_MAX_BLOCKS_PER_SEQ))?,
-                slot_mapping: region(u64::from(hidden.rows.len()))?,
-                sequence: region(2)?,
+                block_table: region(
+                    SequenceRegion::kv_block_table(bucket_m, CUDA_MAX_BLOCKS_PER_SEQ).bytes(),
+                )?,
+                slot_mapping: region(u64::from(bucket_m) * KV_ENTRY_BYTES)?,
+                sequence: region(SequenceRegion::kv_sequence(bucket_m).bytes())?,
             })
         })
         .transpose()?;
-    let gdn = gdn_scratch_bytes(plan, hidden.rows.len())
+    let gdn = gdn_scratch_bytes(plan, bucket_m)
         .map(|sized| {
             let (scratch, geometry) = sized?;
+            let sequence = SequenceRegion::gdn_sequence(bucket_m).bytes();
             Ok(GdnRegions {
                 sequence: ArenaSpan {
-                    offset: ArenaOffset(place(GDN_SEQUENCE_BYTES)?),
-                    bytes: GDN_SEQUENCE_BYTES,
+                    offset: ArenaOffset(place(sequence)?),
+                    bytes: sequence,
                 },
                 scratch: ArenaSpan {
                     offset: ArenaOffset(place(scratch)?),

@@ -16,14 +16,19 @@
 //! no KV slot ([`NO_SLOT`]).
 //!
 //! A [`Layout`] describes any number of sequences. A [`Batch`], what a forward plays, is a layout
-//! its bucket's regions hold ([`sequences_held`]): a tape's KV and GDN regions describe one
-//! sequence today, and a tape with neither takes one per row.
+//! its bucket's regions hold ([`sequences_held`]): a tape's KV and GDN regions hold a row a
+//! sequence, the bucket's [`sequences`] (one for a prefill bucket, one a row for a decode bucket,
+//! whose sequences are then one row each, sequence `s` at row `s`), and a tape with neither takes
+//! one per row. The batch writes every row of those regions ([`Batch::block_table_rows`],
+//! [`Batch::kv_sequence_rows`], [`Batch::gdn_sequence_rows`]), a row past its sequences a padding
+//! sequence's: no block ([`NO_SLOT`]), no rows, no GDN slot ([`NO_SLOT`]).
 //!
 //! The door refuses only what is runtime data ([`BatchError`]): rows no bucket holds, a position
 //! past `u32`, rows of another kind or size than the tape takes, a token outside its vocab, a
-//! block or a slot outside the worker's pools or shared by two sequences, and more sequences than
-//! the regions hold. A sequence of no rows, and a batch of no sequences, cannot be written
-//! ([`NonEmpty`], [`HiddenRows`]).
+//! block or a slot outside the worker's pools or shared by two sequences, more sequences than
+//! the regions hold, and a sequence of more than one row in regions of a row a sequence. A
+//! sequence of no rows, and a batch of no sequences, cannot be written ([`NonEmpty`],
+//! [`HiddenRows`]).
 //!
 //! Pure Rust with no toolchain, so its tests run in CI with no GPU.
 
@@ -32,7 +37,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 
 use crate::kernel_consts::NO_SLOT;
-use crate::tape::{CUDA_ACT_BYTES, CudaTape, KvTape, TapeInput};
+use crate::tape::{CUDA_ACT_BYTES, CudaTape, KvTape, SequenceRegion, TapeInput, sequences};
 
 /// A slice of at least one element.
 pub struct NonEmpty<'s, T>(&'s [T]);
@@ -151,13 +156,18 @@ pub enum Input<'b> {
     Hidden(&'b [u16]),
 }
 
-/// How many sequences `tape`'s regions hold: one when it has a KV cache or GDN layers (their
-/// regions describe one sequence), else one per row.
+/// How many sequences `tape`'s regions hold: its bucket's [`sequences`] when it has a KV cache or
+/// GDN layers (their regions hold a row a sequence), else one per row.
 pub fn sequences_held(tape: &CudaTape) -> usize {
-    match tape.kv.is_some() || tape.gdn.is_some() {
-        true => 1,
+    match has_sequence_regions(tape) {
+        true => sequences(tape.bucket_m) as usize,
         false => tape.bucket_m as usize,
     }
+}
+
+/// Whether `tape` has per-sequence regions: a KV cache or GDN layers.
+fn has_sequence_regions(tape: &CudaTape) -> bool {
+    tape.kv.is_some() || tape.gdn.is_some()
 }
 
 /// Why the door built no batch. Each names the sequence (its index in the caller's list) it is
@@ -253,6 +263,13 @@ pub enum BatchError {
     TokenIdPadding,
     /// The batch has `sequences` sequences; its bucket's regions hold `held`.
     TooManySequences { sequences: usize, held: usize },
+    /// The sequence is `rows` rows, in a bucket whose regions hold `held` sequences, more than
+    /// one: a decode bucket's, one row a sequence.
+    OneRowSequences {
+        sequence: usize,
+        rows: u32,
+        held: usize,
+    },
 }
 
 impl fmt::Display for BatchError {
@@ -385,6 +402,15 @@ impl fmt::Display for BatchError {
             Self::TooManySequences { sequences, held } => write!(
                 f,
                 "the batch has {sequences} sequences; its bucket's regions hold {held}"
+            ),
+            Self::OneRowSequences {
+                sequence,
+                rows,
+                held,
+            } => write!(
+                f,
+                "sequence {sequence} is {rows} rows; its bucket's regions hold {held} sequences \
+                 of one row each"
             ),
         }
     }
@@ -807,13 +833,25 @@ impl Batch {
         self.0.with_hidden_padding(padding).map(Self)
     }
 
-    /// `layout`, when its bucket's regions hold its sequences.
+    /// `layout`, when its bucket's regions hold its sequences: no more than they hold, and, in
+    /// regions of more than one sequence, each one row.
     pub fn of(layout: Layout) -> Result<Self, BatchError> {
-        let (sequences, held) = (layout.sequences.len(), sequences_held(layout.tape()));
-        match sequences <= held {
-            true => Ok(Self(layout)),
-            false => Err(BatchError::TooManySequences { sequences, held }),
+        let tape = layout.tape();
+        let (sequences, held) = (layout.sequences.len(), sequences_held(tape));
+        if sequences > held {
+            return Err(BatchError::TooManySequences { sequences, held });
         }
+        if has_sequence_regions(tape) && held > 1 {
+            let many = (layout.sequences.iter().enumerate()).find(|(_, s)| s.q_len.get() != 1);
+            if let Some((sequence, s)) = many {
+                return Err(BatchError::OneRowSequences {
+                    sequence,
+                    rows: s.q_len.get(),
+                    held,
+                });
+            }
+        }
+        Ok(Self(layout))
     }
 
     /// The batch's layout.
@@ -821,10 +859,66 @@ impl Batch {
         &self.0
     }
 
-    /// The sequence the bucket's KV and GDN regions describe, when its tape has either: the
-    /// batch's one sequence.
-    pub fn region_sequence(&self) -> &SequenceRows {
-        &self.0.sequences[0]
+    /// The region rows of the batch's sequences, in order, then `None` for each padding sequence
+    /// to the `rows` the region holds.
+    fn region_rows(&self, rows: u32) -> impl Iterator<Item = Option<&SequenceRows>> {
+        let live = self.0.sequences.iter().map(Some);
+        live.chain(std::iter::repeat(None)).take(rows as usize)
+    }
+
+    /// Write the KV block table's rows into the front of `host`, [`SequenceRegion::kv_block_table`]
+    /// of the bucket: row `s` sequence `s`'s used entries ([`Layout::blocks`]), then [`NO_SLOT`];
+    /// a padding sequence's row all [`NO_SLOT`]. Returns the u32 written; `None`, writing nothing,
+    /// when the tape has no KV cache. `host` holds at least the region (it panics otherwise).
+    pub fn block_table_rows(&self, host: &mut [u32]) -> Option<usize> {
+        let tape = self.0.tape();
+        let region = SequenceRegion::kv_block_table(tape.bucket_m, tape.kv?.max_blocks_per_seq);
+        let out = &mut host[..region.len()];
+        let rows = out.chunks_exact_mut(region.entries as usize);
+        for (row, s) in rows.zip(self.region_rows(region.rows)) {
+            row.fill(NO_SLOT);
+            if let Some(s) = s {
+                let blocks = self.0.blocks(s);
+                row[..blocks.len()].copy_from_slice(blocks);
+            }
+        }
+        Some(region.len())
+    }
+
+    /// Write the KV sequence's rows into the front of `host`, [`SequenceRegion::kv_sequence`] of
+    /// the bucket: row `s` sequence `s`'s `[prefix_len, q_len]`, a padding sequence's `[0, 0]`.
+    /// Returns the u32 written; `None`, writing nothing, when the tape has no KV cache.
+    pub fn kv_sequence_rows(&self, host: &mut [u32]) -> Option<usize> {
+        let tape = self.0.tape();
+        tape.kv?;
+        let region = SequenceRegion::kv_sequence(tape.bucket_m);
+        let out = &mut host[..region.len()];
+        let rows = out.chunks_exact_mut(region.entries as usize);
+        for (row, s) in rows.zip(self.region_rows(region.rows)) {
+            let entries = s.map_or([0, 0], |s| [s.prefix_len, s.q_len.get()]);
+            row.copy_from_slice(&entries);
+        }
+        Some(region.len())
+    }
+
+    /// Write the GDN sequence's rows into the front of `host`, [`SequenceRegion::gdn_sequence`] of
+    /// the bucket: row `s` sequence `s`'s `[slot, q_len, fresh, 0]`, a padding sequence's
+    /// `[NO_SLOT, 0, 0, 0]`. Returns the u32 written; `None`, writing nothing, when the tape has no
+    /// GDN layers.
+    pub fn gdn_sequence_rows(&self, host: &mut [u32]) -> Option<usize> {
+        let tape = self.0.tape();
+        tape.gdn?;
+        let region = SequenceRegion::gdn_sequence(tape.bucket_m);
+        let out = &mut host[..region.len()];
+        let rows = out.chunks_exact_mut(region.entries as usize);
+        for (row, s) in rows.zip(self.region_rows(region.rows)) {
+            let entries = match s.and_then(|s| s.gdn.map(|g| (s, g))) {
+                Some((s, g)) => [g.slot, s.q_len.get(), u32::from(g.fresh), 0],
+                None => [NO_SLOT, 0, 0, 0],
+            };
+            row.copy_from_slice(&entries);
+        }
+        Some(region.len())
     }
 }
 
@@ -1095,15 +1189,16 @@ mod tests {
     /// at most `bucket_m` (`KvQueryLength`, `GdnQueryLength`); the GDN start is fresh exactly at
     /// `prefix_len` 0 (`FreshDisagrees`); and a sequence has blocks and a GDN start exactly when
     /// the tape has a KV cache and GDN layers (`KvMissing`, `KvUnexpected`, `GdnMissing`,
-    /// `GdnUnexpected`).
+    /// `GdnUnexpected`). The buckets past one row are prefill buckets (above
+    /// [`crate::tape::DECODE_MAX_ROWS`]), which take a sequence of many rows.
     #[test]
     fn what_the_worker_refused_cannot_be_built() {
         for (kv, gdn) in [(false, false), (true, false), (false, true), (true, true)] {
-            let t = tapes(&[1, 8, 128], Takes::Ids, kv, gdn);
+            let t = tapes(&[1, 65, 128], Takes::Ids, kv, gdn);
             for (prefix_len, n) in [(0u32, 1usize), (5, 3), (0, 8), (200, 100)] {
                 let row = vec![9u32; n];
                 let b = batch(t, &[ids(&row, prefix_len, &[1, 2, 3, 4, 5], 2)]).expect("a batch");
-                let (l, s) = (b.layout(), b.region_sequence());
+                let (l, s) = (b.layout(), &b.layout().sequences()[0]);
                 let m = l.tape().bucket_m as usize;
                 let Input::TokenIds(input) = l.input() else {
                     panic!("a token-id tape's input is token ids");
@@ -1197,7 +1292,7 @@ mod tests {
         }
         assert_eq!(slots[0], 11 * 64 + 37);
         assert_eq!(slots[27], 3 * 64);
-        let s = b.region_sequence();
+        let s = &b.layout().sequences()[0];
         assert_eq!(
             (s.first_row, s.q_len.get(), s.prefix_len),
             (0, 100, 37),
@@ -1216,7 +1311,7 @@ mod tests {
         for (prefix_len, fresh) in [(0, true), (1, false), (64, false)] {
             let b = batch(t, &[ids(&[1, 2, 3], prefix_len, &table, 3)]).expect("a batch");
             assert_eq!(
-                b.region_sequence().gdn,
+                b.layout().sequences()[0].gdn,
                 Some(GdnStart { slot: 3, fresh }),
                 "prefix_len {prefix_len}"
             );
@@ -1224,9 +1319,9 @@ mod tests {
         // A tape with no GDN layers has no start, whatever slot the caller names.
         let t = tapes(&[8], Takes::Ids, false, false);
         let b = batch(t, &[ids(&[1], 0, &[1, 2], 99)]).expect("a batch");
-        assert_eq!(b.region_sequence().gdn, None);
+        assert_eq!(b.layout().sequences()[0].gdn, None);
         assert!(
-            b.layout().blocks(b.region_sequence()).is_empty(),
+            b.layout().blocks(&b.layout().sequences()[0]).is_empty(),
             "no KV, no blocks"
         );
     }
@@ -1337,12 +1432,21 @@ mod tests {
         );
     }
 
-    /// A tape with a KV cache or GDN layers holds one sequence; one with neither, one per row.
+    /// A tape with a KV cache or GDN layers holds its bucket's sequences: one in a prefill
+    /// bucket, one a row in a decode bucket, each then of one row; one with neither, one per row.
     #[test]
     fn a_batch_holds_what_its_regions_hold() {
         let (a, b) = ([1u32, 2], [3u32]);
+        let rows: Vec<u32> = (0..8).collect();
+        let eight: Vec<Sequence<'_>> = (0..8)
+            .map(|i| ids(&rows[i..i + 1], 0, &rows[i..i + 1], i as u32))
+            .collect();
+        let pools = Pools {
+            kv_blocks: 16,
+            gdn_slots: 8,
+        };
         for (kv, gdn) in [(true, false), (false, true), (true, true)] {
-            let t = tapes(&[8], Takes::Ids, kv, gdn);
+            let t = tapes(&[128], Takes::Ids, kv, gdn);
             let seqs = [ids(&a, 0, &[1], 0), ids(&b, 0, &[2], 1)];
             assert!(lay(t, &seqs).is_ok(), "kv={kv} gdn={gdn}: the layout");
             assert_eq!(
@@ -1354,12 +1458,132 @@ mod tests {
                 "kv={kv} gdn={gdn}"
             );
             assert_eq!(sequences_held(&t[0]), 1);
+            // A decode bucket: a sequence a row, each of one row.
+            let t = tapes(&[8], Takes::Ids, kv, gdn);
+            assert_eq!(sequences_held(&t[0]), 8);
+            let got = Batch::build(t, pools, NonEmpty::new(&eight).expect("eight"));
+            assert!(got.is_ok(), "kv={kv} gdn={gdn}: eight one-row sequences");
         }
         let t = tapes(&[8], Takes::Ids, false, false);
         assert_eq!(sequences_held(&t[0]), 8);
-        let rows: Vec<u32> = (0..8).collect();
         let eight: Vec<Sequence<'_>> = (0..8).map(|i| ids(&rows[i..i + 1], 0, &[], 0)).collect();
         assert!(batch(t, &eight).is_ok(), "eight one-row sequences");
+    }
+
+    /// In a decode bucket whose regions hold many sequences, a sequence of more than one row is
+    /// refused, naming it; a tape with neither region takes it.
+    #[test]
+    fn a_decode_buckets_sequences_are_one_row_each() {
+        let (one, two) = ([1u32], [2u32, 3]);
+        for (kv, gdn) in [(true, false), (false, true), (true, true)] {
+            let t = tapes(&[8], Takes::Ids, kv, gdn);
+            let seqs = [ids(&one, 0, &[1], 0), ids(&two, 0, &[2], 1)];
+            assert_eq!(
+                batch(t, &seqs),
+                Err(BatchError::OneRowSequences {
+                    sequence: 1,
+                    rows: 2,
+                    held: 8
+                }),
+                "kv={kv} gdn={gdn}"
+            );
+            let e = BatchError::OneRowSequences {
+                sequence: 1,
+                rows: 2,
+                held: 8,
+            };
+            assert!(e.to_string().contains("sequence 1 is 2 rows"), "{e}");
+        }
+        let t = tapes(&[8], Takes::Ids, false, false);
+        assert!(batch(t, &[ids(&one, 0, &[], 0), ids(&two, 0, &[], 0)]).is_ok());
+    }
+
+    /// An 8-row decode bucket (`S = 8`) of three one-row sequences: rows 0..3 are theirs, the
+    /// block table's, the KV sequence's and the GDN sequence's rows 0..3 theirs, rows 3..8
+    /// padding sequences (no block, `[0, 0]`, `[NO_SLOT, 0, 0, 0]`); each region exactly its
+    /// `SequenceRegion`.
+    #[test]
+    fn a_decode_bucket_writes_a_region_row_a_sequence() {
+        let t = tapes(&[8], Takes::Ids, true, true);
+        let seqs = [
+            ids(&[5], 10, &[4], 0),
+            ids(&[6], 0, &[7], 3),
+            ids(&[7], 64, &[2, 9], 1),
+        ];
+        let b = batch(t, &seqs).expect("three one-row sequences");
+        let l = b.layout();
+        let firsts: Vec<u32> = l.sequences().iter().map(|s| s.first_row).collect();
+        assert_eq!(firsts, [0, 1, 2], "sequence s at row s");
+        assert_eq!(l.input(), Input::TokenIds(&[5, 6, 7, 0, 0, 0, 0, 0]));
+        let mut want_slots = vec![4 * 64 + 10, 7 * 64, 9 * 64];
+        want_slots.resize(8, NO_SLOT);
+        assert_eq!(l.slots(), Some(&want_slots[..]));
+
+        let max = CUDA_MAX_BLOCKS_PER_SEQ as usize;
+        let mut table = vec![0u32; 8 * max + 5];
+        assert_eq!(b.block_table_rows(&mut table), Some(8 * max));
+        for (s, row) in table[..8 * max].chunks_exact(max).enumerate() {
+            let used: &[u32] = match s {
+                0 => &[4],
+                1 => &[7],
+                2 => &[2, 9],
+                _ => &[],
+            };
+            assert_eq!(&row[..used.len()], used, "row {s}'s blocks");
+            assert!(row[used.len()..].iter().all(|&e| e == NO_SLOT), "row {s}");
+        }
+        assert_eq!(table[8 * max..], [0; 5], "nothing past the region");
+
+        let mut seq = vec![7u32; 16];
+        assert_eq!(b.kv_sequence_rows(&mut seq), Some(16));
+        let mut want = vec![10, 1, 0, 1, 64, 1];
+        want.resize(16, 0);
+        assert_eq!(seq, want);
+
+        let mut gdn = vec![7u32; 32];
+        assert_eq!(b.gdn_sequence_rows(&mut gdn), Some(32));
+        let mut want = vec![0, 1, 0, 0, 3, 1, 1, 0, 1, 1, 0, 0];
+        for _ in 3..8 {
+            want.extend([NO_SLOT, 0, 0, 0]);
+        }
+        assert_eq!(gdn, want);
+    }
+
+    /// A bucket of one sequence writes one row of each region, today's bytes: the used
+    /// block-table entries then `NO_SLOT` to `max_blocks_per_seq`, `[prefix_len, q_len]` and
+    /// `[slot, q_len, fresh, 0]`; a tape without the region writes nothing.
+    #[test]
+    fn a_one_sequence_bucket_writes_todays_regions() {
+        let max = CUDA_MAX_BLOCKS_PER_SEQ as usize;
+        for m in [1, 128] {
+            let t = tapes(&[m], Takes::Ids, true, true);
+            let n = if m == 1 { 1 } else { 100 };
+            let rows = vec![9u32; n];
+            let b = batch(t, &[ids(&rows, 37, &[11, 3, 14], 2)]).expect("a batch");
+            let mut table = vec![0u32; max];
+            assert_eq!(b.block_table_rows(&mut table), Some(max));
+            // 38 tokens use one block, 137 three.
+            let used: &[u32] = if m == 1 { &[11] } else { &[11, 3, 14] };
+            let mut want = used.to_vec();
+            want.resize(max, NO_SLOT);
+            assert_eq!(table, want, "m={m}");
+            let mut seq = [0u32; 2];
+            assert_eq!(b.kv_sequence_rows(&mut seq), Some(2));
+            assert_eq!(seq, [37, n as u32], "m={m}");
+            let mut gdn = [0u32; 4];
+            assert_eq!(b.gdn_sequence_rows(&mut gdn), Some(4));
+            assert_eq!(gdn, [2, n as u32, 0, 0], "m={m}");
+            let fresh = batch(t, &[ids(&rows, 0, &[11, 3, 14], 2)]).expect("a first forward");
+            assert_eq!(fresh.gdn_sequence_rows(&mut gdn), Some(4));
+            assert_eq!(gdn, [2, n as u32, 1, 0], "m={m}: fresh");
+        }
+        let t = tapes(&[1], Takes::Ids, false, false);
+        let b = batch(t, &[ids(&[1], 0, &[], 0)]).expect("a batch");
+        let mut untouched = [7u32; 4];
+        assert_eq!(b.block_table_rows(&mut untouched), None);
+        assert_eq!(b.kv_sequence_rows(&mut untouched), None);
+        assert_eq!(b.gdn_sequence_rows(&mut untouched), None);
+        assert_eq!(untouched, [7; 4]);
     }
 
     /// Many sequences in one bucket: each its first row and length, its rows at its own

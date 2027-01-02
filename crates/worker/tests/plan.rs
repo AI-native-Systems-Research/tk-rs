@@ -396,12 +396,12 @@ fn plan_request(prompt: usize, decodes: usize) -> Vec<Planned> {
             assert_eq!(ids.len(), bucket_m as usize);
             assert_eq!(layout.positions()[0], start as u32);
             assert_eq!(
-                batch.region_sequence().gdn,
+                batch.layout().sequences()[0].gdn,
                 Some(GdnStart { slot: 0, fresh }),
                 "the door's start is the allocator's"
             );
             assert_eq!(
-                batch.region_sequence().q_len,
+                batch.layout().sequences()[0].q_len,
                 NonZeroU32::new(n as u32).unwrap()
             );
             Planned {
