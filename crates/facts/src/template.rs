@@ -327,6 +327,131 @@ pub struct Footprint {
 /// `tma_swizzle_allocator`: a swizzled box's base is 1024-aligned).
 pub const SMEM_ALIGN: u32 = 1024;
 
+/// The GDN decode (#83 3.4, `Template::GdnDecode`): a tile is one sequence's one key head and its
+/// `heads = nv / nk` value heads. Its consumer warpgroup runs the conv of the key head's q and k
+/// channels and its value heads' v channels, their gating and the l2 norms of q and k into the
+/// lane's exchange; then the scan over the value heads' f32 state, one `stage_rows × head_k` box a
+/// ring stage, each stage one consumer warp's (stage `i` of a tile warp `i % 4`'s: it reads the box
+/// into its registers and releases it alone); then each value head's gated norm. No two tiles share
+/// a conv ring or a state row, so a tile waits on no other. Its dims are the ones it is written
+/// for: `head_k` and `head_v` 128, conv kernel 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnDecodeShape {
+    pub head_k: u32,
+    pub head_v: u32,
+    pub conv_kernel: u32,
+    /// State rows a ring stage: one warp's `rt_fl<16, head_k>` tile, as `gdn_decode.cu`'s.
+    pub stage_rows: u32,
+}
+
+impl GdnDecodeShape {
+    /// The conv channels a tile runs: its key head's q and k, then its value heads' v.
+    pub const fn channels(&self, heads: u32) -> u32 {
+        2 * self.head_k + heads * self.head_v
+    }
+
+    /// Where the exchange holds a tile's f32 values ([`GdnExchange`]).
+    pub const fn exchange(&self, heads: u32) -> GdnExchange {
+        let o = self.channels(heads);
+        let gate = o + heads * self.head_v;
+        GdnExchange {
+            o,
+            gate,
+            end: gate + 2 * heads,
+        }
+    }
+
+    /// The most value heads a key head may have: the most whose tile's values fit the exchange.
+    pub const fn max_heads(&self) -> u32 {
+        let mut heads = 1;
+        while self.exchange(heads + 1).end * 4 <= EXCHANGE_BYTES {
+            heads += 1;
+        }
+        heads
+    }
+
+    /// Whether the template takes a GDN layer of `nk` key heads and `nv` value heads of these dims
+    /// and conv kernel: its own dims, `nv` whole key heads' value heads, at most
+    /// [`Self::max_heads`] a key head.
+    pub const fn takes(&self, nk: u32, nv: u32, head_k: u32, head_v: u32, kernel: u32) -> bool {
+        head_k == self.head_k
+            && head_v == self.head_v
+            && kernel == self.conv_kernel
+            && nk > 0
+            && nv > 0
+            && nv.is_multiple_of(nk)
+            && nv / nk <= self.max_heads()
+    }
+
+    /// The tiles of a step over `sequences` sequences: one a key head of each, sequence-major.
+    pub const fn tiles(&self, sequences: u32, nk: u32) -> u32 {
+        sequences * nk
+    }
+
+    /// The ring stages one tile loads: its value heads' state rows, `stage_rows` a stage.
+    pub const fn stages(&self, heads: u32) -> u32 {
+        heads * self.head_v / self.stage_rows
+    }
+
+    /// One stage's bytes: its box of f32 state, what its loads land.
+    pub const fn stage_bytes(&self) -> u32 {
+        self.stage_rows * self.head_k * 4
+    }
+
+    /// A state row's pitch in a stage, in bytes: its `head_k` f32 then 32 bytes, so the eight
+    /// rows a warp's lanes read at once (`rt_fl<16, 128>`'s rows `g` and `g + 8`) start eight
+    /// banks apart, and a 64-bit load of them takes its two wavefronts, no more. Each row is one
+    /// bulk copy.
+    pub const fn row_pitch(&self) -> u32 {
+        self.head_k * 4 + 32
+    }
+
+    /// The bytes a stage's rows span at their pitch.
+    pub const fn stage_span(&self) -> u32 {
+        self.stage_rows * self.row_pitch()
+    }
+
+    /// What one lane holds: B8's warps, B8's ring (stage `s`'s state box inside stage `s`'s
+    /// weight box), then the exchange past it: the gate/up pair's lane.
+    pub const fn footprint(&self) -> Footprint {
+        Footprint {
+            producer_warps: 1,
+            consumer_warps: 4,
+            smem: B8.footprint().smem + EXCHANGE_BYTES,
+        }
+    }
+}
+
+/// A GDN decode tile's f32 values in the lane's exchange, by their first float: the conv's
+/// outputs (q, then k, then each value head's v) at 0, overwritten by q̂ and k̂ once normed; each
+/// value head's scan outputs at `o`; each value head's `g` then each one's `β` at `gate`. `end`
+/// is the floats a tile takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnExchange {
+    pub o: u32,
+    pub gate: u32,
+    pub end: u32,
+}
+
+/// The GDN decode's shape: qwen3.5's dims, a warp's 16-row state tile a stage.
+pub const GDN_DECODE: GdnDecodeShape = GdnDecodeShape {
+    head_k: 128,
+    head_v: 128,
+    conv_kernel: 4,
+    stage_rows: 16,
+};
+
+const _: () = assert!(
+    GDN_DECODE.stage_span() <= B8.weight_bytes()
+        && GDN_DECODE.row_pitch().is_multiple_of(16)
+        && (GDN_DECODE.head_k * 4).is_multiple_of(16)
+        && (GDN_DECODE.head_v / GDN_DECODE.stage_rows).is_multiple_of(B8.stages)
+        && GDN_DECODE.footprint().consumer_warps == B8.stages
+        && GDN_DECODE.footprint().smem == GATE_UP_FOOTPRINT.smem,
+    "a state stage lies inside B8's weight box of its stage, each row one bulk copy; a value head's stages \
+     are whole rounds of the ring, so consumer warp `w` owns stage `w` of the play's every round"
+);
+
 /// How many lanes of a template one SM runs at once: the most that fit the executor's warp roles
 /// and its shared memory, at least one. The warp colouring (#64) gives each tile a lane below
 /// this, and the executor runs one ring per lane.
@@ -435,6 +560,9 @@ pub const B8_BF16_LANES: Lanes = Lanes::new(&B8_BF16.footprint(), &H100_WARP_SPE
 pub const B8_BF16_WIDE_LANES: Lanes =
     Lanes::new(&B8_BF16_WIDE.footprint(), &H100_WARP_SPEC, &H100_SXM);
 
+/// The GDN decode's lanes: two.
+pub const GDN_DECODE_LANES: Lanes = Lanes::new(&GDN_DECODE.footprint(), &H100_WARP_SPEC, &H100_SXM);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +661,35 @@ mod tests {
         );
         assert_eq!((GemvElem::E4m3.bytes(), GemvElem::Bf16.bytes()), (1, 2));
         assert!(GemvElem::E4m3.scaled() && !GemvElem::Bf16.scaled());
+    }
+
+    #[test]
+    fn a_gdn_tile_is_a_sequences_key_head_within_one_lane() {
+        let g = GDN_DECODE;
+        // The 27B (nk 16, nv 48) and the 35B (nk 16, nv 32).
+        assert!(g.takes(16, 48, 128, 128, 4) && g.takes(16, 32, 128, 128, 4));
+        assert_eq!((g.stages(3), g.stages(2)), (24, 16));
+        assert_eq!((g.tiles(1, 16), g.tiles(64, 16)), (16, 1024));
+        assert_eq!(
+            g.exchange(3),
+            GdnExchange {
+                o: 640,
+                gate: 1024,
+                end: 1030
+            }
+        );
+        assert_eq!(g.max_heads(), 6);
+        assert_eq!((g.stage_bytes(), g.stage_span()), (8192, 8704));
+        assert_eq!(g.footprint().smem, 98_304 + 8192);
+        assert_eq!(GDN_DECODE_LANES.get(), 2);
+        // The near-misses: a dim, the conv kernel, heads that do not divide or overflow the
+        // exchange, no key head.
+        assert!(!g.takes(16, 48, 128, 256, 4));
+        assert!(!g.takes(16, 48, 64, 128, 4));
+        assert!(!g.takes(16, 48, 128, 128, 3));
+        assert!(!g.takes(16, 40, 128, 128, 4));
+        assert!(g.takes(16, 96, 128, 128, 4) && !g.takes(16, 112, 128, 128, 4));
+        assert!(!g.takes(0, 48, 128, 128, 4) && !g.takes(16, 0, 128, 128, 4));
     }
 
     #[test]

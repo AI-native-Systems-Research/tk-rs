@@ -25,7 +25,7 @@ use crate::step::{
     SiluMulBf16, gdn_conv_dim, gdn_scratch, gemv_bf16_takes, gemv_tc_takes, quant_chain,
     sort_index_regions,
 };
-use crate::template::{B8_WIDE, GemvRows};
+use crate::template::{B8_WIDE, GDN_DECODE, GemvRows};
 
 /// Bytes per activation element: CUDA's activations are bf16.
 pub const CUDA_ACT_BYTES: u64 = 2;
@@ -861,6 +861,11 @@ pub enum TapeError {
     /// its kernels would address the state pool with other strides than the worker allocated it
     /// with.
     GdnStepGeometry { step: usize },
+    /// The `step`-th step is a GDN decode the megakernel's template does not take
+    /// (`template::GDN_DECODE.takes`): other dims or conv kernel, or more value heads a key head
+    /// than its tile holds; or one whose rows are not its bucket's, or a bucket past the decode
+    /// buckets' rows ([`DECODE_MAX_ROWS`]).
+    GdnDecodeShape { step: usize },
     /// The tape's own GDN geometry is one the kernels do not take: `conv_kernel` outside
     /// [`GDN_CONV_KERNEL_RANGE`] (0 included, which `GdnStateLayout::new` asserts against), no
     /// key or value heads, value heads not a whole number per key head, `head_k` not
@@ -1233,6 +1238,11 @@ impl std::fmt::Display for TapeError {
             Self::GdnStepGeometry { step } => write!(
                 f,
                 "step {step}'s heads, head dims or conv kernel are not the tape's GDN geometry"
+            ),
+            Self::GdnDecodeShape { step } => write!(
+                f,
+                "step {step} is a GDN decode the megakernel's template does not take: its \
+                 geometry, or its rows, are not a decode bucket's one key head a tile"
             ),
             Self::GdnGeometry {
                 num_k_heads,
@@ -1922,8 +1932,9 @@ impl CudaTape {
                     false => Err(TapeError::KvStepGeometry { step }),
                 }
             }
-            // The one-launch decode (#1049) is the GDN step's geometry and sequence, and reads
-            // or writes no scratch, so its scratch offset is the tape's (it names one).
+            // The decode (the megakernel's `Template::GdnDecode`) is the GDN step's geometry and
+            // sequence, and reads or writes no scratch, so its scratch offset is the tape's (it
+            // names one). A step reads the bucket's whole sequence region, a row a sequence.
             CudaStep::GatedDeltaNet(GdnPrefillBf16 { gdn: g @ GatedDeltaNetBf16 {
                     sequence,
                     scratch,
@@ -1954,7 +1965,7 @@ impl CudaTape {
                 };
                 let seq = ArenaSpan {
                     offset: sequence,
-                    bytes: GDN_SEQUENCE_BYTES,
+                    bytes: SequenceRegion::gdn_sequence(self.bucket_m).bytes(),
                 };
                 let Some(gdn) = self.gdn else {
                     return Err(mismatch(Region::GdnSequence, seq, None));
@@ -1969,6 +1980,12 @@ impl CudaTape {
                     )
                 {
                     return Err(TapeError::GdnStepGeometry { step });
+                }
+                if let CudaStep::GdnDecode(g) = *s {
+                    let takes = GDN_DECODE.takes(num_k_heads, num_v_heads, head_k, head_v, conv_kernel);
+                    if !takes || g.rows != self.bucket_m || g.rows > DECODE_MAX_ROWS {
+                        return Err(TapeError::GdnDecodeShape { step });
+                    }
                 }
                 if gdn.sequence != seq {
                     return Err(mismatch(Region::GdnSequence, seq, Some(gdn.sequence)));
@@ -4171,8 +4188,8 @@ mod tests {
 
     /// A legacy step reading a per-sequence region in a bucket of eight sequences: the decode
     /// attention (the block table, first of its region reads), the last-row gather (the KV
-    /// sequence) and the GDN decode (its state layer's slot, the GDN sequence). Each is refused
-    /// wherever it stands; the tape without it validates.
+    /// sequence) and the four-launch GDN step (its state layer's slot, the GDN sequence). Each is
+    /// refused wherever it stands; the tape without it validates.
     #[test]
     fn a_legacy_sequence_reader_is_refused_in_a_bucket_of_many_sequences() {
         let regions = s8_regions();
@@ -4196,14 +4213,14 @@ mod tests {
             rows: 8,
             cols: 256,
         });
-        let gdn = CudaStep::GdnDecode(GatedDeltaNetBf16 {
+        let gdn = CudaStep::GatedDeltaNet(GdnPrefillBf16::of(GatedDeltaNetBf16 {
             z: ArenaOffset(4096),
             a: ArenaOffset(4608),
             b: ArenaOffset(4864),
             out: ArenaOffset(5120),
             rows: 8,
             ..gdn_step(0, S8_GDN_SEQ, S8_GDN_SCRATCH)
-        });
+        }));
         for (reader, region) in [
             (CudaStep::AttnDecode(attn), Region::BlockTable),
             (gather, Region::Sequence),
@@ -4223,6 +4240,180 @@ mod tests {
             }
         }
         assert_eq!(s8_tape(regions, &[S8_ADD, S8_ADD]).validate(), Ok(()));
+    }
+
+    /// The 35B's GDN geometry at `S = 8`: `qkv [8, 8192]` at 0, `z` and `out [8, 4096]`, `a` and
+    /// `b [8, 32]`, the 128-byte sequence region and the scratch, each 256-aligned.
+    const S8_GDN35_SEQ: u64 = 263_168;
+    const S8_GDN35_SCRATCH: u64 = 263_424;
+    const S8_GDN35_SCRATCH_BYTES: u64 = 395_264;
+    const S8_GDN35_BUNDLE: u64 = 132_096;
+    const GDN35: GdnTape = GdnTape {
+        layers: &[0],
+        num_k_heads: 16,
+        num_v_heads: 32,
+        head_k: 128,
+        head_v: 128,
+        conv_kernel: 4,
+        sequence: span(S8_GDN35_SEQ, 128),
+        scratch: span(S8_GDN35_SCRATCH, S8_GDN35_SCRATCH_BYTES),
+    };
+
+    fn gdn35_decode(m: u32) -> GatedDeltaNetBf16 {
+        GatedDeltaNetBf16 {
+            qkv: ArenaOffset(0),
+            z: ArenaOffset(131_072),
+            a: ArenaOffset(196_608),
+            b: ArenaOffset(197_120),
+            bundle: WeightIx(1),
+            out: ArenaOffset(197_632),
+            scratch: ArenaOffset(S8_GDN35_SCRATCH),
+            sequence: ArenaOffset(S8_GDN35_SEQ),
+            layer: 0,
+            rows: m,
+            num_k_heads: 16,
+            num_v_heads: 32,
+            head_k: 128,
+            head_v: 128,
+            conv_kernel: 4,
+            eps_bits: 1e-6f32.to_bits(),
+        }
+    }
+
+    /// An `S = 8` tape of `steps` over [`GDN35`], its megakernel segments `mega`.
+    fn s8_gdn35_tape(steps: &[CudaStep], gdn: GdnTape, mega: &'static [MegaSegment]) -> CudaTape {
+        CudaTape {
+            bucket_m: 8,
+            arena: ArenaLayout {
+                colour_bytes: &[131_072, 65_536, 512, 512, 65_536],
+                colour_offsets: &[0, 131_072, 196_608, 197_120, 197_632],
+                total_bytes: S8_GDN35_SCRATCH + S8_GDN35_SCRATCH_BYTES,
+            },
+            input: TapeInput::Hidden(span(0, 131_072)),
+            result: span(197_632, 65_536),
+            weight_bytes: &[0, S8_GDN35_BUNDLE],
+            steps: Box::leak(steps.to_vec().into_boxed_slice()),
+            rotary: None,
+            kv: None,
+            gdn: Some(gdn),
+            moe: None,
+            rotary_local: None,
+            gemv_scratch: None,
+            greedy: None,
+            mega,
+        }
+    }
+
+    /// `step`'s one-step megakernel segment, at its template's tiles and stages.
+    fn ported_segment(step: &CudaStep) -> &'static [MegaSegment] {
+        use crate::program::MegaStep;
+        let p = template_of(step).expect("a ported step");
+        Box::leak(Box::new([MegaSegment {
+            steps: Box::leak(Box::new([MegaStep {
+                step: 0,
+                template: p.template,
+                tiles: p.tiles,
+                stages: p.stages,
+                level: 0,
+                arrives: None,
+                waits: &[],
+            }])),
+            counters: &[],
+            streams: &[],
+            lanes: &[],
+        }]))
+    }
+
+    /// The GDN decode is ported (#83 3.4): a tile a key head of each sequence, each tile its value
+    /// heads' 16-row state boxes, at every decode bucket. At `S = 8` it validates in its segment,
+    /// where a legacy GDN step is refused; it is refused as a legacy step left to the chain.
+    #[test]
+    fn the_gdn_decode_is_a_megakernel_step_at_every_decode_bucket() {
+        use crate::program::Template;
+        for (m, tiles) in [(1, 16), (8, 128), (16, 256), (32, 512), (64, 1024)] {
+            let p = template_of(&CudaStep::GdnDecode(gdn35_decode(m))).expect("ported");
+            assert_eq!(
+                (p.template, p.tiles, p.stages),
+                (Template::GdnDecode, tiles, 16)
+            );
+        }
+        let g27 = GatedDeltaNetBf16 {
+            num_v_heads: 48,
+            ..gdn35_decode(1)
+        };
+        assert_eq!(
+            template_of(&CudaStep::GdnDecode(g27)).map(|p| p.stages),
+            Some(24)
+        );
+        let step = CudaStep::GdnDecode(gdn35_decode(8));
+        let seg = ported_segment(&step);
+        assert_eq!(s8_gdn35_tape(&[step], GDN35, seg).validate(), Ok(()));
+        assert_eq!(
+            s8_gdn35_tape(&[step], GDN35, &[]).validate(),
+            Err(TapeError::Mega { step: 0 })
+        );
+    }
+
+    /// The near-misses `validate` refuses a GDN decode for: a geometry its template does not take
+    /// (the tape's own, so only that refusal names it), rows other than its bucket's, and a
+    /// sequence region of another bucket's sequences.
+    #[test]
+    fn a_gdn_decode_the_template_does_not_take_is_refused() {
+        let shaped = |g: GatedDeltaNetBf16, gdn: GdnTape| {
+            let step = CudaStep::GdnDecode(g);
+            s8_gdn35_tape(&[step], gdn, ported_segment(&step)).validate()
+        };
+        // A conv kernel of 3: the same operands, a smaller bundle, a ring the template is not.
+        let k3 = GdnTape {
+            conv_kernel: 3,
+            ..GDN35
+        };
+        let g = GatedDeltaNetBf16 {
+            conv_kernel: 3,
+            ..gdn35_decode(8)
+        };
+        assert!(template_of(&CudaStep::GdnDecode(g)).is_some());
+        assert_eq!(shaped(g, k3), Err(TapeError::GdnDecodeShape { step: 0 }));
+        // Seven value heads a key head overflow the tile's exchange: one key head of seven, in
+        // the same arena (`conv_dim` 256 + 7 · 128 = 1,152 < 8,192).
+        let sc = gdn_scratch(8, 1152, 7, 896)
+            .expect("the scratch fits")
+            .bytes;
+        let wide = GdnTape {
+            num_k_heads: 1,
+            num_v_heads: 7,
+            scratch: span(S8_GDN35_SCRATCH, sc),
+            ..GDN35
+        };
+        let g = GatedDeltaNetBf16 {
+            num_k_heads: 1,
+            num_v_heads: 7,
+            ..gdn35_decode(8)
+        };
+        assert!(!GDN_DECODE.takes(1, 7, 128, 128, 4) && GDN_DECODE.takes(1, 6, 128, 128, 4));
+        let g = GatedDeltaNetBf16 {
+            scratch: ArenaOffset(S8_GDN35_SCRATCH),
+            ..g
+        };
+        assert_eq!(shaped(g, wide), Err(TapeError::GdnDecodeShape { step: 0 }));
+        // One row in a bucket of eight.
+        assert_eq!(
+            shaped(gdn35_decode(1), GDN35),
+            Err(TapeError::GdnDecodeShape { step: 0 })
+        );
+        // A step naming one sequence's row of the bucket's eight.
+        let one = GdnTape {
+            sequence: span(S8_GDN35_SEQ, 16),
+            ..GDN35
+        };
+        assert_eq!(
+            shaped(gdn35_decode(8), one),
+            Err(TapeError::GdnRegionShape {
+                region: Region::GdnSequence,
+                span: span(S8_GDN35_SEQ, 16),
+                want: 128,
+            })
+        );
     }
 
     // ── Display, and the checks #830 added ─────────────────────────
@@ -4368,6 +4559,7 @@ mod tests {
                 tape: None,
             },
             TapeError::GdnStepGeometry { step: 1 },
+            TapeError::GdnDecodeShape { step: 1 },
             TapeError::GdnGeometry {
                 num_k_heads: 16,
                 num_v_heads: 16,
@@ -4459,6 +4651,7 @@ mod tests {
                 | TapeError::GdnLayer { .. }
                 | TapeError::GdnRegionMismatch { .. }
                 | TapeError::GdnStepGeometry { .. }
+                | TapeError::GdnDecodeShape { .. }
                 | TapeError::GdnGeometry { .. }
                 | TapeError::MoeGeometry
                 | TapeError::MoeRegionOutside { .. }

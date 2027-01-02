@@ -59,6 +59,35 @@ impl Move for i32 {
     }
 }
 
+/// `move<float2>`: `{x, y}`, one 8-byte access.
+pub mod float2 {
+    use cuda_device::ptx_asm;
+
+    /// `move<float2>::lds(dst, src)`.
+    #[inline(always)]
+    pub unsafe fn lds(src: u32) -> [f32; 2] {
+        let (x, y): (f32, f32);
+        unsafe {
+            ptx_asm!(
+                "ld.shared.v2.f32 {%0, %1}, [%2];\n",
+                out("=f") x, out("=f") y, in("r") src,
+            )
+        };
+        [x, y]
+    }
+
+    /// `move<float2>::stg(dst, src)`.
+    #[inline(always)]
+    pub unsafe fn stg(dst: *mut [f32; 2], src: [f32; 2]) {
+        unsafe {
+            ptx_asm!(
+                "st.global.v2.f32 [%2], {%0, %1};\n",
+                in("f") src[0], in("f") src[1], in("l") dst,
+            )
+        };
+    }
+}
+
 /// `move<float4>`: `{x, y, z, w}`, one 16-byte access.
 pub mod float4 {
     use cuda_device::ptx_asm;

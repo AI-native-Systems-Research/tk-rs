@@ -255,7 +255,7 @@ kernel_consts! {
     CUDA_FP8_EXPERT_TILE_ROWS: u32 = 64;
     /// A slot of the slot mapping or the block table that is not one: a padding row, or an unused
     /// block-table entry.
-    NO_SLOT: u32 = u32::MAX;
+    NO_SLOT: u32 = ::scratchy_target_cuda_facts::executor::NO_SLOT;
     /// The one-row norm's column granule and widest row (FP8 S8 N3, `kernels/rms_norm_quant_row.cu`:
     /// 16 warps × 2 chunks of 256 columns), which [`norm_row_takes`](crate::step::norm_row_takes)
     /// picks it by.

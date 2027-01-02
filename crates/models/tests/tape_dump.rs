@@ -428,7 +428,11 @@ fn step_record(s: &CudaStep) -> Value {
             gdn(&g.gdn),
             json!({"gdn_scan_is_recurrent": g.scan == GdnScan::Recurrent}),
         ),
-        CudaStep::GdnDecode(g) => ("gdn_decode", gdn(g), Value::Null),
+        CudaStep::GdnDecode(g) => (
+            "the megakernel's GDN decode (gdn_decode, a key head of each sequence a tile)",
+            gdn(g),
+            Value::Null,
+        ),
         CudaStep::RouterLogits(r) => (
             "router logits (the stored matmul)",
             json!({"x": off(r.x), "bundle": wix(r.bundle), "weight": moe_weight(r.weight),

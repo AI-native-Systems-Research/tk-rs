@@ -196,7 +196,9 @@ pub fn check_with(
                                     for op in tile.per_stage.iter().filter(|o| o.role() == role) {
                                         match op {
                                             DeviceOp::TmaLoad => acts.push(Act::Load { load: j }),
-                                            DeviceOp::Wgmma => acts.push(Act::Use { load: j }),
+                                            DeviceOp::Wgmma | DeviceOp::Scan => {
+                                                acts.push(Act::Use { load: j })
+                                            }
                                             _ => {}
                                         }
                                     }

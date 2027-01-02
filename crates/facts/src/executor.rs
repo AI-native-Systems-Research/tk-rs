@@ -11,7 +11,8 @@
 //!   [`lane_slot`] is its index.
 //! - **Steps.** Per step of the segment, by its place in the segment, its template's operands, one
 //!   [`STEP_BYTES`] record each, its first word its [`TemplateId`]: a [`GemvTcArgs`] for a GEMV
-//!   or a gate/up pair, a [`QuantActArgs`] for the act's quantization.
+//!   or a gate/up pair, a [`QuantActArgs`] for the act's quantization, a [`GdnDecodeArgs`] for
+//!   the GDN decode.
 //! - **Counters.** One `u32` grid counter per counter of the segment, never reset, and its
 //!   arrivals a launch; one epoch per SM, the launches that SM has played: a wait's target is
 //!   [`target`] of the two.
@@ -26,7 +27,7 @@ use crate::machine::{BarrierClass, H100_SXM, H100_WARP_SPEC, WarpRole};
 use crate::template::{
     ACT_QUANT, ACT_QUANT_LANES, B8, B8_BF16, B8_BF16_LANES, B8_BF16_WIDE, B8_BF16_WIDE_LANES,
     B8_LANES, B8_WIDE, B8_WIDE_LANES, Footprint, GATE_UP_BOX_COLS, GATE_UP_FOOTPRINT,
-    GATE_UP_LANES, GATE_UP_ROWS, GemvTcShape, SMEM_ALIGN,
+    GATE_UP_LANES, GATE_UP_ROWS, GDN_DECODE, GDN_DECODE_LANES, GemvTcShape, SMEM_ALIGN,
 };
 use crate::tma::TileBox;
 
@@ -38,7 +39,8 @@ const _: () = assert!(
         && GATE_UP_LANES.get() == LANES
         && ACT_QUANT_LANES.get() == LANES
         && B8_BF16_LANES.get() == LANES
-        && B8_BF16_WIDE_LANES.get() == LANES,
+        && B8_BF16_WIDE_LANES.get() == LANES
+        && GDN_DECODE_LANES.get() == LANES,
     "every template runs the executor's lanes"
 );
 
@@ -75,7 +77,8 @@ const _: () = assert!(
         && B8_WIDE.footprint().smem <= LANE_FOOTPRINT.smem
         && B8_BF16.footprint().smem <= LANE_FOOTPRINT.smem
         && B8_BF16_WIDE.footprint().smem <= LANE_FOOTPRINT.smem
-        && ACT_QUANT.footprint().smem <= LANE_FOOTPRINT.smem,
+        && ACT_QUANT.footprint().smem <= LANE_FOOTPRINT.smem
+        && GDN_DECODE.footprint().smem <= LANE_FOOTPRINT.smem,
     "every template's lane fits the executor's"
 );
 
@@ -235,6 +238,8 @@ pub enum TemplateId {
     GemvBf16Narrow = 10,
     /// [`Self::GemvBf16`] over `template::B8_BF16_WIDE`'s box.
     GemvBf16Wide = 11,
+    /// The GDN decode (`template::GDN_DECODE`, #83 3.4): a tile is one sequence's one key head.
+    GdnDecode = 12,
 }
 
 /// The bytes of one step's operands: every template's record is this size.
@@ -249,6 +254,10 @@ const _: () = assert!(
         && B8_BF16.stages == RING_STAGES
         && B8_BF16_WIDE.stages == RING_STAGES
 );
+
+/// A GDN sequence row's slot when it is a padding sequence's (`[NO_SLOT, 0, 0, 0]`), and a KV
+/// slot or block id that is none.
+pub const NO_SLOT: u32 = u32::MAX;
 
 /// The gate/up pair's act codes (`step::GatedOp::code`, which the runtime holds to them): SwiGLU's
 /// `silu(gate) · up` and GeGLU's `gelu_tanh(gate) · up`.
@@ -390,8 +399,45 @@ pub struct QuantActArgs {
     pub _pad: [u64; 17],
 }
 
+/// One GDN decode step's operands (`template::GDN_DECODE`): its geometry (`nk` key heads, `nv`
+/// value heads, `heads = nv / nk` a key head, the conv's `conv_dim` channels), the query scale and
+/// the gated norm's `eps`; the GDN sequence region (`[S, 4]` u32, `[slot, q_len, fresh, 0]` a
+/// sequence); its arena operands, each `[S, ·]` bf16 (`qkv [S, conv_dim]`, `z` and `out
+/// [S, nv · head_v]`, `a` and `b [S, nv]`); its weight bundle's parts (`step::gdn_bundle`, all
+/// f32: `conv1d [conv_dim, K]`, `a_log` and `dt_bias [nv]`, `norm [head_v]`); and its layer's
+/// state buffers, slot `slot`'s conv ring `[conv_dim, K − 1]` at `slot · conv_dim · (K − 1)` f32
+/// and its state `[nv, head_v, head_k]` at `slot · nv · head_v · head_k`. Tile `t` is sequence
+/// `t / nk`'s key head `t % nk`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnDecodeArgs {
+    pub template: u32,
+    pub nk: u32,
+    pub nv: u32,
+    pub heads: u32,
+    pub conv_dim: u32,
+    pub scale: f32,
+    pub eps: f32,
+    pub _pad0: u32,
+    pub sequence: u64,
+    pub qkv: u64,
+    pub z: u64,
+    pub a: u64,
+    pub b: u64,
+    pub out: u64,
+    pub conv1d: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub norm: u64,
+    pub conv_state: u64,
+    pub ssm_state: u64,
+    pub _pad: [u64; 8],
+}
+
 const _: () = assert!(
-    size_of::<GemvTcArgs>() == STEP_BYTES && size_of::<QuantActArgs>() == STEP_BYTES,
+    size_of::<GemvTcArgs>() == STEP_BYTES
+        && size_of::<QuantActArgs>() == STEP_BYTES
+        && size_of::<GdnDecodeArgs>() == STEP_BYTES,
     "every template's operands are one record size"
 );
 

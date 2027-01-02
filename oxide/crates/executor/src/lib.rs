@@ -46,10 +46,16 @@
 //!   `act_quant_fp8.cu` computes it: every tile takes its row's amax from its pair's partials,
 //!   then `fp8_scale` and each element's `fp8_quant_pre` and e4m3 cast over its 2,048 columns.
 //!
+//! - **The GDN decode** (`Template::GdnDecode`, #83 3.4, [`gdn`]): `gdn_decode.cu`'s stages for
+//!   one sequence's one key head, its value heads' state streamed through the lane's ring.
+//!
 //! [`executor_near_miss`] is the template ABI's near-miss (E5): the same executor whose B8 skips
-//! its internal ring release on a data predicate (a tile whose first weight scale is 0). Its waits
+//! its internal ring release on a data predicate (a tile whose first weight scale is 0), and whose
+//! GDN decode skips its stages' releases for a tile whose key head's first q value is +0. Its waits
 //! are bounded, so the hang the skip causes is reported, never waited out.
 #![no_std]
+
+mod gdn;
 
 use cuda_device::shared::{DynamicSharedArray, SharedArray, cvta_generic_to_shared_u32};
 use cuda_device::{kernel, launch_bounds, ptx_asm, thread, warp};
@@ -58,9 +64,9 @@ use scratchy_target_cuda_facts::counter::Target;
 use scratchy_target_cuda_facts::executor::{
     ACT_GELU, ACT_SILU, CHUNK, CHUNK_BYTES, FOLD_LANDING, GATE_UP_WEIGHT, GEMV_BF16_ACT,
     GEMV_BF16_WEIGHT, GEMV_BF16_WIDE_ACT, GEMV_BF16_WIDE_WEIGHT, GEMV_TC_ACT, GEMV_TC_WEIGHT,
-    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GemvTcArgs, LANE_FOOTPRINT, LANES, MAP_BYTES,
-    OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM, STEP_BYTES,
-    THREADS, TemplateId, amax_parts, lane_slot, target,
+    GEMV_TC_WIDE_ACT, GEMV_TC_WIDE_WEIGHT, GdnDecodeArgs, GemvTcArgs, LANE_FOOTPRINT, LANES,
+    MAP_BYTES, OP_READERS, OP_WORDS, OpCode, PREFETCH_LINE, QuantActArgs, RING_STAGES, SMEM,
+    STEP_BYTES, THREADS, TemplateId, amax_parts, lane_slot, target,
 };
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
@@ -253,6 +259,7 @@ const _: () = assert!(
 const _: () = assert!(
     core::mem::size_of::<GemvTcArgs>() == STEP_BYTES
         && core::mem::size_of::<QuantActArgs>() == STEP_BYTES
+        && core::mem::size_of::<GdnDecodeArgs>() == STEP_BYTES
 );
 const _: () = assert!(THREADS == 384, "launch_bounds' block is THREADS");
 const _: () = assert!(H100_WARP_SPEC.first_warp(WarpRole::Producer) == 0);
@@ -1183,6 +1190,13 @@ unsafe fn play<const NEAR: bool, const ROLE: u32>(
                     );
                 } else if template == TemplateId::QuantAct as u32 && ROLE == CONSUMER {
                     quant_consume(l, args.cast::<QuantActArgs>(), (b, n));
+                } else if template == TemplateId::GdnDecode as u32 {
+                    let g = args.cast::<GdnDecodeArgs>();
+                    if ROLE == PRODUCER {
+                        gdn::produce::<NEAR>(l, g, tiles, &mut issued);
+                    } else {
+                        gdn::consume::<NEAR>(l, g, tiles);
+                    }
                 }
             } else if role == ROLE {
                 if code == OpCode::Wait as u32 {
@@ -1372,7 +1386,8 @@ pub unsafe fn executor(
 }
 
 /// [`executor`] with the ring templates' near-miss: a consumer skips its ring release for a tile
-/// whose first weight scale is 0 (a bf16 GEMV's: whose first weight element is `+0`), and every
+/// whose first weight scale is 0 (a bf16 GEMV's: whose first weight element is `+0`; a GDN
+/// decode's: whose key head's first q value is `+0`), and every
 /// ring and counter wait is bounded; it prefetches no head. `stalls[sm]` is 1 when SM `sm` saw a
 /// wait run past the bound (the skip's hang), else 0.
 #[kernel]

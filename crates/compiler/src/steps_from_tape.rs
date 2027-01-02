@@ -29,9 +29,8 @@ use scratchy_target_cuda::step::{
     EMBED_BF16_COLS, EmbedBf16, ExpertCombineBf16, ExpertGateUpActBf16, ExpertGateUpGemvBf16,
     ExpertGemmBf16, ExpertGemvBf16, ExpertGemvSplitBf16, ExpertProjection, ExpertSortBf16,
     GATE_APPLY_BF16_COLS, GATE_SCALE_BF16_COLS, GATE_SPLIT_BF16_HEAD_DIM,
-    GATE_SPLIT_BF16_HEAD_MULTIPLE, GATHER_LAST_ROW_BF16_COLS, GDN_CONV_KERNEL_RANGE,
-    GDN_DECODE_HEAD_VS, GDN_DECODE_MAX_HEADS, GDN_GATING_NV_MULTIPLE, GDN_HEAD_K, GDN_HEAD_V_MAX,
-    GDN_HEAD_V_MULTIPLE, GEMM_BF16_TILE, GEMM_COL64_TILE, GEMM_FP8_K_MULTIPLE,
+    GATE_SPLIT_BF16_HEAD_MULTIPLE, GATHER_LAST_ROW_BF16_COLS, GDN_CONV_KERNEL_RANGE, GDN_HEAD_K,
+    GDN_HEAD_V_MAX, GDN_HEAD_V_MULTIPLE, GEMM_BF16_TILE, GEMM_COL64_TILE, GEMM_FP8_K_MULTIPLE,
     GEMM_NARROW_BF16_MAX_N, GEMM_NARROW_BF16_MULTIPLE, GEMM_NARROW_BF16_ONE, GEMV_BF16_MULTIPLE,
     GateApplyBf16, GateScaleBf16, GateSplitBf16, GateUpActBf16, GateUpKernel, GatedDeltaNetBf16,
     GatedOp, GatherLastRowBf16, GdnPrefillBf16, GemmBf16, GemmGroupBf16, GemvBf16, GemvSplit,
@@ -41,7 +40,8 @@ use scratchy_target_cuda::step::{
     RopeBf16, RopeQ, RouteProgram, RouterLogitsBf16, SCALE_BF16_COLS, SILU_MUL_BF16_COLS,
     SOFT_CAP_BF16_COLS, ScaleBf16, SiluMulBf16, SoftCapBf16,
 };
-use scratchy_target_cuda::tape::{ArenaOffset, MoeTape, WeightIx};
+use scratchy_target_cuda::tape::{ArenaOffset, DECODE_MAX_ROWS, MoeTape, WeightIx};
+use scratchy_target_cuda::template::GDN_DECODE;
 
 use crate::canonical::{
     ArenaRefusal, AttnShapeRule, CanonicalRefusal, EmbedShapeRule, GateShapeRule, GdnRegions,
@@ -137,10 +137,11 @@ pub fn lower_step(
             *mask,
             computes,
         ),
-        // A one-row bucket's GDN step is one launch (#1049, `kernels/gdn_decode.cu`) when the
-        // decode kernel takes its geometry; else, and at every prefill bucket, the four.
+        // A decode bucket's GDN step is the megakernel's GDN decode (#83 3.4, a key head of each
+        // sequence a tile) when its template takes the geometry; else, and at every prefill
+        // bucket, the four launches.
         L::GatedDeltaNet => gated_delta_net(cx, s).map(|g| match cx.tokens {
-            Some(1) if gdn_decode_takes(&g) => CudaStep::GdnDecode(g),
+            Some(m) if m <= DECODE_MAX_ROWS && gdn_decode_takes(&g) => CudaStep::GdnDecode(g),
             Some(_) | None => CudaStep::GatedDeltaNet(GdnPrefillBf16::of(g)),
         }),
         L::RouterLogits { experts, router } => {
@@ -1457,16 +1458,16 @@ pub fn gdn_bundle_layer(bindings: &[SourceBinding], s: &TapeStep<'_>) -> Option<
     }
 }
 
-/// Whether the one-launch GDN decode takes `g`'s geometry (its launcher's rule, beyond the four
-/// launchers'): `head_v` one of [`GDN_DECODE_HEAD_VS`], and one CTA per value head, a key head's `nv / nk` CTAs one
-/// cluster, at most [`GDN_DECODE_MAX_HEADS`] of them, `nv` whole 16-head gating chunks (FP8 S8 D1:
-/// the 27B's three value heads a key head now take it).
+/// Whether the megakernel's GDN decode takes `g`'s geometry (`template::GDN_DECODE`'s rule: its
+/// dims and conv kernel, a key head's value heads within its tile).
 fn gdn_decode_takes(g: &GatedDeltaNetBf16) -> bool {
-    let heads = g.num_v_heads / g.num_k_heads.max(1);
-    GDN_DECODE_HEAD_VS.contains(&g.head_v)
-        && g.num_v_heads.is_multiple_of(g.num_k_heads.max(1))
-        && (1..=GDN_DECODE_MAX_HEADS).contains(&heads)
-        && g.num_v_heads.is_multiple_of(GDN_GATING_NV_MULTIPLE)
+    GDN_DECODE.takes(
+        g.num_k_heads,
+        g.num_v_heads,
+        g.head_k,
+        g.head_v,
+        g.conv_kernel,
+    )
 }
 
 /// `GatedDeltaNet(qkv, z, a, b, bundle)` as one prefill chunk of the Gated-DeltaNet layer: four

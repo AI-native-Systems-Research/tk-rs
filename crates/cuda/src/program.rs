@@ -27,10 +27,11 @@ use crate::executor::{LANES, Op, lane_slot};
 use crate::machine::{BarrierClass, H100_SXM, WarpRole};
 use crate::step::CudaStep;
 use crate::step::act_quant_fold_takes;
+use crate::tape::sequences;
 use crate::template::{
     ACT_QUANT, ACT_QUANT_LANES, B8, B8_BF16, B8_BF16_LANES, B8_BF16_WIDE, B8_BF16_WIDE_LANES,
-    B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GemvElem, GemvTcShape, Lanes, narrow_epilogue,
-    wide_box,
+    B8_LANES, B8_WIDE, B8_WIDE_LANES, GATE_UP_LANES, GDN_DECODE, GDN_DECODE_LANES, GemvElem,
+    GemvTcShape, Lanes, narrow_epilogue, wide_box,
 };
 
 /// The SMs a program is written for: one stream each, one CTA on each at launch.
@@ -68,6 +69,9 @@ pub enum Template {
     GemvBf16Narrow,
     /// [`Self::GemvBf16`] over `template::B8_BF16_WIDE`'s 64-row block.
     GemvBf16Wide,
+    /// The GDN decode (`template::GDN_DECODE`, #83 3.4): a tile is one sequence's one key head,
+    /// its value heads' state streamed through the lane's ring a 16-row box a stage.
+    GdnDecode,
 }
 
 const _: () = {
@@ -118,7 +122,7 @@ impl Template {
             Self::GemvTcWide | Self::GateUpTcWide => Some(&B8_WIDE),
             Self::GemvBf16 | Self::GemvBf16Narrow => Some(&B8_BF16),
             Self::GemvBf16Wide => Some(&B8_BF16_WIDE),
-            Self::QuantAct => None,
+            Self::QuantAct | Self::GdnDecode => None,
         }
     }
 
@@ -148,6 +152,12 @@ impl Template {
                 per_stage: &[],
                 per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
             },
+            // A ring stage per state box: its bulk load, then the scan over it; then the conv's
+            // ring, the state and the gated norm's output, by ordinary stores.
+            Self::GdnDecode => TileOps {
+                per_stage: &[DeviceOp::TmaLoad, DeviceOp::Scan],
+                per_tile: &[DeviceOp::Epilogue, DeviceOp::Store],
+            },
         }
     }
 
@@ -161,11 +171,13 @@ impl Template {
             Self::QuantAct => ACT_QUANT_LANES,
             Self::GemvBf16 | Self::GemvBf16Narrow => B8_BF16_LANES,
             Self::GemvBf16Wide => B8_BF16_WIDE_LANES,
+            Self::GdnDecode => GDN_DECODE_LANES,
         }
     }
 
-    /// The ring stages one tile of a step of `k` columns loads: the tile's per-stage ops' trip
-    /// count, and the colouring's latency for it. None for the quantization.
+    /// The ring stages one tile of a GEMV step of `k` columns loads: the tile's per-stage ops'
+    /// trip count, and the colouring's latency for it. None for the quantization and the GDN
+    /// decode (whose stages are its value heads', `template_of`'s).
     pub const fn stages(self, k: u32) -> u32 {
         match self.shape() {
             Some(shape) => shape.k_steps(k),
@@ -219,6 +231,13 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
             tiles: ACT_QUANT.tiles(q.rows, q.cols),
             stages: 0,
         }),
+        // A key head of each of the bucket's sequences (`tape::sequences`), each its value heads'
+        // state boxes; `validate` holds the step to the geometry the template takes.
+        CudaStep::GdnDecode(g) => Some(Ported {
+            template: Template::GdnDecode,
+            tiles: GDN_DECODE.tiles(sequences(g.rows), g.num_k_heads),
+            stages: GDN_DECODE.stages(g.num_v_heads / g.num_k_heads.max(1)),
+        }),
         _ => None,
     }
 }
@@ -234,6 +253,9 @@ pub enum DeviceOp {
     Epilogue,
     /// The store of a tile's outputs to the global arena, by ordinary (generic-proxy) stores.
     Store,
+    /// The consumer's pass over one ring stage by ordinary shared loads (a GDN state box into
+    /// registers), which it releases before it computes on them.
+    Scan,
     /// The store of a tile's outputs to the global arena by TMA (the async proxy), which drains
     /// (`cp.async.bulk.wait_group 0`) before the tile's release (#62 §4 rule 3).
     TmaStore,
@@ -245,7 +267,9 @@ impl DeviceOp {
     pub const fn role(self) -> WarpRole {
         match self {
             Self::TmaLoad => WarpRole::Producer,
-            Self::Wgmma | Self::Epilogue | Self::Store | Self::TmaStore => WarpRole::Consumer,
+            Self::Wgmma | Self::Scan | Self::Epilogue | Self::Store | Self::TmaStore => {
+                WarpRole::Consumer
+            }
         }
     }
 }

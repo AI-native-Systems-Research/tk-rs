@@ -37,6 +37,11 @@
 //!   bytes): a named change of reduction order and accumulator, held to S3's f64 bound as every
 //!   fp8 tensor-core GEMV since FP8 S8 T1, the legacy error printed beside it; each timed in three
 //!   cache modes.
+//! - The GDN decode (#83 3.4): the 27B's and the 35B's geometry at m = 1, 8, 16, 32 and 64 and a
+//!   bucket of eight with three live sequences, against the legacy `gdn_decode` launched once a
+//!   sequence on the same bytes, bit for bit (same tiles' values, same reduction orders): the
+//!   output, every conv ring and every state; each timed in three cache modes; and the template
+//!   ABI's near-miss over a GDN tile.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -49,13 +54,15 @@ pub mod common {
 use std::time::Instant;
 
 use common::fp8::{e4m3_value, quantize_rows};
-use common::numerics::bf16_inputs;
+use common::numerics::{bf16_in, bf16_inputs, f32_inputs};
+use scratchy_target_cuda::kernel_consts::NO_SLOT;
 use scratchy_target_cuda::kernels::{self, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
-    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvGroupBf16, GemvSplit, GroupMember, QuantRowsFp8, fp8_weight, gemv_scratch_bytes,
+    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedDeltaNetBf16, GatedOp, GemmBf16,
+    GemmGroupBf16, GemvGroupBf16, GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
+    gemv_scratch_bytes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
 use scratchy_target_cuda_compiler::canonical::fold_act_quants;
@@ -136,6 +143,7 @@ impl World {
         Operands {
             arena: self.arena.ptr(),
             weights: &self.weights,
+            gdn: &[],
         }
     }
 
@@ -1335,6 +1343,7 @@ fn the_bf16_gemvs_play_within_the_legacy_gemvs_error() {
             let operands = Operands {
                 arena: ours.ptr(),
                 weights: &weights,
+                gdn: &[],
             };
             let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
             play(&device, &dev, Entry::Executor);
@@ -1430,6 +1439,7 @@ fn every_decode_bf16_gemv_is_timed_against_its_legacy_launches() {
             let operands = Operands {
                 arena: arena.ptr(),
                 weights: &weights,
+                gdn: &[],
             };
             let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
             let bound = device.bind().unwrap();
@@ -1500,6 +1510,7 @@ fn the_template_near_miss_catches_a_skipped_arrive_in_the_bf16_gemv() {
         let operands = Operands {
             arena: arena.ptr(),
             weights: &weights,
+            gdn: &[],
         };
         let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
         play(&device, &dev, entry);
@@ -1766,6 +1777,7 @@ fn the_fp8_gemv_groups_play_inside_s3_s_bound() {
             let operands = Operands {
                 arena: ours.ptr(),
                 weights: &weights,
+                gdn: &[],
             };
             let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
             play(&device, &dev, Entry::Executor);
@@ -1858,6 +1870,7 @@ fn every_decode_fp8_gemv_group_is_timed_against_its_legacy_launches() {
             let operands = Operands {
                 arena: arena.ptr(),
                 weights: &weights,
+                gdn: &[],
             };
             let dev = DeviceSegment::upload(&device, seg, &[step], operands).expect("upload");
             let bound = device.bind().unwrap();
@@ -1891,4 +1904,467 @@ fn every_decode_fp8_gemv_group_is_timed_against_its_legacy_launches() {
             }
         }
     }
+}
+
+// ── The GDN decode (#83 3.4) ───────────────────────────────────────────────────────────────────
+
+/// A GDN decode case: qwen3.5's 16 key heads, 128/128 dims and conv kernel 4, `nv` value heads.
+#[derive(Clone, Copy)]
+struct GdnCase {
+    name: &'static str,
+    nv: u32,
+}
+
+const GDN_NK: u32 = 16;
+const GDN_HEAD: u32 = 128;
+const GDN_K: u32 = 4;
+const GDN_CASES: [GdnCase; 2] = [
+    GdnCase {
+        name: "27b",
+        nv: 48,
+    },
+    GdnCase {
+        name: "35b",
+        nv: 32,
+    },
+];
+/// The pool's slots: more than the widest bucket's sequences, so the slots are a permutation.
+const GDN_SLOTS: u32 = 72;
+/// An f32 the executor and the legacy kernel must not read: a fresh slot's ring and state.
+const GDN_POISON: u32 = 0x7FC0_0001;
+/// A padding row's bf16 inputs: NaN.
+const GDN_PAD: u16 = 0x7FC1;
+
+/// One GDN world's host bytes: the arena (`qkv`, `z`, `a`, `b`, `out` and the sequence region,
+/// each 256-aligned), the bundle, and the layer's conv ring and state buffers.
+struct GdnWorld {
+    arena: Vec<u8>,
+    bundle: Vec<u8>,
+    conv: Vec<u8>,
+    ssm: Vec<u8>,
+    step: GatedDeltaNetBf16,
+    /// Each sequence's `[slot, q_len, fresh, 0]`.
+    rows: Vec<[u32; 4]>,
+}
+
+/// Where a case's operands sit in the arena at `s` sequences.
+fn gdn_offsets(case: GdnCase, s: u32) -> [u64; 7] {
+    let (cd, vd) = (gdn_conv_dim(case), u64::from(case.nv * GDN_HEAD));
+    let s = u64::from(s);
+    let mut at = 0u64;
+    let mut next = |bytes: u64| {
+        let here = at;
+        at = (at + bytes).next_multiple_of(256);
+        here
+    };
+    let qkv = next(2 * s * cd);
+    let z = next(2 * s * vd);
+    let a = next(2 * s * u64::from(case.nv));
+    let b = next(2 * s * u64::from(case.nv));
+    let out = next(2 * s * vd);
+    let seq = next(16 * s);
+    [qkv, z, a, b, out, seq, at]
+}
+
+fn gdn_conv_dim(case: GdnCase) -> u64 {
+    u64::from(2 * GDN_NK * GDN_HEAD + case.nv * GDN_HEAD)
+}
+
+/// f32 bytes of full-mantissa values uniform in `[-r, r]`.
+fn f32_bytes(len: usize, seed: u64, r: f32) -> Vec<u8> {
+    let mut next = stream(seed);
+    (0..len)
+        .flat_map(|_| {
+            let u = (next() >> 40) as f32 / (1u64 << 24) as f32;
+            ((2.0 * u - 1.0) * r).to_le_bytes()
+        })
+        .collect()
+}
+
+fn u16_bytes(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|h| h.to_le_bytes()).collect()
+}
+
+/// A case's world at bucket `m` (`m` sequences, one row each), the first `live` of them real:
+/// sequence `i`'s slot `(37 i + 5) % GDN_SLOTS` (distinct), fresh when `i % 3 == 1` (its slot's
+/// ring and state poisoned, so a read shows), every other slot's random; the rest padding
+/// sequences, `[NO_SLOT, 0, 0, 0]` over NaN inputs. Each live row's key heads' first q value is
+/// not +0 (the near-miss's probe), unless `probe` names it.
+fn gdn_world(case: GdnCase, m: u32, live: u32, seed: u64, probe: Option<(u32, u32)>) -> GdnWorld {
+    let (cd, vd, nv) = (gdn_conv_dim(case), u64::from(case.nv * GDN_HEAD), case.nv);
+    let [qkv, z, a, b, out, seq, total] = gdn_offsets(case, m);
+    let mut arena = vec![0xA5u8; total as usize];
+    let rows: Vec<[u32; 4]> = (0..m)
+        .map(|i| match i < live {
+            true => [(37 * i + 5) % GDN_SLOTS, 1, u32::from(i % 3 == 1), 0],
+            false => [NO_SLOT, 0, 0, 0],
+        })
+        .collect();
+    let mut put = |at: u64, bytes: &[u8]| {
+        arena[at as usize..][..bytes.len()].copy_from_slice(bytes);
+    };
+    let row_in = |len: u64, salt: u64, lo_hi: (f64, f64)| {
+        let mut v = bf16_in((u64::from(m) * len) as usize, seed ^ salt, lo_hi);
+        for r in live as usize..m as usize {
+            v[r * len as usize..][..len as usize].fill(GDN_PAD);
+        }
+        v
+    };
+    let mut x = row_in(cd, 1, (-1.0, 1.0));
+    for r in 0..live {
+        for kh in 0..GDN_NK {
+            let at = (u64::from(r) * cd + u64::from(kh * GDN_HEAD)) as usize;
+            if probe == Some((r, kh)) {
+                x[at] = 0;
+            } else if x[at] == 0 {
+                x[at] = 0x3F80;
+            }
+        }
+    }
+    put(qkv, &u16_bytes(&x));
+    put(z, &u16_bytes(&row_in(vd, 2, (-1.0, 1.0))));
+    put(a, &u16_bytes(&row_in(u64::from(nv), 3, (-2.0, 2.0))));
+    put(b, &u16_bytes(&row_in(u64::from(nv), 4, (-2.0, 2.0))));
+    let seq_bytes: Vec<u8> = rows
+        .iter()
+        .flatten()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    put(seq, &seq_bytes);
+    let step = GatedDeltaNetBf16 {
+        qkv: ArenaOffset(qkv),
+        z: ArenaOffset(z),
+        a: ArenaOffset(a),
+        b: ArenaOffset(b),
+        bundle: WeightIx(0),
+        out: ArenaOffset(out),
+        scratch: ArenaOffset(0),
+        sequence: ArenaOffset(seq),
+        layer: 0,
+        rows: m,
+        num_k_heads: GDN_NK,
+        num_v_heads: nv,
+        head_k: GDN_HEAD,
+        head_v: GDN_HEAD,
+        conv_kernel: GDN_K,
+        eps_bits: 1e-6f32.to_bits(),
+    };
+    let l = step.bundle_layout().expect("the bundle fits");
+    let mut bundle = vec![0u8; l.bytes as usize];
+    let mut part = |at: u64, v: Vec<f32>| {
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        bundle[at as usize..][..bytes.len()].copy_from_slice(&bytes);
+    };
+    let n = |x: u64| x as usize;
+    part(
+        l.conv1d,
+        f32_inputs(n(cd) * GDN_K as usize, seed ^ 5, (-0.5, 0.5)),
+    );
+    part(l.a_log, f32_inputs(n(u64::from(nv)), seed ^ 6, (-1.0, 0.5)));
+    part(
+        l.dt_bias,
+        f32_inputs(n(u64::from(nv)), seed ^ 7, (-0.5, 0.5)),
+    );
+    part(l.norm, f32_inputs(GDN_HEAD as usize, seed ^ 8, (0.5, 1.5)));
+    let (ring, state) = gdn_slot_elems(case);
+    let mut conv = f32_bytes(ring * GDN_SLOTS as usize, seed ^ 9, 1.0);
+    let mut ssm = f32_bytes(state * GDN_SLOTS as usize, seed ^ 10, 0.3);
+    for r in rows.iter().filter(|r| r[1] == 1 && r[2] == 1) {
+        let poison = GDN_POISON.to_le_bytes();
+        for (buf, elems) in [(&mut conv, ring), (&mut ssm, state)] {
+            for e in 0..elems {
+                buf[4 * (r[0] as usize * elems + e)..][..4].copy_from_slice(&poison);
+            }
+        }
+    }
+    GdnWorld {
+        arena,
+        bundle,
+        conv,
+        ssm,
+        step,
+        rows,
+    }
+}
+
+/// A slot's f32: its conv ring's and its state's.
+fn gdn_slot_elems(case: GdnCase) -> (usize, usize) {
+    (
+        gdn_conv_dim(case) as usize * (GDN_K as usize - 1),
+        (case.nv * GDN_HEAD * GDN_HEAD) as usize,
+    )
+}
+
+/// A world on the device.
+struct GdnBufs {
+    arena: DeviceBuffer,
+    bundle: [DeviceBuffer; 1],
+    conv: DeviceBuffer,
+    ssm: DeviceBuffer,
+    gdn: [(*mut std::ffi::c_void, *mut std::ffi::c_void); 1],
+}
+
+impl GdnBufs {
+    fn new(device: &CudaDevice, w: &GdnWorld) -> Self {
+        let up = |b: &[u8]| DeviceBuffer::upload_bytes(device, b).unwrap();
+        let (conv, ssm) = (up(&w.conv), up(&w.ssm));
+        let gdn = [(conv.ptr(), ssm.ptr())];
+        Self {
+            arena: up(&w.arena),
+            bundle: [up(&w.bundle)],
+            conv,
+            ssm,
+            gdn,
+        }
+    }
+
+    fn operands(&self) -> Operands<'_> {
+        Operands {
+            arena: self.arena.ptr(),
+            weights: &self.bundle,
+            gdn: &self.gdn,
+        }
+    }
+
+    /// The arena's, the conv ring's and the state's bytes.
+    fn read(&self) -> [Vec<u8>; 3] {
+        [&self.arena, &self.conv, &self.ssm].map(|b| u16_bytes(&b.download().unwrap()))
+    }
+}
+
+/// The legacy `gdn_decode` of each live sequence of `w`, one launch a sequence on its own row, on
+/// the default stream, not waited for. The caller's context is current.
+fn gdn_legacy_async(case: GdnCase, w: &GdnWorld, b: &GdnBufs) {
+    use scratchy_target_cuda::kernels::{GdnDecodeOperands, gdn_decode};
+    let g = w.step;
+    let l = g.bundle_layout().unwrap();
+    let (cd, vd, nv) = (
+        gdn_conv_dim(case) as usize,
+        (case.nv * GDN_HEAD) as usize,
+        case.nv as usize,
+    );
+    let at = |o: ArenaOffset, bytes: usize| b.arena.ptr().wrapping_byte_add(o.0 as usize + bytes);
+    let part = |o: u64| b.bundle[0].ptr().wrapping_byte_add(o as usize).cast_const();
+    let (ring, state) = gdn_slot_elems(case);
+    for (i, _) in w.rows.iter().enumerate().filter(|(_, r)| r[1] == 1) {
+        let o = GdnDecodeOperands {
+            qkv: at(g.qkv, 2 * i * cd).cast_const(),
+            a: at(g.a, 2 * i * nv).cast_const(),
+            b: at(g.b, 2 * i * nv).cast_const(),
+            z: at(g.z, 2 * i * vd).cast_const(),
+            w: part(l.conv1d),
+            a_log: part(l.a_log),
+            dt_bias: part(l.dt_bias),
+            norm: part(l.norm),
+            out: at(g.out, 2 * i * vd),
+        };
+        // SAFETY: every operand is its row's of the arena, the bundle its parts', the pool
+        // `GDN_SLOTS` slots at `gdn_slot_elems`' strides, the sequence row `q_len` 1; null is the
+        // default stream.
+        unsafe {
+            gdn_decode(
+                &o,
+                (b.conv.ptr(), ring as u64),
+                (b.ssm.ptr(), state as u64),
+                at(g.sequence, 16 * i).cast_const(),
+                (GDN_NK, case.nv, GDN_HEAD, GDN_HEAD, GDN_K),
+                (g.scale(), g.eps()),
+                std::ptr::null_mut(),
+            )
+        }
+        .expect("the legacy GDN decode");
+    }
+}
+
+/// One case at bucket `m`, `live` sequences real: the executor's output, conv rings and state
+/// against the legacy launches' on the same bytes, byte for byte; each sequence's row, ring and
+/// state are then its own m = 1 bits (the legacy launch is one sequence's). Padding rows and every
+/// slot no live sequence names are left as they were.
+fn gdn_case(device: &CudaDevice, case: GdnCase, m: u32, live: u32) -> bool {
+    let w = gdn_world(
+        case,
+        m,
+        live,
+        0x6D17 ^ (u64::from(m) << 8) ^ u64::from(case.nv),
+        None,
+    );
+    let step = CudaStep::GdnDecode(w.step);
+    let seg = segment(&[step]);
+    assert_eq!(seg.steps.len(), 1, "the GDN decode is one megakernel step");
+    let theirs = GdnBufs::new(device, &w);
+    {
+        let _bound = device.bind().unwrap();
+        gdn_legacy_async(case, &w, &theirs);
+        sync(device);
+    }
+    let ours = GdnBufs::new(device, &w);
+    let dev = DeviceSegment::upload(device, seg, &[step], ours.operands()).expect("upload");
+    play(device, &dev, Entry::Executor);
+    let (a, b) = (ours.read(), theirs.read());
+    let diff = |x: &[u8], y: &[u8]| x.iter().zip(y).filter(|(p, q)| p != q).count();
+    let [arena, ring, state] = [0, 1, 2].map(|i| diff(&a[i], &b[i]));
+    let [.., out, _, _] = gdn_offsets(case, m);
+    let vd = 2 * (case.nv * GDN_HEAD) as usize;
+    let pad_written = (live as usize..m as usize)
+        .filter(|&r| {
+            a[0][out as usize + r * vd..][..vd]
+                .iter()
+                .any(|&x| x != 0xA5)
+        })
+        .count();
+    let untouched = |got: &[u8], host: &[u8], elems: usize| {
+        (0..GDN_SLOTS as usize)
+            .filter(|&s| !w.rows.iter().any(|r| r[1] == 1 && r[0] as usize == s))
+            .filter(|&s| got[4 * s * elems..][..4 * elems] != host[4 * s * elems..][..4 * elems])
+            .count()
+    };
+    let (re, se) = gdn_slot_elems(case);
+    let others = untouched(&a[1], &w.conv, re) + untouched(&a[2], &w.ssm, se);
+    let legacy_wrote = b[0][out as usize..][..vd].iter().any(|&x| x != 0xA5);
+    let ok = arena + ring + state + pad_written + others == 0 && legacy_wrote;
+    println!(
+        "EXEC_GDN {} m={m} live={live} arena_bytes_differ {arena} ring_bytes_differ {ring} \
+         state_bytes_differ {state} padding_rows_written {pad_written} other_slots_changed \
+         {others} {}",
+        case.name,
+        if ok { "IDENTICAL" } else { "DIFFERS" }
+    );
+    ok
+}
+
+/// The GDN decode (#83 3.4) plays the legacy `gdn_decode`'s bits, a launch a sequence, at every
+/// decode bucket of the 27B's and the 35B's geometry: distinct slots, a third of them fresh (their
+/// slots poisoned), the others from random state; and a bucket of eight with three live sequences,
+/// whose padding sequences are predicated off by their `[NO_SLOT, 0, 0, 0]` rows and write nothing.
+#[test]
+fn the_gdn_decode_plays_the_legacy_launches_bits_at_every_m() {
+    let device = h100();
+    let mut failed = 0;
+    for case in GDN_CASES {
+        for m in BF16_MS {
+            failed += usize::from(!gdn_case(&device, case, m, m));
+        }
+        failed += usize::from(!gdn_case(&device, case, 8, 3));
+    }
+    assert_eq!(
+        failed, 0,
+        "every GDN decode bit-identical to the legacy launches"
+    );
+}
+
+/// Every GDN case at every m, timed by CUDA events in the three cache modes of
+/// [`every_decode_bf16_gemv_is_timed_against_its_legacy_launches`], the executor's one launch
+/// against the legacy launches (one a sequence), with each one's state rate (every live slot's
+/// state read and written; none fresh here).
+#[test]
+fn every_gdn_decode_is_timed_against_its_legacy_launches() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: an out-pointer to a local; never freed (the test process exits).
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
+    for case in GDN_CASES {
+        for m in BF16_MS {
+            let mut w = gdn_world(case, m, m, 0x71AE, None);
+            // No fresh sequence: every tile reads its slot's state.
+            for r in &mut w.rows {
+                r[2] = 0;
+            }
+            let [.., seq, _] = gdn_offsets(case, m);
+            let seq_bytes: Vec<u8> = w
+                .rows
+                .iter()
+                .flatten()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            w.arena[seq as usize..][..seq_bytes.len()].copy_from_slice(&seq_bytes);
+            let step = CudaStep::GdnDecode(w.step);
+            let bufs = GdnBufs::new(&device, &w);
+            let seg = segment(&[step]);
+            let dev =
+                DeviceSegment::upload(&device, seg, &[step], bufs.operands()).expect("upload");
+            let gb = 2.0 * f64::from(m) * gdn_slot_elems(case).1 as f64 * 4.0 / 1e9;
+            let bound = device.bind().unwrap();
+            let launch = |entry| unsafe {
+                device
+                    .executor()
+                    .launch(&bound, entry, &dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            };
+            for mode in ["warm", "flushed", "decode"] {
+                let before = || match mode {
+                    "warm" => {}
+                    "flushed" => legacy_async(&flush, &flush_step),
+                    _ => {
+                        // SAFETY: `big` is `BIG` bytes of this device, on the default stream.
+                        let r = unsafe { cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()) };
+                        assert_eq!(r, 0, "memset");
+                        launch(Entry::NearMiss);
+                    }
+                };
+                let ours = timed(before, || launch(Entry::Executor));
+                let theirs = timed(before, || gdn_legacy_async(case, &w, &bufs));
+                println!(
+                    "EXEC_GDN_TIME {} m={m} {mode} executor_us {ours:.2} legacy_us {theirs:.2} \
+                     ratio {:.3} executor_state_GBps {:.0} legacy_state_GBps {:.0}",
+                    case.name,
+                    ours / theirs,
+                    gb / (ours * 1e-6),
+                    gb / (theirs * 1e-6)
+                );
+            }
+        }
+    }
+}
+
+/// The template ABI's near-miss over the GDN decode: tile 5's (the one sequence's key head 5)
+/// first q value is +0, so the near-miss's consumer skips that tile's stage releases and its
+/// producer's refill waits on a phase that never completes: the hang its own SM reports. The
+/// executor plays the same data to the legacy launch's bits.
+#[test]
+fn the_template_near_miss_catches_a_skipped_arrive_in_the_gdn_decode() {
+    let device = h100();
+    let case = GDN_CASES[0];
+    let w = gdn_world(case, 1, 1, 0x4E4D, Some((0, 5)));
+    assert_eq!(w.rows[0][2], 0, "the probed sequence reads its state");
+    let step = CudaStep::GdnDecode(w.step);
+    let seg = segment(&[step]);
+    let near = GdnBufs::new(&device, &w);
+    let dev = DeviceSegment::upload(&device, seg, &[step], near.operands()).expect("upload");
+    play(&device, &dev, Entry::NearMiss);
+    let hit: Vec<usize> = (dev.stalls().unwrap().iter().enumerate())
+        .filter(|(_, s)| **s != 0)
+        .map(|(sm, _)| sm)
+        .collect();
+    let sm = (0..PROGRAM_SMS as u32)
+        .find(|&sm| sm_run(GDN_NK, sm) == (5, 1))
+        .expect("tile 5 runs alone on one SM") as usize;
+    println!("EXEC_GDN near-miss stalled SMs {hit:?}");
+    assert_eq!(
+        hit,
+        vec![sm],
+        "the skip hangs its own SM's ring, and only it"
+    );
+    let theirs = GdnBufs::new(&device, &w);
+    {
+        let _bound = device.bind().unwrap();
+        gdn_legacy_async(case, &w, &theirs);
+        sync(&device);
+    }
+    let ours = GdnBufs::new(&device, &w);
+    let dev = DeviceSegment::upload(&device, seg, &[step], ours.operands()).expect("upload");
+    play(&device, &dev, Entry::Executor);
+    assert!(
+        ours.read() == theirs.read(),
+        "the executor publishes every release whatever the data"
+    );
+    println!("EXEC_GDN near-miss OBSERVED, executor IDENTICAL");
 }

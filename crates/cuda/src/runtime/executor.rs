@@ -20,11 +20,11 @@ use super::{CudaError, check};
 use crate::executor::{
     ENTRY, GATE_UP_WEIGHT, GEMV_BF16_ACT, GEMV_BF16_WEIGHT, GEMV_BF16_WIDE_ACT,
     GEMV_BF16_WIDE_WEIGHT, GEMV_TC_ACT, GEMV_TC_MEMBERS, GEMV_TC_WEIGHT, GEMV_TC_WIDE_ACT,
-    GEMV_TC_WIDE_WEIGHT, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE, QuantActArgs,
-    SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
+    GEMV_TC_WIDE_WEIGHT, GdnDecodeArgs, GemvTcArgs, MAP_BYTES, NEAR_MISS_ENTRY, Op, PREFETCH_LINE,
+    QuantActArgs, SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
-use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
+use crate::step::{CudaStep, GatedDeltaNetBf16, GemmBf16, QuantRowsFp8, fp8_weight};
 use crate::tape::{ArenaOffset, WeightIx};
 use crate::template::{ACT_QUANT, GemvElem, GemvTcShape};
 use crate::tma::{TileBox, View};
@@ -115,11 +115,15 @@ impl Executor {
     }
 }
 
-/// Where a segment's steps read and write: the arena's base and the weights' buffers.
+/// Where a segment's steps read and write: the arena's base, the weights' buffers, and each GDN
+/// layer's conv ring and state buffers (by `tape::GdnTape::layers` index, a GDN step's `layer`),
+/// every slot's at the pool's strides (`GdnStateLayout`'s: `conv_dim · (K − 1)` and
+/// `nv · head_v · head_k` f32 a slot).
 #[derive(Clone, Copy)]
 pub struct Operands<'w> {
     pub arena: *mut c_void,
     pub weights: &'w [DeviceBuffer],
+    pub gdn: &'w [(*mut c_void, *mut c_void)],
 }
 
 impl Operands<'_> {
@@ -169,8 +173,8 @@ impl std::error::Error for UploadError {}
 
 /// One segment's program and operands in device memory, one allocation written once: what a
 /// launch reads. In it, at [`Layout`]'s offsets: every step's tensor maps, its operands (a
-/// [`GemvTcArgs`], which points at its maps, or a [`QuantActArgs`]), the ops, the lanes table, the
-/// grid counters, each SM's epoch and each SM's stall flag.
+/// [`GemvTcArgs`], which points at its maps, a [`QuantActArgs`] or a [`GdnDecodeArgs`]), the ops,
+/// the lanes table, the grid counters, each SM's epoch and each SM's stall flag.
 pub struct DeviceSegment {
     buffer: DeviceBuffer,
     at: Layout,
@@ -300,6 +304,10 @@ impl DeviceSegment {
                     put(record, bytes_of(&[quant_args(q, at, amax(pair(q.x)))]));
                     continue;
                 }
+                StepArgs::Gdn(g) => {
+                    put(record, bytes_of(&[gdn_args(g, at)]));
+                    continue;
+                }
                 StepArgs::Gemv(g) => g,
             };
             let first = map_at;
@@ -357,12 +365,13 @@ impl DeviceSegment {
     }
 }
 
-/// One megakernel step's operands, by its template: a ring template's GEMV or gate/up pair, or the
-/// act's quantization.
+/// One megakernel step's operands, by its template: a ring template's GEMV or gate/up pair, the
+/// act's quantization, or the GDN decode.
 #[derive(Clone, Copy)]
 enum StepArgs {
     Gemv(Gemv),
     Quant(QuantRowsFp8),
+    Gdn(GatedDeltaNetBf16),
 }
 
 impl StepArgs {
@@ -439,6 +448,7 @@ impl StepArgs {
                 gemv(template, g.a, (g.m, g.k), members, None)
             }
             (Template::QuantAct, CudaStep::ActQuantFp8(q)) => Some(Self::Quant(q)),
+            (Template::GdnDecode, CudaStep::GdnDecode(g)) => Some(Self::Gdn(g)),
             (
                 Template::GemvQuantTc,
                 CudaStep::GemvQuantTcFp8(GemmBf16 {
@@ -460,7 +470,7 @@ impl StepArgs {
     fn maps(&self) -> usize {
         match self {
             Self::Gemv(g) => usize::from(!g.folds()) + g.members.into_iter().count(),
-            Self::Quant(_) => 0,
+            Self::Quant(_) | Self::Gdn(_) => 0,
         }
     }
 }
@@ -528,6 +538,38 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
     }
 }
 
+/// The GDN decode's operands: the step's arena operands and sequence region, its bundle's parts
+/// (`step::gdn_bundle`) and its layer's state buffers.
+fn gdn_args(g: &GatedDeltaNetBf16, at: Operands<'_>) -> GdnDecodeArgs {
+    let bundle = (g.bundle_layout()).expect("`validate` sized the bundle");
+    let conv_dim = g.conv_dim().expect("`validate` sized the conv");
+    let w = at.weights[g.bundle.0 as usize].ptr() as u64;
+    let (conv, ssm) = at.gdn[g.layer as usize];
+    GdnDecodeArgs {
+        template: TemplateId::GdnDecode as u32,
+        nk: g.num_k_heads,
+        nv: g.num_v_heads,
+        heads: g.num_v_heads / g.num_k_heads,
+        conv_dim,
+        scale: g.scale(),
+        eps: g.eps(),
+        _pad0: 0,
+        sequence: at.slot(g.sequence),
+        qkv: at.slot(g.qkv),
+        z: at.slot(g.z),
+        a: at.slot(g.a),
+        b: at.slot(g.b),
+        out: at.slot(g.out),
+        conv1d: w + bundle.conv1d,
+        a_log: w + bundle.a_log,
+        dt_bias: w + bundle.dt_bias,
+        norm: w + bundle.norm,
+        conv_state: conv as u64,
+        ssm_state: ssm as u64,
+        _pad: [0; 8],
+    }
+}
+
 impl Gemv {
     fn pair(&self) -> bool {
         matches!(
@@ -568,7 +610,7 @@ impl Gemv {
             Template::GateUpTcWide => (GEMV_TC_WIDE_ACT, GATE_UP_WEIGHT),
             Template::GemvBf16 | Template::GemvBf16Narrow => (GEMV_BF16_ACT, GEMV_BF16_WEIGHT),
             Template::GemvBf16Wide => (GEMV_BF16_WIDE_ACT, GEMV_BF16_WIDE_WEIGHT),
-            Template::QuantAct => unreachable!("the quantization has no ring"),
+            Template::QuantAct | Template::GdnDecode => unreachable!("not a GEMV template"),
         }
     }
 
@@ -585,6 +627,7 @@ impl Gemv {
             Template::GemvBf16Narrow => TemplateId::GemvBf16Narrow,
             Template::GemvBf16Wide => TemplateId::GemvBf16Wide,
             Template::QuantAct => TemplateId::QuantAct,
+            Template::GdnDecode => TemplateId::GdnDecode,
         }
     }
 
@@ -699,7 +742,7 @@ fn encode(b: TileBox, ptr: u64, rows: u32, cols: u32) -> Result<MapBytes, Driver
 }
 
 /// `v`'s bytes. Every `T` here is plain words with no padding of its own (`Op`, `GemvTcArgs`,
-/// `QuantActArgs`, `u32`).
+/// `QuantActArgs`, `GdnDecodeArgs`, `u32`).
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     // SAFETY: `v` is `size_of_val(v)` initialized bytes, borrowed for the result's life.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }

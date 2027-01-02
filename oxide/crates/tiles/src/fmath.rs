@@ -123,6 +123,52 @@ pub fn exp2(x: f32) -> f32 {
     r
 }
 
+/// `rsqrtf(x)` under `--use_fast_math`, `rsqrt.approx.ftz.f32`.
+#[inline(always)]
+pub fn rsqrt(x: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("rsqrt.approx.ftz.f32 %0, %1;", out("=f") r, in("f") x, options(register_only))
+    };
+    r
+}
+
+/// `1.0f / x` under `--use_fast_math`, `rcp.approx.ftz.f32`.
+#[inline(always)]
+pub fn rcp(x: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("rcp.approx.ftz.f32 %0, %1;", out("=f") r, in("f") x, options(register_only))
+    };
+    r
+}
+
+/// `a + b` rounded toward zero, `add.rz.ftz.f32` (libdevice's `log1pf`).
+#[inline(always)]
+pub fn add_rz(a: f32, b: f32) -> f32 {
+    let r: f32;
+    unsafe {
+        ptx_asm!("add.rz.ftz.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
+    r
+}
+
+/// `-x`, `neg.ftz.f32`.
+#[inline(always)]
+pub fn neg(x: f32) -> f32 {
+    let r: f32;
+    unsafe { ptx_asm!("neg.ftz.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)) };
+    r
+}
+
+/// `(float)i`, `cvt.rn.f32.s32`.
+#[inline(always)]
+pub fn from_i32(i: i32) -> f32 {
+    let r: f32;
+    unsafe { ptx_asm!("cvt.rn.f32.s32 %0, %1;", out("=f") r, in("r") i, options(register_only)) };
+    r
+}
+
 /// `log2(e)` as `__expf` rounds it, `0f3FB8AA3B`.
 const LOG2_E: f32 = f32::from_bits(0x3FB8_AA3B);
 
