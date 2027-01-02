@@ -24,7 +24,7 @@ use crate::executor::{
     SMEM, STEP_BYTES, THREADS, TemplateId, amax_parts,
 };
 use crate::program::{MegaSegment, PROGRAM_SMS, Template};
-use crate::step::{CudaStep, GemmBf16, QuantRowsFp8, fp8_weight};
+use crate::step::{CudaStep, GateSplitStore, GemmBf16, QuantRowsFp8, fp8_weight};
 use crate::tape::{ArenaOffset, WeightIx};
 use crate::template::{ACT_QUANT, GemvElem, GemvTcShape};
 use crate::tma::{TileBox, View};
@@ -378,6 +378,7 @@ impl StepArgs {
                 members: MemberList(members),
                 residual,
                 act: 0,
+                split: None,
             }))
         };
         match (template, *step) {
@@ -399,6 +400,25 @@ impl StepArgs {
             ) => {
                 let members = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
                 gemv(template, g.a, (g.m, g.k), members, None)
+            }
+            // The split member's output is its query; the gate beside it (`GemvTcArgs::split_gate`).
+            (
+                Template::GemvTc | Template::GemvTcNarrow | Template::GemvTcWide,
+                CudaStep::GemvGroupSplitTcFp8(t),
+            ) => {
+                let g = t.group;
+                let split = t.split.member as usize;
+                let mut members = g.members().map(|m| m.and_then(|m| member(m.b, m.c, m.n)));
+                if let Some(m) = members.get_mut(split).and_then(Option::as_mut) {
+                    m.c = t.split.q;
+                }
+                let Some(Self::Gemv(gv)) = gemv(template, g.a, (g.m, g.k), members, None) else {
+                    return None;
+                };
+                Some(Self::Gemv(Gemv {
+                    split: Some(t.split),
+                    ..gv
+                }))
             }
             (
                 Template::GateUpTc | Template::GateUpTcNarrow | Template::GateUpTcWide,
@@ -477,6 +497,8 @@ struct Gemv {
     residual: Option<ArenaOffset>,
     /// A gate/up pair's act code (`step::GatedOp::code`); 0 for a GEMV.
     act: u32,
+    /// A group's head-split member, its `c` the query (`step::GateSplitStore`).
+    split: Option<GateSplitStore>,
 }
 
 #[derive(Clone, Copy)]
@@ -524,7 +546,7 @@ fn quant_args(q: &QuantRowsFp8, at: Operands<'_>, amax: u64) -> QuantActArgs {
         parts: amax_parts(q.cols),
         _pad0: 0,
         amax,
-        _pad: [0; 17],
+        _pad: [0; 19],
     }
 }
 
@@ -646,7 +668,10 @@ impl Gemv {
             parts: if self.folds() { amax_parts(self.k) } else { 0 },
             x_bf16: if self.folds() { at.slot(self.a) } else { 0 },
             k: self.k,
+            split_head_dim: self.split.map_or(0, |s| s.head_dim),
+            split_member: self.split.map_or(0, |s| s.member),
             _pad: 0,
+            split_gate: self.split.map_or(0, |s| at.slot(s.gate)),
         }
     }
 }

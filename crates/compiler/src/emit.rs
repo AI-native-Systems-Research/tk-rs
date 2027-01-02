@@ -145,6 +145,8 @@ pub const CUDA_MODULES: ModuleTable = ModuleTable {
                 "ExpertGateUpGemmFp8",
                 "RmsNormQuantFp8",
                 "AddRmsNormQuantFp8",
+                "GemvGroupSplitTcFp8",
+                "GateSplitStore",
             ],
         },
         ModuleRow {
@@ -729,6 +731,9 @@ fn role(step: &CudaStep) -> Option<(WeightIx, Role)> {
         CudaStep::RmsNormQuantFp8(t) => role(&CudaStep::RmsNorm(t.norm)),
         CudaStep::AddRmsNormQuantFp8(t) => role(&CudaStep::AddRmsNorm(t.fold)),
         CudaStep::GemvGroupTcFp8(_) => None,
+        // A head-split group's split member is its own part ([`CudaStep::parts`]): that member's
+        // GEMV's weight. Its other members are their own GEMVs.
+        CudaStep::GemvGroupSplitTcFp8(t) => role(&CudaStep::GemvTcFp8(t.group.member(t.member()?))),
     }
 }
 

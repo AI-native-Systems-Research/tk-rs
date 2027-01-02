@@ -1455,6 +1455,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
                     | CudaStep::GemvGroup(_)
                     | CudaStep::GemvTcFp8(_)
                     | CudaStep::GemvGroupTcFp8(_)
+                    | CudaStep::GemvGroupSplitTcFp8(_)
                     | CudaStep::GateUpTcFp8(_)
                     | CudaStep::ActQuantFp8(_)
                     | CudaStep::GemvQuantTcFp8(_) => {

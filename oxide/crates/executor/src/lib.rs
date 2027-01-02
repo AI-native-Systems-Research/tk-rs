@@ -29,6 +29,8 @@
 //!   inside B8's stage `s` weight box, so one lane's ring plays both.
 //!   To 8 rows (`Template::GemvTcNarrow`, `GateUpTcNarrow`) the epilogue holds only those rows'
 //!   values: a play runs its epilogue once, from code other kernels evicted (#69).
+//!   A group's head-split member (`GemvTcArgs::split_member`, #83 3.4) stores each tile's rows to
+//!   its head's query or gate (`template::HeadSplit`) instead of its own output: the same values.
 //! - **The bf16 GEMV** (`Template::GemvBf16`, its narrow and wide forms; #83 3.3) is the same
 //!   ring template over bf16 boxes ([`Elem`]): B8's K loop at half the K step, so each box is its
 //!   fp8 twin's bytes at its twin's place and the lane's one ring plays both. Its WGMMA is bf16's
@@ -65,7 +67,7 @@ use scratchy_target_cuda_facts::executor::{
 use scratchy_target_cuda_facts::machine::{H100_WARP_SPEC, WarpRole};
 use scratchy_target_cuda_facts::template::{
     ACT_QUANT, B8, B8_BF16, B8_BF16_WIDE, B8_WIDE, EXCHANGE_BYTES, GATE_UP_BOX_COLS, GATE_UP_ROWS,
-    GemvElem, GemvRows, GemvTcShape, NARROW_ROWS, SMEM_ALIGN, named_barrier,
+    GemvElem, GemvRows, GemvTcShape, HeadSplit, NARROW_ROWS, SMEM_ALIGN, named_barrier,
 };
 use scratchy_target_cuda_tiles::convert::{e4m3x2_from_f32x2, e4m3x4_from_f32x4};
 use scratchy_target_cuda_tiles::dtype::{Bf16, Dtype, Fp8e4m3};
@@ -864,19 +866,32 @@ unsafe fn ring_consume<
             }
             unsafe { Warpgroup::sync(barrier) };
         } else {
-            let (out, n, add) = unsafe {
+            let (mut out, n, add) = unsafe {
                 (
                     member(&raw const (*args).out, m) as *mut Bf16,
                     member(&raw const (*args).n, m),
                     (*args).add,
                 )
             };
+            // A head-split member's tile (`template::HeadSplit`, the fp8 group's only): its rows
+            // one head's query or gate, at `first_row - shift` of the `[m, n/2]` half.
+            let (mut stride, mut shift) = (n, 0);
+            if T::SCALED && !FOLD {
+                let head_dim = unsafe { (*args).split_head_dim };
+                if head_dim != 0 && m == unsafe { (*args).split_member } {
+                    let (gate, at) = HeadSplit { head_dim }.tile(first_row);
+                    if gate {
+                        out = unsafe { (*args).split_gate } as *mut Bf16;
+                    }
+                    (stride, shift) = (n / 2, first_row - at);
+                }
+            }
             unroll!(ACC, |j| {
                 unroll!(4, |k| {
                     unroll!(2, |e| {
                         let c = col(j as u32, k, e);
                         if held(j as u32, k) && c < rows && in_n(n, k) {
-                            let at = c as usize * n as usize + wrow(k) as usize;
+                            let at = c as usize * stride as usize + (wrow(k) - shift) as usize;
                             let mut v = scaled(j, k, e);
                             if add != 0 {
                                 v = fmath::add(fmath::round_bf16(v), r[j][k as usize][e as usize]);

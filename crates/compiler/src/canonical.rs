@@ -40,10 +40,10 @@ use scratchy_target_cuda::step::{
     ACT_QUANT_MAX_COLS, AddRmsNormQuantFp8, CUDA_KV_BLOCK_SIZE, CUDA_MAX_BLOCKS_PER_SEQ, CudaStep,
     EXPERT_GATE_UP_FP8_INTER_MULTIPLE, EXPERT_GATE_UP_FP8_K_MULTIPLE, ExpertActQuantFp8,
     ExpertGateUpGemmFp8, ExpertGateUpGemvBf16, ExpertGateUpTcFp8, ExpertGemmBf16,
-    ExpertGemvSplitBf16, ExpertProjection, GateUpKernel, GateUpTcFp8, GatedOp, GdnPrefillBf16,
-    GemmBf16, GemvBf16, GemvGroupBf16, MoeWeight, QuantChainError, QuantRowsFp8, RmsNormBf16,
-    RmsNormQuantFp8, RopeLanes, act_quant_fold_takes, gdn_scratch, gemv_tc_takes, norm_row_takes,
-    quant_chain,
+    ExpertGemvSplitBf16, ExpertProjection, GateSplitStore, GateUpKernel, GateUpTcFp8, GatedOp,
+    GdnPrefillBf16, GemmBf16, GemvBf16, GemvGroupBf16, GemvGroupSplitTcFp8, MoeWeight,
+    QuantChainError, QuantRowsFp8, RmsNormBf16, RmsNormQuantFp8, RopeLanes, act_quant_fold_takes,
+    gdn_scratch, gemv_tc_takes, norm_row_takes, quant_chain,
 };
 use scratchy_target_cuda::tape::{
     ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, CUDA_ARENA_ALIGN, GreedyArgmax, KvClass, MoeSortTape,
@@ -1720,6 +1720,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         }
     };
     let (steps, levels, total_bytes) = quantize_fp8_inputs(steps, levels, total_bytes)?;
+    let (steps, levels) = fold_gate_splits(steps, levels);
     Ok(CudaCanonical {
         bucket_m: arena.bucket_m,
         colour_bytes: arena.bytes,
@@ -2142,6 +2143,99 @@ fn act_quant_fold(steps: &[CudaStep], i: usize) -> Option<GemmBf16> {
         && act_quant_fold_takes(g.m, g.k)
         && !other_reader;
     folds.then_some(GemmBf16 { a: q.x, ..g })
+}
+
+/// A megakernel GEMV group right before the [`CudaStep::GateSplit`] of one member's output, with
+/// the split folded into that member's store ([`CudaStep::GemvGroupSplitTcFp8`], #83 3.4): the
+/// group writes the query and the gate itself, one step fewer. Matched on the two steps' operands
+/// alone ([`gate_split_fold`]); every other step is as it was. The split's `qg`, the member's old
+/// output, is no longer written: its colour stays in the arena (the shared colourer laid it out
+/// before this pass), unread.
+pub fn fold_gate_splits(steps: Vec<CudaStep>, levels: Vec<u32>) -> (Vec<CudaStep>, Vec<u32>) {
+    let mut out: Vec<CudaStep> = Vec::with_capacity(steps.len());
+    let mut out_levels = Vec::with_capacity(levels.len());
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some(folded) = gate_split_fold(&steps, i) {
+            out.push(CudaStep::GemvGroupSplitTcFp8(folded));
+            out_levels.push(levels[i]);
+            i += 2;
+            continue;
+        }
+        out.push(steps[i]);
+        out_levels.push(levels[i]);
+        i += 1;
+    }
+    (out, out_levels)
+}
+
+/// The fold of `steps[i]`, a [`CudaStep::GemvGroupTcFp8`], and the [`CudaStep::GateSplit`] right
+/// after it, when [`fold_gate_splits`] folds them. The one shape predicate: the split's `qg` is one
+/// member's output `c` at the group's rows (`rows == m`, `2 · half_cols == n`), its `head_dim` one
+/// whose heads
+/// [`scratchy_target_cuda::template::HeadSplit::takes`] stores (a whole number of B8 tiles, so each tile is one head's
+/// query or gate), its query and gate overlap nothing the group reads or its other members write,
+/// and no later step reads `qg` before a step writes all of it (a step with no extents may read
+/// anything).
+fn gate_split_fold(steps: &[CudaStep], i: usize) -> Option<GemvGroupSplitTcFp8> {
+    let (Some(&CudaStep::GemvGroupTcFp8(group)), Some(&CudaStep::GateSplit(split))) =
+        (steps.get(i), steps.get(i + 1))
+    else {
+        return None;
+    };
+    let member = (group.members().iter()).position(|m| m.is_some_and(|m| m.c == split.qg))?;
+    let folded = GemvGroupSplitTcFp8 {
+        group,
+        split: GateSplitStore {
+            member: member as u32,
+            q: split.q,
+            gate: split.gate,
+            head_dim: split.head_dim,
+        },
+    };
+    if !folded.folds() || folded.gate_split() != Some(split) {
+        return None;
+    }
+    // The folded step's parts write over none of its reads and none of each other's writes.
+    let parts: Vec<_> = (CudaStep::GemvGroupSplitTcFp8(folded)
+        .parts()
+        .into_iter()
+        .flatten())
+    .map(|p| p.extents())
+    .collect::<Option<_>>()?;
+    let reads: Vec<ArenaSpan> = (parts.iter())
+        .flat_map(|e| e.reads.into_iter().flatten())
+        .collect();
+    let writes: Vec<ArenaSpan> = (parts.iter())
+        .flat_map(|e| [Some(e.writes), e.second_write].into_iter().flatten())
+        .collect();
+    for (w, &write) in writes.iter().enumerate() {
+        if reads.iter().chain(&writes[..w]).any(|&o| overlap(o, write)) {
+            return None;
+        }
+    }
+    let qg = CudaStep::GateSplit(split).extents()?.reads[0]?;
+    for s in &steps[i + 2..] {
+        // A step with no extents may read anything.
+        let spans = (s.parts().into_iter().flatten())
+            .map(|p| p.extents())
+            .collect::<Option<Vec<_>>>()?;
+        if (spans.iter()).any(|e| e.reads.iter().flatten().any(|&r| overlap(r, qg))) {
+            return None;
+        }
+        let covers = |w: ArenaSpan| {
+            w.offset.0 <= qg.offset.0 && qg.offset.0 + qg.bytes <= w.offset.0 + w.bytes
+        };
+        if (spans.iter()).any(|e| {
+            [Some(e.writes), e.second_write]
+                .into_iter()
+                .flatten()
+                .any(covers)
+        }) {
+            break;
+        }
+    }
+    Some(folded)
 }
 
 /// The KV pool of one canonical: its layers, ascending, its geometry (class 0's), and each

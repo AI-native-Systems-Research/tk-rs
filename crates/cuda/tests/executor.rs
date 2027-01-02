@@ -37,6 +37,10 @@
 //!   bytes): a named change of reduction order and accumulator, held to S3's f64 bound as every
 //!   fp8 tensor-core GEMV since FP8 S8 T1, the legacy error printed beside it; each timed in three
 //!   cache modes.
+//! - The attention gate split folded into the q/k/v group's store (#83 3.4): the 27B's and the
+//!   35B's groups at m = 1, 8, 16, 32 and 64 against the legacy chain (the group into `qg`, then
+//!   `gate_split_bf16`) bit for bit on the query, the gate, k and v; each timed in the three cache
+//!   modes against the executor without the fold plus the legacy split.
 //!
 //! Built only under `nvcc` (`required-features`). No GPU fails rather than skips.
 
@@ -54,11 +58,12 @@ use scratchy_target_cuda::kernels::{self, B8Store};
 use scratchy_target_cuda::program::{MegaSegment, PROGRAM_SMS};
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer, DeviceSegment, Entry, Operands};
 use scratchy_target_cuda::step::{
-    CudaStep, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16, GemmGroupBf16,
-    GemvGroupBf16, GemvSplit, GroupMember, QuantRowsFp8, fp8_weight, gemv_scratch_bytes,
+    CudaStep, GateSplitBf16, GateUpActBf16, GateUpKernel, GateUpTcFp8, GatedOp, GemmBf16,
+    GemmGroupBf16, GemvGroupBf16, GemvSplit, GroupMember, QuantRowsFp8, fp8_weight,
+    gemv_scratch_bytes,
 };
 use scratchy_target_cuda::tape::{ArenaOffset, WeightIx};
-use scratchy_target_cuda_compiler::canonical::fold_act_quants;
+use scratchy_target_cuda_compiler::canonical::{fold_act_quants, fold_gate_splits};
 use scratchy_target_cuda_compiler::sm_assign::{program, sm_run, static_program};
 
 fn h100() -> CudaDevice {
@@ -1887,6 +1892,294 @@ fn every_decode_fp8_gemv_group_is_timed_against_its_legacy_launches() {
                     ours / theirs,
                     gb / (ours * 1e-6),
                     gb / (theirs * 1e-6)
+                );
+            }
+        }
+    }
+}
+
+// ── The attention gate split in the q/k/v group's store (#83 3.4) ─────────────────────────────
+
+/// The split fixture's slots (`SPLIT_SLOT` apart, wider than any operand at m = 64): the quantized
+/// input rows, the group's q+gate (the legacy chain's `qg`), k, v, then the split's query and gate.
+const SPLIT_SLOT: u64 = 4 << 20;
+const SPLIT_X: u64 = 0;
+const SPLIT_QG: u64 = 1;
+const SPLIT_K: u64 = 2;
+const SPLIT_V: u64 = 3;
+const SPLIT_Q: u64 = 4;
+const SPLIT_GATE: u64 = 5;
+const SPLIT_SLOTS: u64 = 6;
+
+/// A Qwen attention layer's q/k/v group: the hidden it reads, its q+gate rows (two head dims a
+/// head) and its k and v rows, at head dim 256.
+struct SplitCase {
+    name: &'static str,
+    k: u32,
+    qg: u32,
+    kv: u32,
+}
+
+const SPLIT_CASES: [SplitCase; 2] = [
+    SplitCase {
+        name: "27b-qkv",
+        k: 5120,
+        qg: 12_288,
+        kv: 1024,
+    },
+    SplitCase {
+        name: "35b-qkv",
+        k: 2048,
+        qg: 8192,
+        kv: 512,
+    },
+];
+
+const SPLIT_HEAD_DIM: u32 = 256;
+
+impl SplitCase {
+    /// The two steps the decode lowering emits at `m` rows before the fold: the group, then the
+    /// split of its q+gate.
+    fn steps(&self, m: u32) -> [CudaStep; 2] {
+        let at = |s: u64| ArenaOffset(s * SPLIT_SLOT);
+        let member = |b: u32, c: u64, n: u32| GroupMember {
+            b: WeightIx(b),
+            c: at(c),
+            n,
+        };
+        [
+            CudaStep::GemvGroupTcFp8(GemmGroupBf16 {
+                a: at(SPLIT_X),
+                m,
+                k: self.k,
+                first: member(0, SPLIT_QG, self.qg),
+                second: member(1, SPLIT_K, self.kv),
+                third: Some(member(2, SPLIT_V, self.kv)),
+            }),
+            CudaStep::GateSplit(GateSplitBf16 {
+                qg: at(SPLIT_QG),
+                q: at(SPLIT_Q),
+                gate: at(SPLIT_GATE),
+                rows: m,
+                half_cols: self.qg / 2,
+                head_dim: SPLIT_HEAD_DIM,
+            }),
+        ]
+    }
+
+    /// The step the program plays: [`Self::steps`] under the lowering's fold.
+    fn folded(&self, m: u32) -> CudaStep {
+        match fold_gate_splits(self.steps(m).to_vec(), vec![0, 1]).0[..] {
+            [s @ CudaStep::GemvGroupSplitTcFp8(_)] => s,
+            ref s => panic!("{} m={m}: the split folds, got {s:?}", self.name),
+        }
+    }
+
+    fn weights(&self) -> [Vec<u8>; 3] {
+        [
+            weight(self.qg, self.k, 0x96, &[]),
+            weight(self.kv, self.k, 0x4B, &[]),
+            weight(self.kv, self.k, 0x7E, &[]),
+        ]
+    }
+
+    /// The outputs compared, `(name, slot, bytes)` at `m` rows.
+    fn outputs(&self, m: u32) -> [(&'static str, u64, usize); 4] {
+        let (m, half, kv) = (m as usize, self.qg as usize / 2, self.kv as usize);
+        [
+            ("q", SPLIT_Q, 2 * m * half),
+            ("gate", SPLIT_GATE, 2 * m * half),
+            ("k", SPLIT_K, 2 * m * kv),
+            ("v", SPLIT_V, 2 * m * kv),
+        ]
+    }
+}
+
+/// The split fixture's world: the arena (poisoned 0xA5) with `m` quantized input rows, and the
+/// group's three weights.
+fn split_world(device: &CudaDevice, case: &SplitCase, weights: &[Vec<u8>], m: u32) -> World {
+    let mut arena = vec![0xA5u8; (SPLIT_SLOTS * SPLIT_SLOT) as usize];
+    let x = bf16_inputs((m * case.k) as usize, 0x5917 + u64::from(m));
+    let q = quant_rows_bytes(&x, m, case.k);
+    arena[..q.len()].copy_from_slice(&q);
+    World {
+        arena: DeviceBuffer::upload_bytes(device, &arena).unwrap(),
+        weights: (weights.iter())
+            .map(|w| DeviceBuffer::upload_bytes(device, w).unwrap())
+            .collect(),
+    }
+}
+
+/// The legacy chain's launches of `parts` of `steps` (the worker's before the fold): 0 the group's
+/// B8 at `pairs = m` into `qg`, k and v; 1 `gate_split_bf16` of `qg`. On the legacy default
+/// stream, not waited for.
+fn split_legacy_async(w: &World, steps: &[CudaStep; 2], parts: std::ops::Range<usize>) {
+    let off = |a: ArenaOffset| w.arena.ptr().wrapping_byte_add(a.0 as usize);
+    let [CudaStep::GemvGroupTcFp8(g), CudaStep::GateSplit(s)] = *steps else {
+        unreachable!("a q/k/v group and its split")
+    };
+    let weight = |b: WeightIx, n: u32| {
+        let p = w.weights[b.0 as usize].ptr();
+        let at = fp8_weight(n, g.k).unwrap().scale as usize;
+        (p.cast_const(), p.wrapping_byte_add(at).cast_const())
+    };
+    let at = QuantRowsFp8 {
+        x: g.a,
+        q: g.a,
+        rows: g.m,
+        cols: g.k,
+    }
+    .scale_at()
+    .unwrap();
+    let (x, xs) = (
+        off(g.a).cast_const(),
+        off(ArenaOffset(g.a.0 + at)).cast_const(),
+    );
+    let members: Vec<_> = (g.members().iter().flatten())
+        .map(|m| (weight(m.b, m.n), off(m.c), m.n))
+        .collect();
+    // SAFETY: every pointer is the arena's or a weight's, each slot wider than its operand at
+    // m = 64; the worker's legacy arms on the default stream.
+    unsafe {
+        if parts.contains(&0) {
+            kernels::gemv_fp8_b8(
+                (x, xs, g.m),
+                &members,
+                g.k,
+                (g.m, 1, None),
+                B8Store::Bf16 { residual: None },
+                std::ptr::null_mut(),
+            )
+            .expect("the legacy q/k/v group");
+        }
+        if parts.contains(&1) {
+            kernels::gate_split_bf16(
+                off(s.qg).cast_const(),
+                off(s.q),
+                off(s.gate),
+                (s.rows, s.half_cols),
+                s.head_dim,
+                std::ptr::null_mut(),
+            )
+            .expect("the legacy gate split");
+        }
+    }
+}
+
+/// The correctness rule of the fold: bit-identical. A store permutation changes no arithmetic, so
+/// the query, the gate, k and v the folded group writes are the legacy chain's (the group's B8
+/// into `qg`, then `gate_split_bf16`) bit for bit, at every bucket size; and the folded group
+/// writes no `qg` (its slot stays poisoned).
+#[test]
+fn the_folded_gate_split_plays_the_legacy_chains_bits_at_every_m() {
+    let device = h100();
+    let mut failed = 0;
+    for case in &SPLIT_CASES {
+        let weights = case.weights();
+        for m in BF16_MS {
+            let steps = case.steps(m);
+            let folded = case.folded(m);
+            let theirs = split_world(&device, case, &weights, m);
+            {
+                let _bound = device.bind().unwrap();
+                split_legacy_async(&theirs, &steps, 0..2);
+                sync(&device);
+            }
+            let ours = split_world(&device, case, &weights, m);
+            let seg = segment(&[folded]);
+            let dev =
+                DeviceSegment::upload(&device, seg, &[folded], ours.operands()).expect("upload");
+            play(&device, &dev, Entry::Executor);
+            let mut line = format!("EXEC_SPLIT {} m={m}", case.name);
+            let mut ok = true;
+            for (what, slot, len) in case.outputs(m) {
+                let (a, b) = (
+                    ours.read(slot * SPLIT_SLOT, len),
+                    theirs.read(slot * SPLIT_SLOT, len),
+                );
+                assert!(
+                    b.iter().any(|&x| x != 0xA5),
+                    "{} m={m}: the legacy chain wrote its {what}",
+                    case.name
+                );
+                let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                ok &= diff == 0;
+                line += &format!(" {what} {diff}");
+            }
+            let qg = ours.read(SPLIT_QG * SPLIT_SLOT, 2 * (m * case.qg) as usize);
+            let written = qg.iter().filter(|&&x| x != 0xA5).count();
+            ok &= written == 0;
+            println!(
+                "{line} bytes differ, qg {written} bytes written: {}",
+                if ok { "IDENTICAL" } else { "DIFFERS" }
+            );
+            failed += u32::from(!ok);
+        }
+    }
+    assert_eq!(
+        failed, 0,
+        "every folded split bit-identical to the legacy chain"
+    );
+}
+
+/// Every q/k/v group at every m, timed by CUDA events in the three cache modes of
+/// `every_decode_bf16_gemv_is_timed_against_its_legacy_launches`: the executor with the fold (one
+/// launch), the executor without it then the legacy `gate_split_bf16` (the tape before the fold),
+/// and the legacy chain's two launches.
+#[test]
+fn every_folded_gate_split_is_timed_against_the_unfolded_chain() {
+    let device = h100();
+    let flush_n = 24_576u32;
+    let flush_k = 5120u32;
+    let flush_w = [weight(flush_n, flush_k, 99, &[])];
+    let flush = world(&device, &flush_w, flush_k, 98);
+    let flush_step = gemv(0, 0, 2, flush_n, flush_k, None);
+    const BIG: usize = 8 << 30;
+    let mut big = std::ptr::null_mut();
+    {
+        let _bound = device.bind().unwrap();
+        // SAFETY: an out-pointer to a local; never freed (the test process exits).
+        assert_eq!(unsafe { cudaMalloc(&mut big, BIG) }, 0, "cudaMalloc 8 GB");
+    }
+    for case in &SPLIT_CASES {
+        let weights = case.weights();
+        for m in BF16_MS {
+            let steps = case.steps(m);
+            let folded = case.folded(m);
+            let w = split_world(&device, case, &weights, m);
+            let upload = |s: &[CudaStep]| {
+                DeviceSegment::upload(&device, segment(s), s, w.operands()).expect("upload")
+            };
+            let (fold_dev, group_dev) = (upload(&[folded]), upload(&steps[..1]));
+            let bound = device.bind().unwrap();
+            let launch = |dev: &DeviceSegment, entry| unsafe {
+                device
+                    .executor()
+                    .launch(&bound, entry, dev, std::ptr::null_mut())
+                    .expect("the executor's launch")
+            };
+            for mode in ["warm", "flushed", "decode"] {
+                let before = || match mode {
+                    "warm" => {}
+                    "flushed" => legacy_async(&flush, &flush_step),
+                    _ => {
+                        // SAFETY: `big` is `BIG` bytes of this device, on the default stream.
+                        let r = unsafe { cudaMemsetAsync(big, 0, BIG, std::ptr::null_mut()) };
+                        assert_eq!(r, 0, "memset");
+                        launch(&fold_dev, Entry::NearMiss);
+                    }
+                };
+                let ours = timed(before, || launch(&fold_dev, Entry::Executor));
+                let unfolded = timed(before, || {
+                    launch(&group_dev, Entry::Executor);
+                    split_legacy_async(&w, &steps, 1..2);
+                });
+                let legacy = timed(before, || split_legacy_async(&w, &steps, 0..2));
+                println!(
+                    "EXEC_SPLIT_TIME {} m={m} {mode} folded_us {ours:.2} unfolded_us \
+                     {unfolded:.2} legacy_us {legacy:.2} folded/unfolded {:.3}",
+                    case.name,
+                    ours / unfolded
                 );
             }
         }

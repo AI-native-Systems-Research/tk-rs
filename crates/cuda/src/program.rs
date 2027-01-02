@@ -206,7 +206,10 @@ pub fn template_of(step: &CudaStep) -> Option<Ported> {
     };
     match *step {
         CudaStep::GemvTcFp8(g) => Some(ring(e4m3(g.m), B8.tiles(g.n), g.m, g.k)),
-        CudaStep::GemvGroupTcFp8(g) => Some(ring(e4m3(g.m), group(&g, &B8), g.m, g.k)),
+        CudaStep::GemvGroupTcFp8(g)
+        | CudaStep::GemvGroupSplitTcFp8(crate::step::GemvGroupSplitTcFp8 { group: g, .. }) => {
+            Some(ring(e4m3(g.m), group(&g, &B8), g.m, g.k))
+        }
         CudaStep::Gemv(g) => Some(ring(bf16(g.m), B8_BF16.tiles(g.n), g.m, g.k)),
         CudaStep::GemvGroup(g) => Some(ring(bf16(g.m), group(&g, &B8_BF16), g.m, g.k)),
         CudaStep::GateUpTcFp8(t) => {

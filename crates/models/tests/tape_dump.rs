@@ -337,6 +337,14 @@ fn step_record(s: &CudaStep) -> Value {
             )
         }
         CudaStep::GemvGroupTcFp8(g) => ("gemv_fp8_b8 (per member)", group(g), Value::Null),
+        CudaStep::GemvGroupSplitTcFp8(t) => (
+            "the megakernel's fp8 B8 group, one member's rows head-split (gemv_fp8_b8 + \
+             gate_split_bf16)",
+            json!({"group": group(&t.group), "split": {"member": t.split.member,
+                   "q": off(t.split.q), "gate": off(t.split.gate),
+                   "head_dim": t.split.head_dim}}),
+            Value::Null,
+        ),
         CudaStep::RmsNorm(n) => (
             "rms_norm_bf16, or rms_norm_quant_row's row kernel when norm_row_takes",
             norm(n),

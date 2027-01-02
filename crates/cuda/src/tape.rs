@@ -797,6 +797,10 @@ pub enum TapeError {
     /// lowering puts every one the tensor cores take on them (`step::gemv_tc_takes`, any `n`,
     /// #83 3.4), and the CUDA-core launcher takes no shape they do not.
     CudaCoreGemv { step: usize },
+    /// The `step`-th step is a GEMV group with a head-split member (#83 3.4) whose member or
+    /// shape the split does not take (`step::GemvGroupSplitTcFp8::folds`): no member at its
+    /// index, or rows that are not whole heads of a head dim of whole tiles.
+    SplitStore { step: usize },
     /// The GEMV scratch is missing, present with no split step, of other bytes than the largest
     /// split step writes (`want`), misaligned, past the arena, or over a region.
     GemvScratch {
@@ -1158,6 +1162,11 @@ impl std::fmt::Display for TapeError {
                 "step {step} is a CUDA-core fp8 GEMV: every fp8 GEMV a tape plays is on the \
                  tensor cores"
             ),
+            Self::SplitStore { step } => write!(
+                f,
+                "step {step} head-splits a member its store does not take: the member is the \
+                 group's and its rows whole heads of query and gate, the head dim whole tiles"
+            ),
             Self::RotaryMismatch { step, table, tape } => match tape {
                 Some(t) => write!(
                     f,
@@ -1492,9 +1501,10 @@ impl CudaTape {
     fn check_group(&self, step: usize, s: &CudaStep) -> Result<(), TapeError> {
         let parts: Vec<CudaStep> = s.parts().into_iter().flatten().collect();
         let writes = (parts.iter())
-            .map(|p| p.extents().map(|e| e.writes))
-            .collect::<Option<Vec<ArenaSpan>>>()
+            .map(|p| p.extents().map(|e| [Some(e.writes), e.second_write]))
+            .collect::<Option<Vec<_>>>()
             .ok_or(TapeError::StepOverflow { step })?;
+        let writes: Vec<ArenaSpan> = writes.into_iter().flatten().flatten().collect();
         for (i, &w) in writes.iter().enumerate() {
             if writes[..i].iter().any(|&v| overlap(v, w)) {
                 return Err(TapeError::WritesOverlap { step });
@@ -2064,6 +2074,11 @@ impl CudaTape {
             | CudaStep::GemmNarrowGroupFp8(_)
             | CudaStep::GemvGroupFp8(_)
             | CudaStep::GemvGroupTcFp8(_) => Ok(()),
+            // Its other members are checked as parts; the split member's store is the split's.
+            CudaStep::GemvGroupSplitTcFp8(t) => match t.folds() {
+                true => Ok(()),
+                false => Err(TapeError::SplitStore { step }),
+            },
             // The quant scratch's writer and readers: `quant_region` checks them.
             CudaStep::QuantRowsFp8(_)
             | CudaStep::ActQuantFp8(_)
@@ -4412,6 +4427,7 @@ mod tests {
                 region: Region::BlockTable,
                 sequences: 8,
             },
+            TapeError::SplitStore { step: 1 },
             TapeError::GemvShape {
                 step: 1,
                 n: 8,
@@ -4452,6 +4468,7 @@ mod tests {
                 | TapeError::OneRowStep { .. }
                 | TapeError::GemvShape { .. }
                 | TapeError::CudaCoreGemv { .. }
+                | TapeError::SplitStore { .. }
                 | TapeError::RotaryMismatch { .. }
                 | TapeError::WriteOverRegion { .. }
                 | TapeError::GdnRegionOutside { .. }

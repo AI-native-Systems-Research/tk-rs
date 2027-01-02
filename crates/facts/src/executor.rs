@@ -238,7 +238,7 @@ pub enum TemplateId {
 }
 
 /// The bytes of one step's operands: every template's record is this size.
-pub const STEP_BYTES: usize = 192;
+pub const STEP_BYTES: usize = 208;
 
 /// The stages of a lane's ring: one sequence of loads over every template the lane plays (its
 /// semaphores' phases), so every ring template takes them.
@@ -331,6 +331,10 @@ pub const GEMV_TC_MEMBERS: usize = 3;
 /// its input row as the pair's bf16 act at `x_bf16`, `k` columns. A GEMV reads none of the four.
 /// An unscaled (bf16) GEMV has no `a_scale` (0), and its `w_scale` is each member's own `[n, k]`
 /// bf16 weight, which only the near-miss reads (its probe: a tile's first row's first element).
+/// A GEMV group with a head-split member (`step::CudaStep::GemvGroupSplitTcFp8`, #83 3.4) names it
+/// by `split_member` and its head dim by `split_head_dim` (0: every member dense): that member's
+/// `out` is the query and `split_gate` the gate, each `[m, n/2]`, its rows stored by
+/// `template::HeadSplit`.
 /// Every address a device address; every map 64-aligned global memory the runtime encoded at
 /// load.
 #[repr(C, align(16))]
@@ -357,7 +361,10 @@ pub struct GemvTcArgs {
     pub parts: u32,
     pub x_bf16: u64,
     pub k: u32,
+    pub split_head_dim: u32,
+    pub split_member: u32,
     pub _pad: u32,
+    pub split_gate: u64,
 }
 
 impl GemvTcArgs {
@@ -387,7 +394,7 @@ pub struct QuantActArgs {
     pub q: u64,
     pub scale: u64,
     pub amax: u64,
-    pub _pad: [u64; 17],
+    pub _pad: [u64; 19],
 }
 
 const _: () = assert!(
@@ -474,7 +481,7 @@ mod tests {
         assert_eq!(THREADS, 384);
         assert_eq!(SMEM, 1024 + 2 * (98_304 + 8192 + 512));
         assert_eq!(core::mem::size_of::<Op>(), 32);
-        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 192);
+        assert_eq!(core::mem::size_of::<GemvTcArgs>(), 208);
     }
 
     #[test]

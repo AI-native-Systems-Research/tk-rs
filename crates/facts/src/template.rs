@@ -210,6 +210,47 @@ impl GemvRows {
     }
 }
 
+/// A GEMV member's output stored head-split (#83 3.4, the Qwen attention's `attn_output_gate`): its
+/// `n` weight rows are heads of `2 · head_dim`, each the head's query then its gate, and row `r` of
+/// head `h = r / (2·head_dim)`, lane `d = r % (2·head_dim)`, goes to column `h·head_dim + d` of the
+/// query `[m, n/2]` when `d < head_dim`, else to column `h·head_dim + d − head_dim` of the gate
+/// `[m, n/2]`: `kernels/gate_split_bf16.cu`'s permutation. The one place that law is stated: the
+/// lowering folds a split into its GEMV by [`Self::takes`], and the executor's epilogue stores a
+/// tile by [`Self::tile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadSplit {
+    pub head_dim: u32,
+}
+
+impl HeadSplit {
+    /// Whether a member of `n` rows stores this split: `head_dim` a non-zero multiple of a tile's
+    /// [`B8`] rows (so each tile's rows are one head's query or its gate, never both: 256 is four
+    /// tiles of each), and `n` whole heads of query and gate.
+    pub const fn takes(self, n: u32) -> bool {
+        self.head_dim != 0
+            && self.head_dim.is_multiple_of(B8.rows)
+            && n != 0
+            && n.is_multiple_of(2 * self.head_dim)
+    }
+
+    /// Where a tile whose first weight row is `first_row` (a multiple of [`B8`]'s rows) stores:
+    /// whether it is a gate's rows, and its first row's column in the query or the gate. Its row
+    /// `first_row + l` is that column plus `l`.
+    pub const fn tile(self, first_row: u32) -> (bool, u32) {
+        let head = first_row / (2 * self.head_dim);
+        let lane = first_row % (2 * self.head_dim);
+        let gate = lane >= self.head_dim;
+        let d = if gate { lane - self.head_dim } else { lane };
+        (gate, head * self.head_dim + d)
+    }
+}
+
+const _: () = assert!(
+    B8_WIDE.rows == B8.rows && B8_BF16.rows == B8.rows && B8_BF16_WIDE.rows == B8.rows,
+    "every GEMV shape's tile is B8's rows, so a head split's tiles are one head half whatever \
+     the box"
+);
+
 /// The gate/up pair's output columns a tile: its weight tile's first half the gate's rows (its
 /// consumer warps 0 and 1), its second half the same rows of the up (warps 2 and 3).
 pub const GATE_UP_ROWS: u32 = B8.rows / 2;
@@ -533,6 +574,27 @@ mod tests {
         );
         assert_eq!((GemvElem::E4m3.bytes(), GemvElem::Bf16.bytes()), (1, 2));
         assert!(GemvElem::E4m3.scaled() && !GemvElem::Bf16.scaled());
+    }
+
+    #[test]
+    fn a_head_split_stores_each_tile_in_one_head_half() {
+        let s = HeadSplit { head_dim: 256 };
+        // The 27B's q+gate (24 heads, 12,288 rows) and the 35B's (16 heads, 8,192).
+        assert!(s.takes(12_288) && s.takes(8192));
+        // Rows not whole heads of query and gate, and head dims off a tile's rows (the
+        // near-misses): 256 rows is one head's query alone; 96 and 0 split a tile or nothing.
+        assert!(!s.takes(256) && !s.takes(12_288 + 256) && !s.takes(0));
+        for hd in [0, 96, 32] {
+            assert!(!HeadSplit { head_dim: hd }.takes(12_288), "{hd}");
+        }
+        assert!(HeadSplit { head_dim: 64 }.takes(128));
+        // Head 0's query, its gate, head 1's query, head 23's last gate tile.
+        assert_eq!(s.tile(0), (false, 0));
+        assert_eq!(s.tile(192), (false, 192));
+        assert_eq!(s.tile(256), (true, 0));
+        assert_eq!(s.tile(448), (true, 192));
+        assert_eq!(s.tile(512), (false, 256));
+        assert_eq!(s.tile(12_288 - 64), (true, 23 * 256 + 192));
     }
 
     #[test]

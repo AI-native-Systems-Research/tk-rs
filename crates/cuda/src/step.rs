@@ -30,7 +30,7 @@ pub use crate::kernel_consts::{
     SILU_MUL_BF16_COLS, SOFT_CAP_BF16_COLS,
 };
 use crate::tape::{ArenaOffset, ArenaSpan, CUDA_ACT_BYTES, WeightIx};
-use crate::template::GemvRows;
+use crate::template::{GemvRows, HeadSplit};
 
 /// One launch-emitting step of a lowered tape, its operands already resolved: one kernel launch,
 /// or two stream-ordered launches (a `RopeAppend` rotates K, then writes the cache).
@@ -228,6 +228,11 @@ pub enum CudaStep {
     GemvTcFp8(GemmBf16),
     /// [`Self::GemvGroupFp8`] on the tensor cores, each member as [`Self::GemvTcFp8`].
     GemvGroupTcFp8(GemmGroupBf16),
+    /// [`Self::GemvGroupTcFp8`] with the [`Self::GateSplit`] of one member's output folded into
+    /// that member's store (#83 3.4, `canonical::fold_gate_splits`): the member's rows go to the
+    /// split's query and gate by [`crate::template::HeadSplit`], its own output is not written.
+    /// The bits of the group then the split: a store permutation, no arithmetic.
+    GemvGroupSplitTcFp8(GemvGroupSplitTcFp8),
     /// [`Self::GateUpAct`] on the tensor cores, a megakernel step (`program::Template::GateUpTc`):
     /// the gate and the up as B8's f32 sums off the quantized rows, one tile holding the same rows
     /// of both, then `out = bf16(act(gate, up))`, `kernels/act_quant_fp8.cu`'s act. Its
@@ -1278,6 +1283,64 @@ pub struct GateSplitBf16 {
     pub head_dim: u32,
 }
 
+/// Where a [`GemvGroupSplitTcFp8`]'s split member stores: member `member` (its index in
+/// [`GemmGroupBf16::members`]), its rows head-split ([`HeadSplit`] of `head_dim`) into `q` and
+/// `gate`, each `[m, n/2]` bf16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GateSplitStore {
+    pub member: u32,
+    pub q: ArenaOffset,
+    pub gate: ArenaOffset,
+    pub head_dim: u32,
+}
+
+/// [`CudaStep::GemvGroupSplitTcFp8`]: the group, its split member's `c` the `qg` the folded split
+/// read (no longer written), and the split's store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GemvGroupSplitTcFp8 {
+    pub group: GemmGroupBf16,
+    pub split: GateSplitStore,
+}
+
+impl GemvGroupSplitTcFp8 {
+    /// The split member; `None` when `split.member` names no member of the group.
+    pub const fn member(&self) -> Option<GroupMember> {
+        match self.split.member {
+            0 => Some(self.group.first),
+            1 => Some(self.group.second),
+            2 => self.group.third,
+            _ => None,
+        }
+    }
+
+    /// Whether the group and the split it folds are the fold's (`canonical::fold_gate_splits`):
+    /// the split member's `n` is one [`HeadSplit`] takes, at the group's rows.
+    pub const fn folds(&self) -> bool {
+        match self.member() {
+            Some(m) => HeadSplit {
+                head_dim: self.split.head_dim,
+            }
+            .takes(m.n),
+            None => false,
+        }
+    }
+
+    /// The [`GateSplitBf16`] it folded: of the split member's `c`, at the group's rows.
+    pub const fn gate_split(&self) -> Option<GateSplitBf16> {
+        match self.member() {
+            Some(m) => Some(GateSplitBf16 {
+                qg: m.c,
+                q: self.split.q,
+                gate: self.split.gate,
+                rows: self.group.m,
+                half_cols: m.n / 2,
+                head_dim: self.split.head_dim,
+            }),
+            None => None,
+        }
+    }
+}
+
 /// `out = attn / (1 + e^(−gate))` over `[rows, cols]`, bf16 in and out, computed in f32 and
 /// rounded once. No broadcast: all three are arena slots of the same shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -2244,6 +2307,7 @@ impl CudaStep {
             | Self::GemvGroup(_)
             | Self::GemvTcFp8(_)
             | Self::GemvGroupTcFp8(_)
+            | Self::GemvGroupSplitTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
@@ -2310,6 +2374,7 @@ impl CudaStep {
             // The tensor-core kinds are picked after the fold groups (`gemv_tc_takes`).
             | Self::GemvTcFp8(_)
             | Self::GemvGroupTcFp8(_)
+            | Self::GemvGroupSplitTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
@@ -2330,7 +2395,9 @@ impl CudaStep {
             Self::GemmNarrowGroupFp8(g) => Some((GroupKind::GemmNarrowFp8, g)),
             Self::GemvGroupFp8(GemvGroupBf16 { group: g, .. }) => Some((GroupKind::GemvFp8, g)),
             Self::GemvGroupTcFp8(g) => Some((GroupKind::GemvTcFp8, g)),
-            Self::GemvTcFp8(_)
+            // Its split member is no GEMM of its own kind: [`Self::parts`] names it itself.
+            Self::GemvGroupSplitTcFp8(_)
+            | Self::GemvTcFp8(_)
             | Self::GateUpTcFp8(_)
             | Self::ActQuantFp8(_)
             | Self::GemvQuantTcFp8(_)
@@ -2422,9 +2489,10 @@ impl CudaStep {
             | Self::GemmCol64Fp8(g)
             | Self::GemmNarrowFp8(g)
             | Self::GemvTcFp8(g) => g,
-            Self::GemmGroupFp8(g) | Self::GemmNarrowGroupFp8(g) | Self::GemvGroupTcFp8(g) => {
-                g.member(g.first)
-            }
+            Self::GemmGroupFp8(g)
+            | Self::GemmNarrowGroupFp8(g)
+            | Self::GemvGroupTcFp8(g)
+            | Self::GemvGroupSplitTcFp8(GemvGroupSplitTcFp8 { group: g, .. }) => g.member(g.first),
             Self::GateUpTcFp8(t) => t.fold.gate,
             Self::GateUpAct(GateUpActBf16 {
                 gate,
@@ -2480,6 +2548,21 @@ impl CudaStep {
     pub fn parts(&self) -> [Option<CudaStep>; 3] {
         if let Some((kind, g)) = self.group() {
             return g.members().map(|m| m.map(|m| kind.step(g.member(m))));
+        }
+        // A group with a head-split member (#83 3.4): each member as the GEMV it is on its own,
+        // but the split member, which is the step itself (its extents are that member's, writing
+        // the query and the gate).
+        if let Self::GemvGroupSplitTcFp8(t) = self {
+            let split = t.split.member as usize;
+            let mut i = 0;
+            return t.group.members().map(|m| {
+                let part = m.map(|m| match i == split {
+                    true => *self,
+                    false => Self::GemvTcFp8(t.group.member(m)),
+                });
+                i += 1;
+                part
+            });
         }
         // A gate/up step's GEMMs, each its own kernel step, then the activation over their
         // colours: what the chain it folds computes, each part checked as that step.
@@ -2842,6 +2925,24 @@ impl CudaStep {
                     kv: None,
                     gdn: None,
                     in_place: false,
+                })
+            }
+            // The split member's GEMV, its output the query then the gate, each half its rows (the
+            // other members are its other parts: [`Self::parts`]).
+            Self::GemvGroupSplitTcFp8(t) => {
+                let (Some(m), Some(split)) = (t.member(), t.gate_split()) else {
+                    return None;
+                };
+                let (Some(e), Some(hb)) = (
+                    Self::GemvTcFp8(t.group.member(m)).extents(),
+                    bf16_bytes(split.rows, split.half_cols),
+                ) else {
+                    return None;
+                };
+                Some(StepExtents {
+                    writes: span(split.q, hb),
+                    second_write: Some(span(split.gate, hb)),
+                    ..e
                 })
             }
             // The GEMV's, its input the bf16 act it quantizes.
@@ -3750,7 +3851,11 @@ impl CudaStep {
                 group: GemmGroupBf16 { first, .. },
                 ..
             })
-            | Self::GemvGroupTcFp8(GemmGroupBf16 { first, .. }) => Some(&mut first.b),
+            | Self::GemvGroupTcFp8(GemmGroupBf16 { first, .. })
+            | Self::GemvGroupSplitTcFp8(GemvGroupSplitTcFp8 {
+                group: GemmGroupBf16 { first, .. },
+                ..
+            }) => Some(&mut first.b),
             Self::Add(_)
             | Self::SiluMul(_)
             | Self::Rope(_)
@@ -3784,7 +3889,8 @@ impl CudaStep {
             | Self::GemmGroupFp8(g)
             | Self::GemmNarrowGroupFp8(g)
             | Self::GemvGroupFp8(GemvGroupBf16 { group: g, .. })
-            | Self::GemvGroupTcFp8(g) => {
+            | Self::GemvGroupTcFp8(g)
+            | Self::GemvGroupSplitTcFp8(GemvGroupSplitTcFp8 { group: g, .. }) => {
                 let GemmGroupBf16 {
                     first,
                     second,
