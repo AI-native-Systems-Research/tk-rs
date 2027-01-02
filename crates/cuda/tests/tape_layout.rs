@@ -1859,11 +1859,10 @@ fn a_narrow_gemm_off_the_vector_is_refused() {
     ));
 }
 
-/// The narrow GEMM's rows are not tiled: any `m` lowers to it, one row included (its bits for a
-/// row do not depend on the row's place, so a decode's `a` and `b` projections keep the
-/// prefill's).
+/// The narrow GEMM's rows are not tiled: any `m` of two or more lowers to it, and one row to the
+/// GEMV (#83 3.4, `gemm_kernel`: the decode GEMV masks its last tile to any `n`).
 #[test]
-fn a_narrow_gemm_takes_any_rows() {
+fn a_narrow_gemm_takes_any_rows_but_one() {
     let c = lower_with(&with_hidden(chain_input(37, 8, &[64])), QWEN3_5_FACTS)
         .expect("a 37-row narrow GEMM lowers");
     assert!(matches!(
@@ -1875,11 +1874,22 @@ fn a_narrow_gemm_takes_any_rows() {
             ..
         })]
     ));
-    let c = lower_with(&with_hidden(chain_input(1, 1024, &[16])), QWEN3_5_FACTS)
-        .expect("a one-row narrow GEMM lowers");
+    let c = lower_with(&with_hidden(chain_input(2, 1024, &[16])), QWEN3_5_FACTS)
+        .expect("a two-row narrow GEMM lowers");
     assert!(matches!(
         c.steps.as_slice(),
         [CudaStep::GemmNarrow(GemmBf16 {
+            m: 2,
+            n: 16,
+            k: 1024,
+            ..
+        })]
+    ));
+    let c = lower_with(&with_hidden(chain_input(1, 1024, &[16])), QWEN3_5_FACTS)
+        .expect("a one-row GEMM of a narrow n lowers");
+    assert!(matches!(
+        c.steps.as_slice(),
+        [CudaStep::Gemv(GemmBf16 {
             m: 1,
             n: 16,
             k: 1024,

@@ -23,7 +23,8 @@
 //!   against its bytes floor (weights plus activations over 3.35 TB/s) and the legacy chain.
 //!
 //! - The bf16 GEMVs (#83 3.3): every bf16 decode GEMV shape of the FP8 tapes (the three
-//!   lm_heads, the 35B's GDN groups and its residual out-projection) and a near-miss of both
+//!   lm_heads, the 35B's GDN groups, its residual out-projection and, since 3.4, its one-column
+//!   shared-expert gate) and a near-miss of both
 //!   tails, at m = 1, 8, 16, 32 and 64, against an f64 reference beside the legacy launches
 //!   (`gemv_bf16_abt` and its split, residual and group forms, one launch a row): a named change
 //!   of reduction order (WGMMA's f32 over 16-element K chunks for the legacy kernel's per-lane
@@ -956,24 +957,35 @@ fn every_mlp_layer_is_timed_against_its_bytes_floor() {
 
 // ── The bf16 GEMVs (#83 3.3) ───────────────────────────────────────────────────────────────────
 
+/// The legacy kernel a bf16 case's step replaced, which the fixture measures it against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bf16Legacy {
+    /// `gemv_bf16_abt` and its split, residual and group forms, one launch a row (#83 3.3).
+    Gemv,
+    /// `gemm_narrow_bf16_abt`, one launch of every row (the one-row narrow GEMM before 3.4).
+    Narrow,
+}
+
 /// One bf16 GEMV of the FP8 decode tapes: its members' rows (one for a dense GEMV, two for a
-/// group), its `k`, whether it adds a residual, and the stride of the weight rows the f64
-/// reference checks (1: every row; an lm_head's a subsample, with its last row).
+/// group), its `k`, whether it adds a residual, the stride of the weight rows the f64 reference
+/// checks (1: every row; an lm_head's a subsample, with its last row), and its legacy kernel.
 struct Bf16Case {
     name: &'static str,
     ns: &'static [u32],
     k: u32,
     residual: bool,
     every: usize,
+    legacy: Bf16Legacy,
 }
 
-const BF16_CASES: [Bf16Case; 7] = [
+const BF16_CASES: [Bf16Case; 8] = [
     Bf16Case {
         name: "27b-lm_head",
         ns: &[248_320],
         k: 5120,
         residual: false,
         every: 97,
+        legacy: Bf16Legacy::Gemv,
     },
     Bf16Case {
         name: "35b-lm_head",
@@ -981,6 +993,7 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 2048,
         residual: false,
         every: 97,
+        legacy: Bf16Legacy::Gemv,
     },
     Bf16Case {
         name: "gemma-lm_head",
@@ -988,6 +1001,7 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 2816,
         residual: false,
         every: 97,
+        legacy: Bf16Legacy::Gemv,
     },
     Bf16Case {
         name: "35b-gdn-qkv/z",
@@ -995,6 +1009,7 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 2048,
         residual: false,
         every: 1,
+        legacy: Bf16Legacy::Gemv,
     },
     Bf16Case {
         name: "35b-gdn-a/b",
@@ -1002,6 +1017,7 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 2048,
         residual: false,
         every: 1,
+        legacy: Bf16Legacy::Gemv,
     },
     Bf16Case {
         name: "35b-out-proj",
@@ -1009,6 +1025,17 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 4096,
         residual: true,
         every: 1,
+        legacy: Bf16Legacy::Gemv,
+    },
+    // The 35B's shared-expert gate (#83 3.4: a one-row narrow GEMM is the GEMV): one weight row,
+    // its tile's 63 others TMA's zero fill and never stored.
+    Bf16Case {
+        name: "35b-shared-gate",
+        ns: &[1],
+        k: 2048,
+        residual: false,
+        every: 1,
+        legacy: Bf16Legacy::Narrow,
     },
     // The near-miss of both tails no tape shape has: a last tile of 40 rows (1,000 = 15·64 + 40)
     // and a K tail of 8 columns (520 = 4·128 + 8, its zeroed atom 56 two-byte elements).
@@ -1018,6 +1045,7 @@ const BF16_CASES: [Bf16Case; 7] = [
         k: 520,
         residual: true,
         every: 1,
+        legacy: Bf16Legacy::Gemv,
     },
 ];
 
@@ -1126,12 +1154,33 @@ fn bf16_arena(
 }
 
 /// The legacy launches of `step` (the worker's `Gemv` and `GemvGroup` arms before #83 3.3, at the
-/// split `GemvSplit::of` picks), one a row, on the legacy default stream, not waited for.
-fn bf16_legacy_async(arena: &DeviceBuffer, weights: &[DeviceBuffer], step: &CudaStep, slot: u64) {
+/// split `GemvSplit::of` picks, one a row; or its `GemmNarrow` arm before 3.4, one launch), on the
+/// legacy default stream, not waited for.
+fn bf16_legacy_async(
+    arena: &DeviceBuffer,
+    weights: &[DeviceBuffer],
+    case: &Bf16Case,
+    step: &CudaStep,
+    slot: u64,
+) {
     let at = |a: ArenaOffset, bytes: u64| arena.ptr().wrapping_byte_add((a.0 + bytes) as usize);
     let partials = ArenaOffset(BF16_PARTIALS * slot);
     let null = std::ptr::null_mut();
     match *step {
+        CudaStep::Gemv(g) if case.legacy == Bf16Legacy::Narrow => {
+            let b = weights[g.b.0 as usize].ptr().cast_const();
+            // SAFETY: as the GEMV arm's; the narrow GEMM takes every row in one launch.
+            let r = unsafe {
+                kernels::gemm_narrow_bf16_abt(
+                    at(g.a, 0).cast_const(),
+                    b,
+                    at(g.c, 0),
+                    (g.m, g.n, g.k),
+                    null,
+                )
+            };
+            r.expect("the legacy narrow GEMM");
+        }
         CudaStep::Gemv(g) => {
             let b = weights[g.b.0 as usize].ptr().cast_const();
             let (n, k) = (u64::from(g.n), u64::from(g.k));
@@ -1271,7 +1320,7 @@ fn the_bf16_gemvs_play_within_the_legacy_gemvs_error() {
             let (theirs, x, residual) = bf16_arena(&device, case, m, 61 + u64::from(m));
             {
                 let _bound = device.bind().unwrap();
-                bf16_legacy_async(&theirs, &weights, &step, slot);
+                bf16_legacy_async(&theirs, &weights, case, &step, slot);
                 sync(&device);
             }
             let (ours, _, _) = bf16_arena(&device, case, m, 61 + u64::from(m));
@@ -1395,7 +1444,9 @@ fn every_decode_bf16_gemv_is_timed_against_its_legacy_launches() {
                     }
                 };
                 let ours = timed(before, || launch(Entry::Executor));
-                let theirs = timed(before, || bf16_legacy_async(&arena, &weights, &step, slot));
+                let theirs = timed(before, || {
+                    bf16_legacy_async(&arena, &weights, case, &step, slot)
+                });
                 println!(
                     "EXEC_BF16_TIME {} m={m} {mode} executor_us {ours:.2} legacy_us {theirs:.2} \
                      ratio {:.3} executor_GBps {:.0} legacy_GBps {:.0}",
@@ -1432,6 +1483,7 @@ fn the_template_near_miss_catches_a_skipped_arrive_in_the_bf16_gemv() {
         k,
         residual: false,
         every: 1,
+        legacy: Bf16Legacy::Gemv,
     };
     let slot = case.slot(1);
     let step = case.step(1, slot);

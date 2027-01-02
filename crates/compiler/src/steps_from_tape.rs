@@ -304,8 +304,7 @@ pub fn lower_fused(
         CudaFusion::SiluMul => gated_mul(cx, s, fusion.shape, computes).map(CudaStep::SiluMul),
         CudaFusion::GeluMul => gated_mul(cx, s, fusion.shape, computes).map(CudaStep::GeluMul),
         CudaFusion::MoeRoute => moe_route(cx, s, fusion.shape, computes).map(CudaStep::MoeRoute),
-        CudaFusion::SiblingMatmuls => sibling_matmuls(cx, s, fusion.shape, computes, false),
-        CudaFusion::SiblingMatvecs => sibling_matmuls(cx, s, fusion.shape, computes, true),
+        CudaFusion::SiblingMatmuls => sibling_matmuls(cx, s, fusion.shape, computes),
         CudaFusion::AddRmsNorm => add_rms_norm(cx, s, fusion.shape, computes),
         CudaFusion::NormAdd => norm_add(cx, s, fusion.shape, computes),
         CudaFusion::GateUpSiluMul => gate_up_act(cx, s, fusion.shape, computes, GatedOp::Silu),
@@ -685,16 +684,14 @@ fn absorbed_step<'c, 'a>(
 /// The `SiblingMatmuls` fold (#1049): the driving `MatmulTile` and the siblings its shape names,
 /// each lowered as the GEMM it is on its own ([`lower_step`]), as one grouped launch of that
 /// kernel. Every member must have lowered to the same kernel over the same `a`, `m` and `k` (the
-/// fold's band picks one kernel; a member that did not is refused, never split apart). `matvecs`
-/// ([`CudaFusion::SiblingMatvecs`], the one-row bucket's row, FP8 S8 W4b): a one-row bf16 narrow
-/// group launches as the GEMV group, each member under the GEMV's rule ([`gemv_shape`]); a lone
-/// narrow GEMM keeps its kernel.
+/// fold's band picks one kernel; a member that did not is refused, never split apart). At one
+/// row every bf16 member is a GEMV ([`gemm_kernel`]), so the one-row bucket's narrow siblings
+/// (the 35B's GDN `a` and `b`) are the GEMV group.
 fn sibling_matmuls(
     cx: &StepCx<'_>,
     s: &TapeStep<'_>,
     shape: FusedShape,
     computes: &[TapeStep<'_>],
-    matvecs: bool,
 ) -> Result<CudaStep, CanonicalRefusal> {
     let step = s.step;
     let FusedShape::SiblingMatmuls { slots } = shape else {
@@ -721,30 +718,10 @@ fn sibling_matmuls(
     let [(kind, first), rest @ ..] = lowered.as_slice() else {
         return Err(refused());
     };
-    let promote = matvecs && *kind == GroupKind::GemmNarrow && first.m == 1;
-    let as_group = |k: GroupKind| {
-        if promote && k == GroupKind::GemmNarrow {
-            GroupKind::Gemv
-        } else {
-            k
-        }
-    };
-    if promote {
-        for (_, g) in &lowered {
-            gemv_shape(g.n, g.k).map_err(|rule| CanonicalRefusal::GemmShape {
-                step,
-                m: g.m,
-                n: g.n,
-                k: g.k,
-                rule,
-            })?;
-        }
-    }
-    let kind = &as_group(*kind);
     // One kind for every member: an fp8 member's kind is never a bf16 one's, so a group is all
     // fp8 or all bf16 (the shared fold's rule), and a mixed one is refused here.
-    let same = (rest.iter())
-        .all(|(k, g)| as_group(*k) == *kind && (g.a, g.m, g.k) == (first.a, first.m, first.k));
+    let same =
+        (rest.iter()).all(|(k, g)| k == kind && (g.a, g.m, g.k) == (first.a, first.m, first.k));
     let member = |(_, g): &(GroupKind, GemmBf16)| GroupMember {
         b: g.b,
         c: g.c,
@@ -2583,28 +2560,28 @@ fn gate_shape(rows: u32, half_cols: u32, head_dim: u32) -> Result<(), GateShapeR
     Ok(())
 }
 
-/// Which bf16 GEMM takes `(m, n, k)`, as the step constructor: an `n` of at most
-/// [`GEMM_NARROW_BF16_MAX_N`] that is not a multiple of the tile's goes to the narrow GEMM under
-/// its rule ([`gemm_narrow_shape`]) at every `m`, one row included, since its bits for a row do
-/// not depend on where the row sits; then an `m` of 2 or more and an `n` that is a multiple of
-/// 64 and not of 256 goes to the 64-column GEMM under its rule ([`gemm_col64_shape`]); otherwise `m = 1` goes to the GEMV under its rule
-/// ([`gemv_shape`]), and any other `m` to the tiled GEMM under its rule ([`gemm_shape`]).
+/// Which bf16 GEMM takes `(m, n, k)`, as the step constructor: `m = 1` goes to the GEMV under its
+/// rule ([`gemv_shape`]) at every `n`, since its template masks a last tile's rows to `n` (#83
+/// 3.4: the narrow GEMM is a multi-row opcode); then an `n` of at most [`GEMM_NARROW_BF16_MAX_N`]
+/// that is not a multiple of the tile's goes to the narrow GEMM under its rule
+/// ([`gemm_narrow_shape`]); then an `n` that is a multiple of 64 and not of 256 goes to the
+/// 64-column GEMM under its rule ([`gemm_col64_shape`]); and any other to the tiled GEMM under its
+/// rule ([`gemm_shape`]).
 fn gemm_kernel(m: u32, n: u32, k: u32) -> Result<fn(GemmBf16) -> CudaStep, GemmShapeRule> {
+    if m == 1 {
+        gemv_shape(n, k)?;
+        return Ok(CudaStep::Gemv);
+    }
     if n != 0 && n <= GEMM_NARROW_BF16_MAX_N && !n.is_multiple_of(GEMM_BF16_TILE.1) {
         gemm_narrow_shape(m, n, k)?;
         return Ok(CudaStep::GemmNarrow);
     }
-    if m >= 2
-        && n > GEMM_NARROW_BF16_MAX_N
+    if n > GEMM_NARROW_BF16_MAX_N
         && n.is_multiple_of(GEMM_COL64_TILE.1)
         && !n.is_multiple_of(GEMM_BF16_TILE.1)
     {
         gemm_col64_shape(m, n, k)?;
         return Ok(CudaStep::GemmCol64);
-    }
-    if m == 1 {
-        gemv_shape(n, k)?;
-        return Ok(CudaStep::Gemv);
     }
     gemm_shape(m, n, k)?;
     Ok(CudaStep::Gemm)
